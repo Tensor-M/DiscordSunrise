@@ -5,7 +5,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use dashmap::DashMap;
 use redb::{Database, ReadableTable, TableDefinition};
 use serde_json::Value;
 
@@ -211,7 +210,6 @@ fn entry_size(key: &str, value_json: &str) -> u64 {
 pub struct RedbKvStore {
     db: Database,
     default_quota_bytes: u64,
-    namespace_quotas: DashMap<String, u64>,
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
 }
 
@@ -250,23 +248,8 @@ impl RedbKvStore {
         Ok(Self {
             db,
             default_quota_bytes,
-            namespace_quotas: DashMap::new(),
             clock,
         })
-    }
-
-    pub fn set_namespace_quota(&self, namespace: &str, max_bytes: u64) -> Result<(), DataError> {
-        validate_segment("namespace", namespace)?;
-        self.namespace_quotas
-            .insert(namespace.to_string(), max_bytes);
-        Ok(())
-    }
-
-    pub fn namespace_quota(&self, namespace: &str) -> u64 {
-        self.namespace_quotas
-            .get(namespace)
-            .map(|v| *v)
-            .unwrap_or(self.default_quota_bytes)
     }
 
     fn now_secs(&self) -> u64 {
@@ -358,7 +341,7 @@ impl RedbKvStore {
             Some(_) => now.max(1),
             None => 0,
         };
-        let quota = self.namespace_quota(namespace);
+        let quota = self.default_quota_bytes;
         let new_size = entry_size(key, value_json);
         let encoded = encode_kv_entry(expires_at, value_json);
 
@@ -504,59 +487,5 @@ impl RedbKvStore {
             }
         }
         Ok(total)
-    }
-
-    pub fn purge_expired(&self) -> Result<usize, DataError> {
-        let now = self.now_secs();
-        let write_txn = self
-            .db
-            .begin_write()
-            .map_err(|err| DataError::Storage(err.to_string()))?;
-        let removed_count = {
-            let mut kv = write_txn
-                .open_table(KV_TABLE)
-                .map_err(|err| DataError::Storage(err.to_string()))?;
-            let mut usage_tbl = write_txn
-                .open_table(NS_USAGE_TABLE)
-                .map_err(|err| DataError::Storage(err.to_string()))?;
-            let mut expired: Vec<(String, String, u64)> = Vec::new();
-            {
-                let iter = kv
-                    .iter()
-                    .map_err(|err| DataError::Storage(err.to_string()))?;
-                for item in iter {
-                    let (k, v) = item.map_err(|err| DataError::Storage(err.to_string()))?;
-                    let comp = k.value();
-                    let Some((ns, logical_key)) = comp.split_once('\0') else {
-                        continue;
-                    };
-                    let (expires_at, val) = decode_kv_entry(v.value())?;
-                    if is_expired(expires_at, now) {
-                        expired.push((
-                            comp.to_string(),
-                            ns.to_string(),
-                            entry_size(logical_key, val),
-                        ));
-                    }
-                }
-            }
-            for (comp, ns, sz) in &expired {
-                kv.remove(comp.as_str())
-                    .map_err(|err| DataError::Storage(err.to_string()))?;
-                let current = usage_tbl
-                    .get(ns.as_str())
-                    .map_err(|err| DataError::Storage(err.to_string()))?
-                    .map(|g| g.value())
-                    .unwrap_or(0);
-                usage_tbl
-                    .insert(ns.as_str(), current.saturating_sub(*sz))
-                    .map_err(|err| DataError::Storage(err.to_string()))?;
-            }
-            expired.len()
-        };
-        write_txn
-            .commit()
-            .map_err(|err| DataError::Storage(err.to_string()))?;
-        Ok(removed_count)
     }
 }

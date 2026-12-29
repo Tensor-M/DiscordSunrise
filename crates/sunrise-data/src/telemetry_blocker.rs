@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use parking_lot::RwLock;
 use regex::Regex;
 use sunrise_abi::{HttpMethod, RestResponse};
 
@@ -70,8 +69,6 @@ pub struct TelemetryBlocker {
     crash_reports: AtomicU64,
     sentry: AtomicU64,
     other: AtomicU64,
-    extra_hosts: RwLock<Vec<String>>,
-    extra_path_prefixes: RwLock<Vec<String>>,
     api_version_re: Regex,
     sentry_ingest_path_re: Regex,
     guild_analytics_re: Regex,
@@ -93,8 +90,6 @@ impl TelemetryBlocker {
             crash_reports: AtomicU64::new(0),
             sentry: AtomicU64::new(0),
             other: AtomicU64::new(0),
-            extra_hosts: RwLock::new(Vec::new()),
-            extra_path_prefixes: RwLock::new(Vec::new()),
             api_version_re: Regex::new(r"^/api/v[0-9]+(/.*)$").expect("static api prefix regex"),
             sentry_ingest_path_re: Regex::new(r"^/api/[^/]+/(minidump|envelope)(/.*)?$")
                 .expect("static sentry ingest regex"),
@@ -115,23 +110,6 @@ impl TelemetryBlocker {
 
     pub fn set_enabled(&self, enabled: bool) {
         self.enabled.store(enabled, Ordering::Release);
-    }
-
-    pub fn add_blocked_host(&self, host: impl Into<String>) {
-        let norm = normalize_dns_host(&host.into());
-        if !norm.is_empty() {
-            self.extra_hosts.write().push(norm);
-        }
-    }
-
-    pub fn add_blocked_path_prefix(&self, prefix: impl Into<String>) {
-        let mut norm = prefix.into().trim().to_ascii_lowercase();
-        if !norm.starts_with('/') {
-            norm.insert(0, '/');
-        }
-        if norm.len() > 1 {
-            self.extra_path_prefixes.write().push(norm);
-        }
     }
 
     pub fn stats(&self) -> TelemetryBlockStats {
@@ -156,11 +134,6 @@ impl TelemetryBlocker {
                 return Some(categorize_host(&host));
             }
         }
-        for candidate in self.extra_hosts.read().iter() {
-            if host_matches(&host, candidate) {
-                return Some(categorize_host(&host));
-            }
-        }
         None
     }
 
@@ -180,10 +153,6 @@ impl TelemetryBlocker {
             }
         }
         None
-    }
-
-    pub fn classify_path(&self, raw_path: &str) -> Option<BlockedCategory> {
-        self.classify_method_and_path(None, raw_path)
     }
 
     pub fn classify_method_and_path(
@@ -226,11 +195,6 @@ impl TelemetryBlocker {
                 return Some(categorize_path(normalized));
             }
         }
-        for prefix in self.extra_path_prefixes.read().iter() {
-            if path_matches_prefix(normalized, prefix) {
-                return Some(categorize_path(normalized));
-            }
-        }
         None
     }
 
@@ -241,11 +205,6 @@ impl TelemetryBlocker {
         let category = self.classify_host(host)?;
         self.record(category);
         Some(category)
-    }
-
-    pub fn check_request(&self, host: Option<&str>, raw_path: &str) -> Option<RestResponse> {
-        let empty = BTreeMap::new();
-        self.check_request_full(host, None, raw_path, &empty)
     }
 
     pub fn check_request_full(

@@ -8,7 +8,7 @@ use dashmap::{DashMap, DashSet};
 use parking_lot::RwLock;
 use serde_json::Value;
 use sunrise_abi::{
-    ActivityRecord, ChannelRecord, CurrentCall, GatewayEvent, GuildRecord, HydrationLevel,
+    ActivityRecord, ChannelRecord, CurrentCall, GuildRecord, HydrationLevel,
     MemberRecord, MessageEdit, MessageRecord, PresenceRecord, ReadStateRecord, RelationshipRecord,
     RoleRecord, ShadowStoreReader, ShadowStoreStats, Snowflake, TypingRecord, UserRecord,
     VoiceStateRecord,
@@ -260,22 +260,6 @@ impl MessageLru {
             };
         }
     }
-
-    fn list_by_channel(&self, channel_id: Snowflake) -> Vec<MessageRecord> {
-        let mut out = Vec::new();
-        let mut cursor = self.head;
-        while let Some(id) = cursor {
-            if let Some(node) = self.map.get(&id) {
-                if node.record.channel_id == channel_id {
-                    out.push(node.record.clone());
-                }
-                cursor = node.next;
-            } else {
-                break;
-            }
-        }
-        out
-    }
 }
 
 pub struct ShadowStore {
@@ -386,32 +370,12 @@ impl ShadowStore {
         self.unavailable_guilds.len()
     }
 
-    pub fn set_hydration(&self, level: HydrationLevel) {
-        *self.hydration.write() = level;
-    }
-
     pub fn get_guild_channels(&self, guild_id: Snowflake) -> Vec<ChannelRecord> {
         self.channels
             .iter()
             .filter(|entry| entry.value().guild_id == Some(guild_id))
             .map(|entry| entry.value().clone())
             .collect()
-    }
-
-    pub fn get_guild_members(&self, guild_id: Snowflake) -> Vec<MemberRecord> {
-        self.members
-            .iter()
-            .filter(|entry| entry.key().0 == guild_id)
-            .map(|entry| entry.value().clone())
-            .collect()
-    }
-
-    pub fn list_messages_in_channel(&self, channel_id: Snowflake) -> Vec<MessageRecord> {
-        self.messages.read().list_by_channel(channel_id)
-    }
-
-    pub fn ingest_gateway_event(&self, event: &GatewayEvent) -> Result<(), DataError> {
-        self.ingest_event(&event.name, &event.payload_json)
     }
 
     pub fn ingest_event(&self, event_name: &str, payload_json: &str) -> Result<(), DataError> {
