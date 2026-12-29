@@ -9,13 +9,11 @@ bitflags! {
         const FONT_OVERRIDE      = 1 << 2;
         const WINDOW_SUBCLASS    = 1 << 3;
         const SANDBOX_SHIELD     = 1 << 4;
-        const LOCAL_PROXY_NET    = 1 << 5;
 
         const TRACKING_ALLOC     = 1 << 10;
         const GATEWAY_DISPATCH   = 1 << 11;
         const HTTP_TRANSPORT     = 1 << 12;
         const THEME_TOKENS       = 1 << 13;
-        const CUSTOM_ACTIONS     = 1 << 14;
         const TAFFY_LAYOUT       = 1 << 15;
         const ELEMENT_ID_STACK   = 1 << 16;
 
@@ -24,7 +22,6 @@ bitflags! {
         const SETTINGS_PAGE      = 1 << 24;
         const MESSAGE_SLOTS      = 1 << 25;
         const SHELL_SLOTS        = 1 << 26;
-        const WEB_STUDIO         = 1 << 27;
 
         const GPUI_TEXT_STYLE     = 1 << 28;
         const MANA_PALETTE_TOKENS = 1 << 29;
@@ -33,8 +30,6 @@ bitflags! {
         const MANA_SWITCH         = 1 << 32;
         const MANA_CHECKBOX       = 1 << 33;
         const MANA_RADIO          = 1 << 34;
-        const LEY_PROGRESS_BAR    = 1 << 35;
-        const LEY_SPINNER         = 1 << 36;
         const LEY_TOOLTIP         = 1 << 37;
         const MANA_ICON           = 1 << 38;
         const CHAT_COMMANDS       = 1 << 39;
@@ -58,7 +53,6 @@ impl SunriseCaps {
             | Self::FONT_OVERRIDE
             | Self::WINDOW_SUBCLASS
             | Self::SANDBOX_SHIELD
-            | Self::LOCAL_PROXY_NET
     }
 
     pub fn tier1() -> Self {
@@ -66,7 +60,6 @@ impl SunriseCaps {
             | Self::GATEWAY_DISPATCH
             | Self::HTTP_TRANSPORT
             | Self::THEME_TOKENS
-            | Self::CUSTOM_ACTIONS
             | Self::TAFFY_LAYOUT
             | Self::ELEMENT_ID_STACK
     }
@@ -77,7 +70,6 @@ impl SunriseCaps {
             | Self::SETTINGS_PAGE
             | Self::MESSAGE_SLOTS
             | Self::SHELL_SLOTS
-            | Self::WEB_STUDIO
     }
 
     pub fn tier_components() -> Self {
@@ -88,8 +80,6 @@ impl SunriseCaps {
             | Self::MANA_SWITCH
             | Self::MANA_CHECKBOX
             | Self::MANA_RADIO
-            | Self::LEY_PROGRESS_BAR
-            | Self::LEY_SPINNER
             | Self::LEY_TOOLTIP
             | Self::MANA_ICON
             | Self::CHAT_COMMANDS

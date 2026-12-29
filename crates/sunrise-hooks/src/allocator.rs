@@ -123,14 +123,6 @@ impl TrackingAllocatorBridge {
     pub fn read_live_bytes(&self) -> u64 {
         unsafe { (*self.live_bytes_ptr).load(Ordering::Acquire) }
     }
-
-    pub fn alloc_fn_addr(&self) -> usize {
-        self.alloc_fn as usize
-    }
-
-    pub fn dealloc_fn_addr(&self) -> usize {
-        self.dealloc_fn as usize
-    }
 }
 
 pub struct TrackingAllocation {
@@ -157,11 +149,6 @@ impl TrackingAllocation {
 
     pub fn is_empty(&self) -> bool {
         self.logical_len == 0
-    }
-
-    pub fn into_raw(mut self) -> (*mut u8, usize, usize) {
-        self.owned = false;
-        (self.ptr.as_ptr(), self.logical_len, self.size)
     }
 }
 

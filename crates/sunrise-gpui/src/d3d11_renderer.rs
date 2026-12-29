@@ -293,15 +293,6 @@ impl D3D11OverlayRenderer {
         Self::new_with_swapchain(device, context, Some(swapchain), width, height)
     }
 
-    pub fn new_for_present_fallback(
-        device: ID3D11Device,
-        context: ID3D11DeviceContext,
-        width: u32,
-        height: u32,
-    ) -> Result<Self, GpuiError> {
-        Self::new_with_swapchain(device, context, None, width, height)
-    }
-
     fn new_with_swapchain(
         device: ID3D11Device,
         context: ID3D11DeviceContext,

@@ -12,7 +12,7 @@ pub mod ui_worker;
 pub mod updates;
 
 pub use bootstrap::{
-    DllMain, LiveCoreRuntime, active_session, resolve_sunrise_data_dir, sunrise_entrypoint_hook,
+    DllMain, LiveCoreRuntime, resolve_sunrise_data_dir, sunrise_entrypoint_hook,
 };
 pub use bridge::{
     OfflineRestTransport, PluginLogEntry, SunriseBridgeConfig, SunriseHostBridge,

@@ -2,7 +2,7 @@ use parking_lot::{Mutex, RwLock};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::cell::Cell;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use std::sync::OnceLock;
 use sunrise_abi::{
     BridgeError, MAX_PLUGIN_SVG_ASSETS_PER_PLUGIN, MAX_PLUGIN_SVG_LIFETIME_BYTES,
@@ -13,18 +13,12 @@ use crate::ffi_guard::{alloc_non_empty_copy, bounded_raw_slice};
 use crate::pictures::picture;
 use crate::splicer::global_materializer;
 
-pub const PHOENIX_COMPOSITE_ASSET_LOAD_RVA: u32 = 0x0B4B_7D30;
-pub const PHOENIX_COMPOSITE_ASSET_LOAD_PROLOGUE: [u8; 16] = [
-    0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0xE0, 0x00, 0x00,
-];
-
 pub const COW_OPTION_NONE_TAG: u64 = 0xFFFF_FFFF_FFFF_FFFE;
 pub const COW_OPTION_BORROWED_TAG: u64 = 0xFFFF_FFFF_FFFF_FFFF;
 
 pub const SUNRISE_ICON_ASSET_PATH: &str = "icons/sunrise.svg";
 pub const SUNRISE_ICON_ALIAS_ID: u16 = 466;
 pub const SUNRISE_ICON_ALIAS_DEFAULT_PATH: &str = "icons/PaymentTypeEpsUberweisung.svg";
-pub const SUNRISE_ICON_ALIAS_SECONDARY_PATH: &str = "icons/PaymentTypeGiropay.svg";
 pub static SUNRISE_ICON_SVG_BYTES: &[u8] = include_bytes!("../../../assets/sunrise-icon.svg");
 
 const MIN_VALID_USER_PTR: usize = crate::ffi_guard::MIN_VALID_USER_PTR;
@@ -184,10 +178,6 @@ impl PinnedAssetRegistry {
         Ok((normalized, slice_ref))
     }
 
-    fn insert_static(&mut self, path: String, bytes: &'static [u8]) {
-        self.by_path.insert(path, bytes);
-    }
-
     fn remove_plugin(&mut self, plugin_id: &str) -> usize {
         let Ok(expected_prefix) = plugin_svg_namespace_prefix(plugin_id) else {
             return 0;
@@ -243,7 +233,6 @@ pub fn normalize_plugin_svg_asset_path(plugin_id: &str, name: &str) -> Result<St
 
 static ASSET_REGISTRY: OnceLock<RwLock<PinnedAssetRegistry>> = OnceLock::new();
 static ORIG_COMPOSITE_ASSET_LOAD: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
-static ASSET_HOOK_ACTIVE: AtomicBool = AtomicBool::new(true);
 static ASSET_INTERCEPT_HITS: AtomicU64 = AtomicU64::new(0);
 
 fn registry() -> &'static RwLock<PinnedAssetRegistry> {
@@ -262,15 +251,6 @@ pub fn install_composite_asset_load_orig_ptr(orig: *mut c_void) {
 
 pub fn is_composite_asset_hook_installed() -> bool {
     !ORIG_COMPOSITE_ASSET_LOAD.load(Ordering::Acquire).is_null()
-        && ASSET_HOOK_ACTIVE.load(Ordering::Relaxed)
-}
-
-pub fn set_asset_hook_active(active: bool) {
-    ASSET_HOOK_ACTIVE.store(active, Ordering::Release);
-}
-
-pub fn is_asset_hook_active() -> bool {
-    ASSET_HOOK_ACTIVE.load(Ordering::Relaxed)
 }
 
 pub fn asset_intercept_hits() -> u64 {
@@ -293,10 +273,6 @@ pub fn register_plugin_svg_asset(
 
 pub fn unregister_plugin_assets(plugin_id: &str) -> usize {
     registry().write().remove_plugin(plugin_id)
-}
-
-pub fn register_static_asset(path: impl Into<String>, bytes: &'static [u8]) {
-    registry().write().insert_static(path.into(), bytes);
 }
 
 pub fn set_sunrise_icon_alias_path(alias_path: Option<String>) {
@@ -481,20 +457,6 @@ pub fn lookup_custom_asset(path: &str) -> Option<&'static [u8]> {
     registry().read().lookup(path)
 }
 
-pub unsafe fn verify_composite_asset_load_prologue(module_base: usize) -> bool {
-    if module_base < MIN_VALID_USER_PTR {
-        return false;
-    }
-    let addr = module_base.saturating_add(PHOENIX_COMPOSITE_ASSET_LOAD_RVA as usize);
-    let bytes = unsafe {
-        std::slice::from_raw_parts(
-            addr as *const u8,
-            PHOENIX_COMPOSITE_ASSET_LOAD_PROLOGUE.len(),
-        )
-    };
-    bytes == PHOENIX_COMPOSITE_ASSET_LOAD_PROLOGUE
-}
-
 fn edited_icon(path: &str) -> Option<&'static [u8]> {
     let icons = EDITED_ICONS.lock();
     let (_, bytes) = icons.iter().find(|(known, _)| known == path)?;
@@ -608,8 +570,7 @@ pub unsafe extern "C" fn sunrise_composite_asset_load_detour(
         "sunrise_composite_asset_load_detour",
         {
             let mut edited = None;
-            if ASSET_HOOK_ACTIVE.load(Ordering::Relaxed)
-                && !out.is_null()
+            if !out.is_null()
                 && (path_ptr as usize) >= MIN_VALID_USER_PTR
                 && path_len > 0
                 && path_len <= MAX_ASSET_PATH_LEN
@@ -961,7 +922,6 @@ mod tests {
             fake_orig as *const () as *mut c_void,
             Ordering::AcqRel,
         );
-        let prev_active = ASSET_HOOK_ACTIVE.swap(true, Ordering::AcqRel);
 
         let path = b"icons/panic-guard-test.svg#half=left";
         let mut out = [COW_OPTION_NONE_TAG, 0, 0];
@@ -978,7 +938,6 @@ mod tests {
         TEST_PANIC_IN_EDIT_LOADED_ICON.with(|flag| flag.set(false));
 
         ORIG_COMPOSITE_ASSET_LOAD.store(prev_orig, Ordering::Release);
-        ASSET_HOOK_ACTIVE.store(prev_active, Ordering::Release);
 
         assert_eq!(returned, &mut out as *mut [u64; 3]);
         assert_eq!(CALL_COUNT.load(Ordering::SeqCst), 1);

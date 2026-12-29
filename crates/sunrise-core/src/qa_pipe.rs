@@ -363,7 +363,6 @@ pub fn dispatch_qa_command(
             let gpui = session.bridge().gpui();
             gpui.drawer.lock().set_open(false);
             gpui.picker.lock().set_active(false);
-            gpui.studio.lock().close();
             let overlay_active = gpui.sync_post_command_state(false);
             trigger_background_repaint(resolve_target_hwnd(session));
             QaResponse::ok(json!({

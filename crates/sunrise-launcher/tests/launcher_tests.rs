@@ -6,6 +6,7 @@ use sunrise_abi::{
     BootPhase, BootStage, BootState, FORBIDDEN_SANDBOX_FILES, SANDBOX_ENV_VAR, SandboxPaths,
 };
 use sunrise_launcher::cli::{Cli, Command};
+use sunrise_launcher::commands::run;
 use sunrise_launcher::error::{LauncherError, win32_error_code};
 use sunrise_launcher::injector::{
     SpawnRequest, build_startup_info, build_unicode_env_block, build_windows_command_line,
@@ -258,6 +259,11 @@ fn watchdog_escalation_and_quarantine_persistence() {
     store.save_atomic(&q_path).unwrap();
     let loaded = QuarantineStore::load(&q_path);
     assert_eq!(loaded, store);
+
+    let data_dir = tmp.path().to_str().unwrap();
+    let reset = ["sunrise-launcher", "reset-quarantine", "--data-dir", data_dir];
+    run(Cli::try_parse_from(reset).unwrap()).unwrap();
+    assert_eq!(QuarantineStore::load(&q_path), QuarantineStore::default());
 }
 
 #[test]
