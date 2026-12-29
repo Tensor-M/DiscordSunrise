@@ -20,6 +20,11 @@ use sunrise_launcher::shortcut::{Shortcut, read_shortcut, save_shortcut};
 use sunrise_launcher::watchdog::{QuarantineStore, build_key, find_late_crash};
 use tempfile::TempDir;
 
+fn long_name(path: &Path) -> PathBuf {
+    let path = path.canonicalize().unwrap();
+    PathBuf::from(path.to_str().unwrap().trim_start_matches(r"\\?\"))
+}
+
 struct FakePc {
     places: Places,
     app: PathBuf,
@@ -29,20 +34,21 @@ struct FakePc {
 impl FakePc {
     fn new() -> Self {
         let root = tempfile::Builder::new().prefix("sunrise-setup-").tempdir().unwrap();
-        let places = Places::inside(root.path());
+        let folder = long_name(root.path());
+        let places = Places::inside(&folder);
         let exe = places.discord_exe();
         let phoenix = places.discord_dir.join("phoenix-2.0.101989");
         fs::create_dir_all(&phoenix).unwrap();
         fs::create_dir_all(places.discord_dir.join("install-state")).unwrap();
         fs::create_dir_all(places.start_menu.join("Discord Inc")).unwrap();
-        fs::create_dir_all(root.path().join("Desktop")).unwrap();
+        fs::create_dir_all(folder.join("Desktop")).unwrap();
         fs::write(places.discord_dir.join("launcher_settings.toml"), "distribution = \"phoenix\"\n").unwrap();
         fs::write(places.discord_dir.join(r"install-state\phoenix.toml"), "next = \"2.0.101989\"\n").unwrap();
         fs::copy(sleeper(), &exe).unwrap();
         fs::copy(sleeper(), phoenix.join("Discord.exe")).unwrap();
 
         let pc = Self {
-            app: root.path().join("DiscordSunrise.exe"),
+            app: folder.join("DiscordSunrise.exe"),
             places,
             _root: root,
         };
