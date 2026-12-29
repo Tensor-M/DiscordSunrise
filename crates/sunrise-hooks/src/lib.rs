@@ -105,7 +105,7 @@ pub use sandbox_shield::{
 };
 pub use shared_number::SharedNumber;
 pub use solver::{
-    ResolveReport, StageTimingsMs, TelemetryChokePoints, resolve_binary,
+    ResolveReport, StageTimingsMs, TelemetryChokePoints, read_cached_locators, resolve_binary,
     resolve_binary_with_report, resolve_telemetry_choke_points,
 };
 pub use style_recovery::{DivLayoutInfo, recover_div_layout, recover_style_offset_map};

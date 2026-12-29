@@ -253,12 +253,17 @@ impl SunriseWindow {
 
     fn details(&self, status: &Status) -> Div {
         let mut rows = Vec::new();
-        if let Some(version) = &status.discord_version {
+        if let Some(offer) = &status.offer {
+            rows.push(detail_row("Discord version", format!("{} → {}", offer.old, offer.new)));
+        } else if let Some(version) = &status.discord_version {
             rows.push(detail_row("Discord version", version.clone()));
         }
-        rows.push(detail_row("Sunrise version", self.sunrise_version(status)));
+        if status.offer.is_none() {
+            rows.push(detail_row("Sunrise version", self.sunrise_version(status)));
+        }
         if status.discord_version.is_some() {
-            rows.push(match self.missing_features.as_deref() {
+            let lost = status.offer.as_ref().map(|offer| offer.lost.as_slice());
+            rows.push(match lost.or(self.missing_features.as_deref()) {
                 None => detail_row("Features", "Checking"),
                 Some([]) => detail_row("Features", "All available"),
                 Some(missing) => detail_row("Features off", list_features(missing)),
@@ -295,7 +300,18 @@ impl SunriseWindow {
                 .on_click(cx.listener(move |this, _, _, cx| this.start(action, cx))),
             );
         }
-        if status.installed.is_some() && self.busy.is_none() {
+        if status.offer.is_some() && self.busy.is_none() {
+            row = row.child(
+                button(
+                    "use-new-discord",
+                    Action::UseNewDiscord.label(),
+                    ButtonLook::Secondary,
+                    false,
+                )
+                .flex_1()
+                .on_click(cx.listener(|this, _, _, cx| this.start(Action::UseNewDiscord, cx))),
+            );
+        } else if status.installed.is_some() && self.busy.is_none() {
             row = row.child(
                 button("uninstall", "Uninstall", ButtonLook::CriticalText, false).on_click(
                     cx.listener(|this, _, window, cx| {
@@ -415,6 +431,15 @@ impl Render for SunriseWindow {
                 Some(error) => page.child(error_notice(error).mt_4()),
                 None => page.child(self.details(status).mt_4()),
             };
+            if status.offer.is_some() {
+                page = page.child(
+                    div()
+                        .mt_4()
+                        .mx(theme::EDGE)
+                        .text_color(theme::text_subtle())
+                        .child("Discord can stop supporting the old version at any time."),
+                );
+            }
             page = page.child(div().flex_1());
             if dialog.is_none() {
                 page = page.child(self.buttons(status, summary, cx));

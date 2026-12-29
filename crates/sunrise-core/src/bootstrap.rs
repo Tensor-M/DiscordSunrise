@@ -652,11 +652,17 @@ fn boot_plugins_and_themes_background(
     if let Some(bs) = boot_state {
         bs.heartbeat();
     }
-    if session.keeps_plugins_off() {
+    let is_old = std::env::var("SUNRISE_OLD_DISCORD").is_ok_and(|value| value == "1");
+    let notice = if session.keeps_plugins_off() {
+        Some("Discord crashed, so plugins and themes are off until a restart.")
+    } else {
+        is_old.then_some("This is an old Discord. Open Sunrise to use the new one.")
+    };
+    if let Some(message) = notice {
         session.bridge().show_notice(NoticeRequest {
             plugin_id: "sunrise".to_owned(),
             level: NoticeLevel::Info,
-            message: "Discord crashed, so plugins and themes are off until a restart.".to_owned(),
+            message: message.to_owned(),
             duration_ms: 0,
         });
     }

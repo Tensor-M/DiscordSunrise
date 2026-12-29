@@ -1,7 +1,7 @@
 use sunrise_hooks::update::is_newer;
 use sunrise_launcher::setup::{State, Status};
 
-const SHOWN_FEATURES: usize = 2;
+const MAX_LIST_CHARS: usize = 28;
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -13,6 +13,8 @@ pub enum Action {
     OpenDiscord,
     RestartDiscord,
     GetDiscord,
+    KeepOldDiscord,
+    UseNewDiscord,
     Uninstall,
 }
 
@@ -26,6 +28,8 @@ impl Action {
             Self::OpenDiscord => "Open Discord",
             Self::RestartDiscord => "Restart Discord",
             Self::GetDiscord => "Get Discord",
+            Self::KeepOldDiscord => "Keep old version",
+            Self::UseNewDiscord => "Use new version",
             Self::Uninstall => "Uninstall",
         }
     }
@@ -57,10 +61,11 @@ pub fn new_version(status: &Status, core_hash: Option<&str>) -> Option<String> {
 }
 
 pub fn list_features(names: &[&str]) -> String {
-    let (shown, rest) = names.split_at(names.len().min(SHOWN_FEATURES));
-    let mut text = shown.join(", ");
-    if !rest.is_empty() {
-        text += &format!(", {} more", rest.len());
+    let fits = |count: &usize| names[..*count].join(", ").len() <= MAX_LIST_CHARS;
+    let shown = (1..=names.len()).take_while(fits).last().unwrap_or(1);
+    let mut text = names[..shown].join(", ");
+    if shown < names.len() {
+        text += &format!(", {} more", names.len() - shown);
     }
     text
 }
@@ -81,10 +86,20 @@ pub fn summarize(status: &Status, core_hash: Option<&str>) -> Summary {
             "Paused, Discord kept crashing",
             Some(Action::TryAgain),
         ),
+        State::Installed if status.offer.is_some() => (
+            Dot::Idle,
+            "The new Discord turns features off",
+            Some(Action::KeepOldDiscord),
+        ),
         State::Installed if status.needs_restart => (
             Dot::Idle,
             "Starts after a restart",
             Some(Action::RestartDiscord),
+        ),
+        State::Installed if status.keeps_old_discord => (
+            Dot::Idle,
+            "Keeping the old Discord for now",
+            Some(Action::UseNewDiscord),
         ),
         State::Installed if !status.running.is_empty() => {
             (Dot::Online, "Running in Discord", Some(Action::OpenDiscord))
@@ -98,6 +113,7 @@ pub fn summarize(status: &Status, core_hash: Option<&str>) -> Summary {
 mod tests {
     use super::*;
     use sunrise_launcher::discord::RunningDiscord;
+    use sunrise_launcher::old_discord::Offer;
     use sunrise_launcher::setup::InstallRecord;
 
     fn status(state: State, installed: bool) -> Status {
@@ -111,6 +127,8 @@ mod tests {
             running: Vec::new(),
             needs_restart: false,
             new_version: None,
+            keeps_old_discord: false,
+            offer: None,
         }
     }
 
@@ -118,7 +136,10 @@ mod tests {
     fn a_long_list_of_features_stays_short() {
         assert_eq!(list_features(&["Themes"]), "Themes");
         assert_eq!(list_features(&["Themes", "Slash commands"]), "Themes, Slash commands");
-        assert_eq!(list_features(&["Themes", "a", "b", "c"]), "Themes, a, 2 more");
+        assert_eq!(
+            list_features(&["Themes", "Slash commands", "Plugin buttons", "Quick replies"]),
+            "Themes, Slash commands, 2 more"
+        );
     }
 
     #[test]
@@ -155,6 +176,18 @@ mod tests {
         assert_eq!(pick(&newer, "new"), Some(Action::OpenDiscord));
         newer.new_version = Some("999.1.0".to_owned());
         assert_eq!(pick(&newer, "old"), Some(Action::Update));
+
+        let mut old = status(State::Installed, true);
+        old.offer = Some(Offer {
+            old: "2.0.101989".to_owned(),
+            new: "2.0.102170".to_owned(),
+            lost: vec!["Themes"],
+        });
+        assert_eq!(pick(&old, "old"), Some(Action::KeepOldDiscord));
+        assert_eq!(pick(&old, "new"), Some(Action::Update));
+        old.offer = None;
+        old.keeps_old_discord = true;
+        assert_eq!(pick(&old, "old"), Some(Action::UseNewDiscord));
 
         let mut open = status(State::Installed, true);
         assert_eq!(summarize(&open, Some("old")).text, "Installed");

@@ -1293,6 +1293,11 @@ pub fn resolve_telemetry_choke_points(exe_path: &Path) -> Result<TelemetryChokeP
     Ok(report.telemetry_choke_points)
 }
 
+pub fn read_cached_locators(exe_path: &Path, cache_path: &Path) -> Option<LocatorTable> {
+    let pe = PeImage::open_readonly(exe_path).ok()?;
+    try_load_cache(cache_path, &pe.compute_fingerprint())
+}
+
 fn try_load_cache(path: &Path, expected: &BuildFingerprint) -> Option<LocatorTable> {
     let raw = fs::read(path).ok()?;
     let table: LocatorTable = serde_json::from_slice(&raw).ok()?;

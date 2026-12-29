@@ -28,6 +28,8 @@ pub enum LauncherError {
     SandboxViolation(String),
     #[error("hook solver error: {0}")]
     HookSolver(String),
+    #[error("the new Discord turns features off, open sunrise.exe to choose")]
+    AsksForVersion,
     #[error("{0}")]
     NotEverythingFound(String),
     #[error("win32 api failed ({api}): code {code}")]
