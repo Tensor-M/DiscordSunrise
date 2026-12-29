@@ -36,7 +36,7 @@
     {
       "id": "emoji-cloner",
       "name": "EmojiCloner",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "author": "Sunrise Team",
       "authors": [
         {
@@ -52,10 +52,10 @@
         "UI_SLOTS"
       ],
       "subscribed_events": [],
-      "sha256": "209d1bb64114479e0990ec732fcf7463df8f1bf87b2030615d697ee47bdfd449",
+      "sha256": "145c7a0246f540b8507aa6c7794a195f0c41c282df2ccbf2a95bcc2aab2b690f",
       "source_path": "plugins/builtin/emoji-cloner.ts",
       "discord_server": null,
-      "bundle_path_or_url": "packages/emoji-cloner/209d1bb64114479e.js",
+      "bundle_path_or_url": "packages/emoji-cloner/145c7a0246f540b8.js",
       "assets": [],
       "min_sunrise_version": "0.4.0",
       "released_at": "2026-12-27T23:27:08Z"
@@ -290,7 +290,7 @@
     {
       "id": "translate",
       "name": "Translate",
-      "version": "1.1.2",
+      "version": "1.1.3",
       "author": "Sunrise Team",
       "authors": [
         {
@@ -303,6 +303,10 @@
       "category": "Utility",
       "permissions": [
         "EXTERNAL_FETCH",
+        "network:translate.googleapis.com",
+        "network:translation.googleapis.com",
+        "network:api-free.deepl.com",
+        "network:api.deepl.com",
         "MESSAGE_SEND",
         "GATEWAY_LISTEN",
         "STORE_READ",
@@ -313,10 +317,10 @@
       "subscribed_events": [
         "MESSAGE_UPDATE"
       ],
-      "sha256": "20e8b08fa79bf131bbc64af69e1d54d66fb689b292f7c729bccebc03533eac43",
+      "sha256": "a62c9621cdf38eb1f82ec05db0dada48bc97a1858581758c6ca29ff8481e39e0",
       "source_path": "plugins/builtin/translate.ts",
       "discord_server": null,
-      "bundle_path_or_url": "packages/translate/20e8b08fa79bf131.js",
+      "bundle_path_or_url": "packages/translate/a62c9621cdf38eb1.js",
       "assets": [],
       "min_sunrise_version": "0.3.0",
       "released_at": "2026-12-23T21:27:38Z"
