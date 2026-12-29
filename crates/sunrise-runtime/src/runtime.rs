@@ -1,13 +1,14 @@
 use std::sync::Arc;
 use std::time::Duration;
 use sunrise_abi::{
-    CommandDef, CommandResult, GatewayEvent, GatewayEventRef, GatewayInterceptOutcome, HostBridge,
-    OwnedUiEvent,
+    CommandDef, CommandResult, ContextMenuItemSpec, GatewayEvent, GatewayEventRef, GatewayInterceptOutcome, HostBridge,
+    MenuTarget, OwnedUiEvent,
     PluginManifest, RestRequest, RestResponse, Snowflake, UiEvent,
 };
 
 use crate::commands::CommandRegistry;
 use crate::error::RuntimeError;
+use crate::events;
 use crate::ipc_rpc::IpcRpcClient;
 use crate::js_host::{ExternalFetchHandler, JsHost, JsHostConfig, PluginRuntimeStatus};
 use crate::permissions::PermissionBroker;
@@ -136,21 +137,25 @@ impl SunriseRuntime {
         &self,
         event: &GatewayEvent,
     ) -> Result<GatewayInterceptOutcome, RuntimeError> {
-        self.js_host.dispatch_gateway_event(event)
+        self.dispatch_gateway_event_ref(event.as_ref())
     }
 
     pub fn dispatch_gateway_event_ref(
         &self,
         event: GatewayEventRef<'_>,
     ) -> Result<GatewayInterceptOutcome, RuntimeError> {
-        self.js_host.dispatch_gateway_event_ref(event)
+        let mut listeners = self.js_host.gateway_listeners(event.name);
+        listeners.extend(self.wasm_host.gateway_listeners(event.name));
+        Ok(events::run_gateway(self.bridge.as_ref(), listeners, event))
     }
 
     pub fn dispatch_rest_request(
         &self,
         req: &RestRequest,
     ) -> Result<Option<RestRequest>, RuntimeError> {
-        self.js_host.dispatch_rest_request(req)
+        let mut listeners = self.js_host.request_listeners();
+        listeners.extend(self.wasm_host.request_listeners());
+        Ok(events::run_request(self.bridge.as_ref(), listeners, req))
     }
 
     pub fn dispatch_rest_response(
@@ -158,7 +163,7 @@ impl SunriseRuntime {
         req: &RestRequest,
         resp: &RestResponse,
     ) -> Result<RestResponse, RuntimeError> {
-        self.js_host.dispatch_rest_response(req, resp)
+        self.dispatch_rest_response_of("", req, resp)
     }
 
     pub fn dispatch_rest_response_of(
@@ -167,7 +172,9 @@ impl SunriseRuntime {
         req: &RestRequest,
         resp: &RestResponse,
     ) -> Result<RestResponse, RuntimeError> {
-        self.js_host.dispatch_rest_response_of(sender, req, resp)
+        let mut listeners = self.js_host.response_listeners(sender);
+        listeners.extend(self.wasm_host.response_listeners(sender));
+        Ok(events::run_response(self.bridge.as_ref(), listeners, req, resp))
     }
 
     pub fn dispatch_ui_event(
@@ -194,6 +201,17 @@ impl SunriseRuntime {
                 .dispatch_ui_event(plugin_id, handler_id, &event)?;
         }
         Ok(())
+    }
+
+    pub fn fit_menu_item(
+        &self,
+        item: ContextMenuItemSpec,
+        target: MenuTarget,
+    ) -> Result<Option<ContextMenuItemSpec>, RuntimeError> {
+        if self.wasm_host.is_loaded(&item.plugin_id) {
+            return self.wasm_host.fit_menu_item(item, target);
+        }
+        self.js_host.fit_menu_item(item, target)
     }
 
     pub fn dispatch_owned_ui_event(&self, evt: &OwnedUiEvent) -> Result<(), RuntimeError> {

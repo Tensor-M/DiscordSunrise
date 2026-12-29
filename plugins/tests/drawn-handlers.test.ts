@@ -166,7 +166,7 @@ describe("handlers of drawings", () => {
       chat.handler_id,
       title.handler_id,
       title.outside_handler_id!,
-      host.state.contextMenuItems.at(-1)!.handler_id,
+      host.contextMenu.state.items.at(-1)!.handler_id,
       ...idsIn(host.state.settingsSections.at(-1)!.nodes),
       ...idsIn([...dialog.body_nodes, ...dialog.footer_nodes!]),
       dialog.on_close!,
@@ -496,7 +496,7 @@ test("whatever a plugin does, all that is shown can be clicked and nothing else 
   ];
 
   const shown = () => {
-    const { guiRules, mountedTargets, chatbarButtons, modals, settingsSections, contextMenuItems } = host.state;
+    const { guiRules, mountedTargets, chatbarButtons, modals, settingsSections } = host.state;
     const nodes = [
       ...[...guiRules.values()].flatMap(({ payload }) => payload ?? []),
       ...[...mountedTargets.values()].flatMap((slot) => slot.nodes),
@@ -510,7 +510,7 @@ test("whatever a plugin does, all that is shown can be clicked and nothing else 
       ...[...chatbarButtons.values()].map((it) => it.handler_id),
       ...[...host.titleBar.buttons.values()].flatMap((it) => [it.handler_id, it.outside_handler_id ?? own]),
       ...[...modals.values()].map((modal) => modal.on_close ?? own),
-      ...latest(contextMenuItems, "item_id").map((item) => item.handler_id),
+      ...latest(host.contextMenu.state.items, "item_id").map((item) => item.handler_id),
       ...host.decorate.listeners,
     ];
     return new Set(ids.filter((id) => everBound.has(id)));

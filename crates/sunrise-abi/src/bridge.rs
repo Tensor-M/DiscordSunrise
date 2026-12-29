@@ -14,7 +14,7 @@ use crate::proto::{
 };
 use crate::store::{ShadowStoreReader, Snowflake};
 use crate::ui::{
-    ChatbarButtonSpec, ContextMenuItemSpec, GuiMutationRule, HandlerId, ModalSpec,
+    ChatbarButtonSpec, ContextMenuItemSpec, GuiMutationRule, HandlerId, MenuType, ModalSpec,
     PluginSettingsSectionSpec, SlotCommitBatch, SlotDiagnostics, SlotStatus, TemplateDef,
     TitleBarButtonSpec,
 };
@@ -196,6 +196,14 @@ pub trait SlotCommitSink: Send + Sync {
     fn add_context_menu_item(&self, _item: ContextMenuItemSpec) -> Result<(), BridgeError> {
         Ok(())
     }
+    fn can_add_context_menu_item(&self, _menu: MenuType) -> bool {
+        false
+    }
+
+    fn remove_context_menu_item(&self, _plugin_id: &str, _item_id: &str) -> Result<(), BridgeError> {
+        Ok(())
+    }
+
     fn clear_plugin_context_menu_items(&self, _plugin_id: &str) -> Result<(), BridgeError> {
         Ok(())
     }

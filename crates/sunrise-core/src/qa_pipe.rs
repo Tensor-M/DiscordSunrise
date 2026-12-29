@@ -1045,7 +1045,7 @@ fn handle_native_action(session: &SunriseCoreSession, req: &QaRequest) -> QaResp
             let Some(id) = req.id.clone() else {
                 return QaResponse::err("install-plugin requires id");
             };
-            NativeSettingsAction::InstallMarketplacePlugin { plugin_id: id }
+            NativeSettingsAction::InstallMarketplacePlugin { plugin_id: id, hosts: Vec::new() }
         }
         "uninstall-plugin" => {
             let Some(id) = req.id.clone() else {

@@ -6,10 +6,12 @@ import {
   type CommandOption,
   type CommandOptionType,
   type CommandResult,
+  type ContextMenuItemOptions,
   type IntrinsicSize,
   type MarkdownProps,
   type NoticeLevel,
   type OpenModalOptions,
+  type OutgoingMessage,
   type ProgressProps,
   type RadioProps,
   type ScrollPolicy,
@@ -27,16 +29,16 @@ import {
 } from "@sunrise/sdk";
 import { getCompatClient } from "./client.ts";
 
-export type PreSendListener = (
-  channelId: Snowflake,
-  message: { content: string; [key: string]: any },
-) => void | { cancel?: boolean };
+type Message = { content: string; [key: string]: any };
+type MessageAnswer = void | { cancel?: boolean };
+
+export type PreSendListener = (channelId: Snowflake, message: Message) => MessageAnswer | Promise<MessageAnswer>;
 
 export type PreEditListener = (
   channelId: Snowflake,
   messageId: Snowflake,
-  message: { content: string; [key: string]: any },
-) => void | { cancel?: boolean };
+  message: Message,
+) => MessageAnswer | Promise<MessageAnswer>;
 
 export interface RegisteredRenderEntry<T> {
   id: string;
@@ -45,9 +47,6 @@ export interface RegisteredRenderEntry<T> {
   intrinsicSize?: IntrinsicSize;
   scrollPolicy?: ScrollPolicy;
 }
-
-const preSendListeners: PreSendListener[] = [];
-const preEditListeners: PreEditListener[] = [];
 
 function slotRegistry(slotId: SlotId) {
   const entries = new Map<string, RegisteredRenderEntry<any>>();
@@ -97,37 +96,38 @@ function slotRegistry(slotId: SlotId) {
   };
 }
 
+const messageListeners = new Map<PreSendListener | PreEditListener, () => void>();
+
+function addMessageListener(
+  listener: PreSendListener | PreEditListener,
+  ask: (message: OutgoingMessage) => ReturnType<PreSendListener> | undefined,
+) {
+  removeMessageListener(listener);
+  const off = getCompatClient().messages.onSend((message) => {
+    const toAnswer = (answer: MessageAnswer) => (answer?.cancel ? null : message);
+    const answer = ask(message);
+    return answer instanceof Promise ? answer.then(toAnswer) : toAnswer(answer);
+  });
+  messageListeners.set(listener, off);
+  return () => removeMessageListener(listener);
+}
+
+function removeMessageListener(listener: PreSendListener | PreEditListener) {
+  messageListeners.get(listener)?.();
+  messageListeners.delete(listener);
+}
+
 export const MessageEvents = {
-  addPreSendListener(listener: PreSendListener) {
-    preSendListeners.push(listener);
-    return () => MessageEvents.removePreSendListener(listener);
-  },
-  removePreSendListener(listener: PreSendListener) {
-    const idx = preSendListeners.indexOf(listener);
-    if (idx >= 0) preSendListeners.splice(idx, 1);
-  },
-  addPreEditListener(listener: PreEditListener) {
-    preEditListeners.push(listener);
-    return () => MessageEvents.removePreEditListener(listener);
-  },
-  removePreEditListener(listener: PreEditListener) {
-    const idx = preEditListeners.indexOf(listener);
-    if (idx >= 0) preEditListeners.splice(idx, 1);
-  },
-  runPreSend(channelId: Snowflake, message: { content: string; [key: string]: any }): boolean {
-    for (const listener of preSendListeners) {
-      const res = listener(channelId, message);
-      if (res?.cancel) return false;
-    }
-    return true;
-  },
-  runPreEdit(channelId: Snowflake, messageId: Snowflake, message: { content: string; [key: string]: any }): boolean {
-    for (const listener of preEditListeners) {
-      const res = listener(channelId, messageId, message);
-      if (res?.cancel) return false;
-    }
-    return true;
-  },
+  addPreSendListener: (listener: PreSendListener) =>
+    addMessageListener(listener, (message) =>
+      message.editedId === null ? listener(message.channelId, message) : undefined,
+    ),
+  removePreSendListener: (listener: PreSendListener) => removeMessageListener(listener),
+  addPreEditListener: (listener: PreEditListener) =>
+    addMessageListener(listener, (message) =>
+      message.editedId === null ? undefined : listener(message.channelId, message.editedId, message),
+    ),
+  removePreEditListener: (listener: PreEditListener) => removeMessageListener(listener),
 };
 
 export const Gui = {
@@ -149,7 +149,7 @@ export const Gui = {
     active?: boolean;
     onClick?: () => void;
   }) => getCompatClient().gui.addChatbarButton(opts),
-  addContextMenuItem: (opts: { id: string; label: string; danger?: boolean; onClick?: () => void }) =>
+  addContextMenuItem: (opts: ContextMenuItemOptions) =>
     getCompatClient().gui.addContextMenuItem(opts),
   registerSettingsSection: (opts: { id: string; title: string; description?: string; tree: VNode | null }) =>
     getCompatClient().gui.registerSettingsSection(opts),
@@ -201,32 +201,6 @@ export const UserArea = {
 };
 export const ServerList = slotRegistry("server_list.item");
 export const Badges = slotRegistry("profile.badge");
-
-const contextMenuHandlers = new Map<string, ((children: VNode[], data: any) => VNode[] | void)[]>();
-
-export const ContextMenu = {
-  addContextMenuPatch(navId: string, patch: (children: VNode[], data: any) => VNode[] | void) {
-    const list = contextMenuHandlers.get(navId) ?? [];
-    list.push(patch);
-    contextMenuHandlers.set(navId, list);
-    return () => ContextMenu.removeContextMenuPatch(navId, patch);
-  },
-  removeContextMenuPatch(navId: string, patch: (children: VNode[], data: any) => VNode[] | void) {
-    const list = contextMenuHandlers.get(navId);
-    if (!list) return;
-    const idx = list.indexOf(patch);
-    if (idx >= 0) list.splice(idx, 1);
-  },
-  build(navId: string, base: VNode[] = [], data: any = {}): VNode[] {
-    const patches = contextMenuHandlers.get(navId) ?? [];
-    let current = base.slice();
-    for (const patch of patches) {
-      const next = patch(current, data);
-      if (Array.isArray(next)) current = next;
-    }
-    return current;
-  },
-};
 
 export interface VencordCommandChoice {
   name: string;
@@ -340,9 +314,6 @@ export const DataStore = {
 export const Notices = {
   showNotice(message: string, level: NoticeLevel = "Info", durationMs = 4000) {
     getCompatClient().notices.show(level, message, durationMs);
-  },
-  popNotice() {
-    return;
   },
 };
 

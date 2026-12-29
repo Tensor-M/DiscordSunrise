@@ -434,7 +434,6 @@ fn run_entrypoint_bootstrap() {
         peek_message_iat = hooks.peek_message_iat.len(),
         theme_colors = hooks.palette_build_detour.is_some(),
         theme_fonts = hooks.resolve_font_detour.is_some(),
-        leyline = hooks.leyline_menu_detour.is_some(),
         asset_load = hooks.asset_source_detour.is_some(),
         settings_sidebar_sunrise = hooks.settings_sidebar_detour.is_some(),
         native_settings = hooks.native_settings_detours.len(),

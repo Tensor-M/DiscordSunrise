@@ -1,4 +1,5 @@
 import { createAccount, type AccountClient } from "./api/account.ts";
+import { createContextMenu, type ContextMenuClient } from "./api/context-menu.ts";
 import { createExpressions, type ExpressionsClient } from "./api/expressions.ts";
 import { createDecorate, type DecorateClient, type Decorator } from "./api/decorate.ts";
 import { createDrawnHandlers, type Drawings, type DrawnHandlers } from "./api/drawn-handlers.ts";
@@ -18,7 +19,6 @@ import type {
   CommandDef,
   CommandInvocation,
   CommandResult,
-  ContextMenuItemSpec,
   EndpointRuleAction,
   EndpointRuleSpec,
   GatewayEvent,
@@ -307,13 +307,6 @@ export interface NetClient {
   removeEndpointRule(ruleId: string): void;
 }
 
-export interface ContextMenuItemOptions {
-  id: string;
-  label: string;
-  danger?: boolean;
-  onClick?: HandlerId | ((event: UiEvent) => void);
-}
-
 export interface SettingsSectionOptions {
   id: string;
   title: string;
@@ -331,7 +324,7 @@ export interface OpenModalOptions {
   onClose?: HandlerId | ((event: UiEvent) => void);
 }
 
-export interface GuiClient extends DecorateClient, TitleBarClient {
+export interface GuiClient extends ContextMenuClient, DecorateClient, TitleBarClient {
   prepend(selector: string, tree: VNode, ruleId?: string): () => void;
   append(selector: string, tree: VNode, ruleId?: string): () => void;
   /** Before the first element inside that has this name, or at the end if there is none. */
@@ -348,7 +341,6 @@ export interface GuiClient extends DecorateClient, TitleBarClient {
   mountChatbarButton(opts: MountChatbarButtonOptions): () => void;
   updateChatbarButton(opts: Partial<MountChatbarButtonOptions> & { id: string }): void;
   unmountChatbarButton(buttonId: string): void;
-  addContextMenuItem(opts: ContextMenuItemOptions): void;
   registerSettingsSection(opts: SettingsSectionOptions): void;
   registerSettingsSchema?(defs: PluginSettingDef[]): void;
   openModal(opts: OpenModalOptions): () => void;
@@ -748,6 +740,12 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
     else drawnOn(host).modals.drop(modalId);
   };
 
+  const contextMenu = createContextMenu({
+    raw: () => resolveHost().gui,
+    pluginId: pluginIdOf,
+    bind: (run) => bindClick(resolveHost(), run),
+    drawn: () => drawnOn(resolveHost()).menuItems,
+  });
   const gui: GuiClient = {
     ...createTitleBar(() => resolveHost().gui, {
       pluginId: pluginIdOf,
@@ -756,8 +754,10 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
       mounted: () => drawnOn(resolveHost()).titleBarButtons,
       drawn: () => drawnOn(resolveHost()).titleBar,
     }),
+    ...contextMenu,
     ...createDecorate({
       raw: () => resolveHost().gui,
+      menu: contextMenu,
       onEvent: (handlerId, handler) => slots.onEvent(handlerId, handler),
       flatten: (tree) => bindTreeHandlers(resolveHost(), tree),
       handlers: () => drawnOn(resolveHost()).handlers,
@@ -880,19 +880,6 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
       drawnOn(host).chatbar.set(opts.id, [spec.handler_id]);
     },
     unmountChatbarButton: (buttonId) => removeButton(resolveHost(), buttonId),
-    addContextMenuItem(opts) {
-      const host = resolveHost();
-      const handlerId = bindClick(host, opts.onClick);
-      const spec: ContextMenuItemSpec = {
-        item_id: opts.id,
-        plugin_id: pluginIdOf(),
-        label: opts.label,
-        danger: Boolean(opts.danger),
-        handler_id: handlerId,
-      };
-      host.gui?.addContextMenuItem(JSON.stringify(spec));
-      drawnOn(host).menuItems.set(opts.id, [handlerId]);
-    },
     registerSettingsSection(opts) {
       const host = resolveHost();
       const flat = bindTreeHandlers(host, opts.tree);

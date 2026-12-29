@@ -1,4 +1,5 @@
 mod account;
+mod context_menu;
 mod decorate;
 mod expressions;
 mod exact_json;
@@ -31,10 +32,10 @@ use sunrise_abi::ui::{
     ModalSpec, PluginSettingsSectionSpec,
 };
 use sunrise_abi::{
-    CommandDef, CommandInvocation, CommandResult, EndpointRuleSpec, GatewayEvent, GatewayEventRef,
+    CommandDef, CommandInvocation, CommandResult, EndpointRuleSpec,
     GatewayInterceptOutcome, HostBridge, HttpMethod, IntrinsicSize, KeybindDef, LayerOrder,
     NoticeLevel, NoticeRequest, PluginManifest, PluginPermission, PluginSettingDef,
-    PluginSvgQuotaTracker, PluginTitleBarButtonQuotaTracker, ReplyMove, RestRequest, RestResponse,
+    PluginSvgQuotaTracker, PluginTitleBarButtonQuotaTracker, ReplyMove, RestRequest,
     ScrollPolicy, SlotCommitBatch,
     Snowflake, StyleProps, TemplateDef, UiEvent, UiNode, UiOp,
     normalize_and_validate_plugin_svg_path, validate_plugin_svg_bytes,
@@ -42,6 +43,7 @@ use sunrise_abi::{
 
 use crate::commands::CommandRegistry;
 use crate::error::RuntimeError;
+use crate::events::{GatewayCall, Listener, RequestAnswer, RequestCall, ResponseCall, json_of};
 use crate::ipc_rpc::{ActivityPayload, IpcRpcClient};
 use crate::permissions::{
     PermissionBroker, enforce_caller_scope, sanitize_ui_nodes, sanitize_ui_ops,
@@ -1005,344 +1007,118 @@ impl JsHost {
         })
     }
 
-    pub fn dispatch_gateway_event(
+    fn call_listener(
         &self,
-        event: &GatewayEvent,
-    ) -> Result<GatewayInterceptOutcome, RuntimeError> {
-        self.dispatch_gateway_event_ref(event.as_ref())
+        plugin_id: &str,
+        handle: &JsPluginRef,
+        event_tag: &str,
+        arg1: &str,
+        arg2: Option<&str>,
+    ) -> Result<Option<String>, RuntimeError> {
+        let answer = handle.call_dispatcher(event_tag, arg1, arg2);
+        if let Err(err) = &answer
+            && let Some(plugin) = self.plugins.lock().get_mut(plugin_id)
+        {
+            plugin.last_error = Some(err.to_string());
+        }
+        answer
     }
 
-    pub fn dispatch_gateway_event_ref(
-        &self,
-        event: GatewayEventRef<'_>,
-    ) -> Result<GatewayInterceptOutcome, RuntimeError> {
-        let mut targets: Vec<(String, JsPluginRef, Vec<u32>, PermissionBroker)> = {
-            let plugins = self.plugins.lock();
-            plugins
-                .iter()
-                .filter(|(_, p)| p.broker.has(PluginPermission::GATEWAY_LISTEN))
-                .filter_map(|(id, p)| {
-                    let listeners = p.host_state.list_gateway_listeners(event.name);
-                    let has_matching_hook = p.has_gateway_hook
-                        && (p.manifest.subscribed_events.is_empty()
-                            || p.manifest
-                                .subscribed_events
-                                .iter()
-                                .any(|e| e == "*" || e.eq_ignore_ascii_case(event.name)));
-                    if listeners.is_empty() && !has_matching_hook {
-                        return None;
-                    }
-                    Some((id.clone(), p.as_ref_handle(), listeners, p.broker.clone()))
-                })
-                .collect()
-        };
-        if targets.is_empty() {
-            return Ok(GatewayInterceptOutcome::Pass);
+    pub(crate) fn gateway_listeners(&self, event_name: &str) -> Vec<Listener<GatewayCall<'_>>> {
+        let mut listeners: Vec<Listener<GatewayCall<'_>>> = Vec::new();
+        for (plugin_id, plugin) in self.plugins.lock().iter() {
+            if !plugin.broker.has(PluginPermission::GATEWAY_LISTEN) {
+                continue;
+            }
+            let ids = plugin.host_state.list_gateway_listeners(event_name);
+            let is_hooked = plugin.has_gateway_hook
+                && (plugin.manifest.subscribed_events.is_empty()
+                    || plugin
+                        .manifest
+                        .subscribed_events
+                        .iter()
+                        .any(|e| e == "*" || e.eq_ignore_ascii_case(event_name)));
+            let ids: Vec<Option<String>> = match ids.is_empty() {
+                true if is_hooked => vec![None],
+                _ => ids.into_iter().map(|id| Some(id.to_string())).collect(),
+            };
+            for id in ids {
+                let (handle, id_of) = (plugin.as_ref_handle(), plugin_id.clone());
+                let call: GatewayCall<'_> = Box::new(move |event, json| {
+                    let json = json_of(event, json)?;
+                    let answer = match &id {
+                        Some(id) => {
+                            self.call_listener(&id_of, &handle, "gateway_listener", id, Some(json))
+                        }
+                        None => self.call_listener(&id_of, &handle, "gateway_hook", json, None),
+                    }?;
+                    Ok(answer.map_or(GatewayInterceptOutcome::Pass, |raw| parse_gateway_outcome(&raw)))
+                });
+                listeners.push(Listener {
+                    plugin_id: plugin_id.clone(),
+                    can_change: plugin.broker.has(PluginPermission::GATEWAY_MUTATE),
+                    call,
+                });
+            }
         }
-        targets.sort_by(|a, b| a.0.cmp(&b.0));
+        listeners
+    }
 
-        let mut mutated_payload: Option<String> = None;
-        let mut cached_event_json: Option<String> = None;
-        for (plugin_id, handle, listeners, broker) in targets {
-            if !listeners.is_empty() {
-                for id in listeners {
-                    let id_str = id.to_string();
-                    let event_json = match cached_event_json.as_deref() {
-                        Some(json) => json,
+    pub(crate) fn request_listeners(&self) -> Vec<Listener<RequestCall<'_>>> {
+        let mut listeners: Vec<Listener<RequestCall<'_>>> = Vec::new();
+        for (plugin_id, plugin) in self.plugins.lock().iter() {
+            if !plugin.broker.has(PluginPermission::REST_INTERCEPT) {
+                continue;
+            }
+            let ids = plugin.host_state.rest_req_listeners.lock().clone();
+            let hook = plugin.has_rest_request_hook.then_some(None);
+            for id in ids.into_iter().map(|id| Some(id.to_string())).chain(hook) {
+                let (handle, id_of) = (plugin.as_ref_handle(), plugin_id.clone());
+                let call: RequestCall<'_> = Box::new(move |request, json| {
+                    let json = json_of(request, json)?;
+                    let answer = match &id {
+                        Some(id) => {
+                            self.call_listener(&id_of, &handle, "rest_request", id, Some(json))
+                        }
+                        None => self.call_listener(&id_of, &handle, "rest_request_hook", json, None),
+                    }?;
+                    Ok(answer.map_or(RequestAnswer::Pass, |raw| parse_request_answer(&raw)))
+                });
+                listeners.push(Listener { plugin_id: plugin_id.clone(), can_change: true, call });
+            }
+        }
+        listeners
+    }
+
+    pub(crate) fn response_listeners(&self, sender: &str) -> Vec<Listener<ResponseCall<'_>>> {
+        let mut listeners: Vec<Listener<ResponseCall<'_>>> = Vec::new();
+        for (plugin_id, plugin) in self.plugins.lock().iter() {
+            if plugin_id == sender || !plugin.broker.has(PluginPermission::REST_INTERCEPT) {
+                continue;
+            }
+            let ids = plugin.host_state.rest_resp_listeners.lock().clone();
+            let hook = plugin.has_rest_response_hook.then_some(None);
+            for id in ids.into_iter().map(Some).chain(hook) {
+                let (handle, id_of) = (plugin.as_ref_handle(), plugin_id.clone());
+                let call: ResponseCall<'_> = Box::new(move |(request, req), (response, resp)| {
+                    let (req, resp) = (json_of(request, req)?, json_of(response, resp)?);
+                    let answer = match id {
+                        Some(id) => {
+                            let both = serde_json::json!({ "id": id, "req": req, "resp": resp });
+                            let both = both.to_string();
+                            self.call_listener(&id_of, &handle, "rest_response", &both, None)
+                        }
                         None => {
-                            let current = GatewayEventRef {
-                                payload_json: mutated_payload
-                                    .as_deref()
-                                    .unwrap_or(event.payload_json),
-                                ..event
-                            };
-                            cached_event_json.insert(serialize_dispatch_payload(&current)?)
+                            let tag = "rest_response_hook";
+                            self.call_listener(&id_of, &handle, tag, req, Some(resp))
                         }
-                    };
-                    let outcome_opt =
-                        match handle.call_dispatcher("gateway_listener", &id_str, Some(event_json))
-                        {
-                            Ok(opt) => opt,
-                            Err(err) => {
-                                let msg = err.to_string();
-                                self.bridge.log_plugin(&plugin_id, "error", &msg);
-                                if let Some(p) = self.plugins.lock().get_mut(&plugin_id) {
-                                    p.last_error = Some(msg);
-                                }
-                                continue;
-                            }
-                        };
-                    if let Some(raw) = outcome_opt {
-                        match parse_gateway_outcome(&raw) {
-                            GatewayInterceptOutcome::Pass => {}
-                            GatewayInterceptOutcome::Drop => {
-                                if broker.has(PluginPermission::GATEWAY_MUTATE) {
-                                    return Ok(GatewayInterceptOutcome::Drop);
-                                }
-                            }
-                            GatewayInterceptOutcome::MutateJson(next_json) => {
-                                if broker.has(PluginPermission::GATEWAY_MUTATE) {
-                                    mutated_payload = Some(next_json);
-                                    cached_event_json = None;
-                                }
-                            }
-                        }
-                    }
-                }
-            } else {
-                let event_json = match cached_event_json.as_deref() {
-                    Some(json) => json,
-                    None => {
-                        let current = GatewayEventRef {
-                            payload_json: mutated_payload
-                                .as_deref()
-                                .unwrap_or(event.payload_json),
-                            ..event
-                        };
-                        cached_event_json.insert(serialize_dispatch_payload(&current)?)
-                    }
-                };
-                let outcome_opt = match handle.call_dispatcher("gateway_hook", event_json, None) {
-                    Ok(opt) => opt,
-                    Err(err) => {
-                        let msg = err.to_string();
-                        self.bridge.log_plugin(&plugin_id, "error", &msg);
-                        if let Some(p) = self.plugins.lock().get_mut(&plugin_id) {
-                            p.last_error = Some(msg);
-                        }
-                        continue;
-                    }
-                };
-                if let Some(raw) = outcome_opt {
-                    match parse_gateway_outcome(&raw) {
-                        GatewayInterceptOutcome::Pass => {}
-                        GatewayInterceptOutcome::Drop => {
-                            if broker.has(PluginPermission::GATEWAY_MUTATE) {
-                                return Ok(GatewayInterceptOutcome::Drop);
-                            }
-                        }
-                        GatewayInterceptOutcome::MutateJson(next_json) => {
-                            if broker.has(PluginPermission::GATEWAY_MUTATE) {
-                                mutated_payload = Some(next_json);
-                                cached_event_json = None;
-                            }
-                        }
-                    }
-                }
+                    }?;
+                    Ok(answer.and_then(|raw| serde_json::from_str(raw.trim()).ok()))
+                });
+                listeners.push(Listener { plugin_id: plugin_id.clone(), can_change: true, call });
             }
         }
-        if let Some(payload_json) = mutated_payload {
-            Ok(GatewayInterceptOutcome::MutateJson(payload_json))
-        } else {
-            Ok(GatewayInterceptOutcome::Pass)
-        }
-    }
-
-    fn change_request(&self, plugin_id: &str, current: &mut RestRequest, next: RestRequest) {
-        if next.method != current.method || next.path != current.path {
-            let message = format!(
-                "permission violation: a plugin cannot turn {} {} into {} {}",
-                current.method.as_str(),
-                current.path,
-                next.method.as_str(),
-                next.path
-            );
-            return self.bridge.log_plugin(plugin_id, "warn", &message);
-        }
-        let mut next = next.scrubbed();
-        next.headers.retain(|name, _| !name.eq_ignore_ascii_case("host"));
-        let host = current.headers.iter().find(|(name, _)| name.eq_ignore_ascii_case("host"));
-        next.headers.extend(host.map(|(name, value)| (name.clone(), value.clone())));
-        *current = next;
-    }
-
-    pub fn dispatch_rest_request(&self, req: &RestRequest) -> Result<Option<RestRequest>, RuntimeError> {
-        if sunrise_abi::is_sensitive_rest_path(&req.path) {
-            return Ok(Some(req.clone()));
-        }
-        let mut targets: Vec<(String, JsPluginRef, Vec<u32>, bool)> = {
-            let plugins = self.plugins.lock();
-            plugins
-                .iter()
-                .filter(|(_, p)| p.broker.has(PluginPermission::REST_INTERCEPT))
-                .filter_map(|(id, p)| {
-                    let listeners = p.host_state.rest_req_listeners.lock().clone();
-                    if listeners.is_empty() && !p.has_rest_request_hook {
-                        return None;
-                    }
-                    Some((id.clone(), p.as_ref_handle(), listeners, p.has_rest_request_hook))
-                })
-                .collect()
-        };
-        if targets.is_empty() {
-            return Ok(Some(req.clone().scrubbed()));
-        }
-        targets.sort_by(|a, b| a.0.cmp(&b.0));
-
-        let mut current = req.clone().scrubbed();
-        let mut cached_req_json: Option<String> = None;
-        for (plugin_id, handle, listeners, has_hook) in targets {
-            for id in listeners {
-                let id_str = id.to_string();
-                let req_json = match cached_req_json.as_deref() {
-                    Some(json) => json,
-                    None => cached_req_json.insert(serialize_dispatch_payload(&current)?),
-                };
-                let res = match handle.call_dispatcher("rest_request", &id_str, Some(req_json)) {
-                    Ok(opt) => opt,
-                    Err(err) => {
-                        let msg = err.to_string();
-                        self.bridge.log_plugin(&plugin_id, "error", &msg);
-                        if let Some(p) = self.plugins.lock().get_mut(&plugin_id) {
-                            p.last_error = Some(msg);
-                        }
-                        continue;
-                    }
-                };
-                if let Some(raw) = res {
-                    let trimmed = raw.trim();
-                    if trimmed == "false" || trimmed == "\"cancel\"" || trimmed == "cancel" {
-                        return Ok(None);
-                    }
-                    if let Ok(next) = serde_json::from_str::<RestRequest>(trimmed) {
-                        self.change_request(&plugin_id, &mut current, next);
-                        cached_req_json = None;
-                    }
-                }
-            }
-            if has_hook {
-                let req_json = match cached_req_json.as_deref() {
-                    Some(json) => json,
-                    None => cached_req_json.insert(serialize_dispatch_payload(&current)?),
-                };
-                let hook_res = match handle.call_dispatcher("rest_request_hook", req_json, None) {
-                    Ok(opt) => opt,
-                    Err(err) => {
-                        let msg = err.to_string();
-                        self.bridge.log_plugin(&plugin_id, "error", &msg);
-                        if let Some(p) = self.plugins.lock().get_mut(&plugin_id) {
-                            p.last_error = Some(msg);
-                        }
-                        continue;
-                    }
-                };
-                if let Some(raw) = hook_res {
-                    let trimmed = raw.trim();
-                    if trimmed == "false" || trimmed == "\"cancel\"" || trimmed == "cancel" {
-                        return Ok(None);
-                    }
-                    if let Ok(next) = serde_json::from_str::<RestRequest>(trimmed) {
-                        self.change_request(&plugin_id, &mut current, next);
-                        cached_req_json = None;
-                    }
-                }
-            }
-        }
-        Ok(Some(current))
-    }
-
-    pub fn dispatch_rest_response(
-        &self,
-        req: &RestRequest,
-        resp: &RestResponse,
-    ) -> Result<RestResponse, RuntimeError> {
-        self.dispatch_rest_response_of("", req, resp)
-    }
-
-    pub fn dispatch_rest_response_of(
-        &self,
-        sender: &str,
-        req: &RestRequest,
-        resp: &RestResponse,
-    ) -> Result<RestResponse, RuntimeError> {
-        if sunrise_abi::is_sensitive_rest_path(&req.path) {
-            return Ok(resp.clone());
-        }
-        let mut targets: Vec<(String, JsPluginRef, Vec<u32>, bool)> = {
-            let plugins = self.plugins.lock();
-            plugins
-                .iter()
-                .filter(|(id, p)| *id != sender && p.broker.has(PluginPermission::REST_INTERCEPT))
-                .filter_map(|(id, p)| {
-                    let listeners = p.host_state.rest_resp_listeners.lock().clone();
-                    if listeners.is_empty() && !p.has_rest_response_hook {
-                        return None;
-                    }
-                    Some((id.clone(), p.as_ref_handle(), listeners, p.has_rest_response_hook))
-                })
-                .collect()
-        };
-        if targets.is_empty() {
-            return Ok(resp.clone().scrubbed());
-        }
-        targets.sort_by(|a, b| a.0.cmp(&b.0));
-
-        let mut current = resp.clone().scrubbed();
-        let mut cached_req_json: Option<String> = None;
-        let mut cached_resp_json: Option<String> = None;
-        for (plugin_id, handle, listeners, has_hook) in targets {
-            for id in listeners {
-                let req_json = match cached_req_json.as_deref() {
-                    Some(json) => json,
-                    None => cached_req_json.insert(serialize_dispatch_payload(&req.clone().scrubbed())?),
-                };
-                let resp_json = match cached_resp_json.as_deref() {
-                    Some(json) => json,
-                    None => cached_resp_json.insert(serialize_dispatch_payload(&current)?),
-                };
-                let payload = serde_json::json!({
-                    "id": id,
-                    "req": req_json,
-                    "resp": resp_json,
-                })
-                .to_string();
-                let res = match handle.call_dispatcher("rest_response", &payload, None) {
-                    Ok(opt) => opt,
-                    Err(err) => {
-                        let msg = err.to_string();
-                        self.bridge.log_plugin(&plugin_id, "error", &msg);
-                        if let Some(p) = self.plugins.lock().get_mut(&plugin_id) {
-                            p.last_error = Some(msg);
-                        }
-                        continue;
-                    }
-                };
-                if let Some(raw) = res {
-                    if let Ok(next) = serde_json::from_str::<RestResponse>(raw.trim()) {
-                        current = next.scrubbed();
-                        cached_resp_json = None;
-                    }
-                }
-            }
-            if has_hook {
-                let req_json = match cached_req_json.as_deref() {
-                    Some(json) => json,
-                    None => cached_req_json.insert(serialize_dispatch_payload(&req.clone().scrubbed())?),
-                };
-                let resp_json = match cached_resp_json.as_deref() {
-                    Some(json) => json,
-                    None => cached_resp_json.insert(serialize_dispatch_payload(&current)?),
-                };
-                let hook_res = match handle.call_dispatcher("rest_response_hook", req_json, Some(resp_json)) {
-                    Ok(opt) => opt,
-                    Err(err) => {
-                        let msg = err.to_string();
-                        self.bridge.log_plugin(&plugin_id, "error", &msg);
-                        if let Some(p) = self.plugins.lock().get_mut(&plugin_id) {
-                            p.last_error = Some(msg);
-                        }
-                        continue;
-                    }
-                };
-                if let Some(raw) = hook_res {
-                    if let Ok(next) = serde_json::from_str::<RestResponse>(raw.trim()) {
-                        current = next.scrubbed();
-                        cached_resp_json = None;
-                    }
-                }
-            }
-        }
-        Ok(current)
+        listeners
     }
 
     pub fn dispatch_ui_event(
@@ -1559,7 +1335,7 @@ impl JsHost {
     }
 }
 
-fn serialize_dispatch_payload<T: serde::Serialize>(val: &T) -> Result<String, RuntimeError> {
+pub(crate) fn serialize_dispatch_payload<T: serde::Serialize>(val: &T) -> Result<String, RuntimeError> {
     #[cfg(test)]
     dispatch_metrics::record_serialize();
     Ok(serde_json::to_string(val)?)
@@ -1629,7 +1405,15 @@ fn parse_snowflake(raw: &str) -> Result<Snowflake, RuntimeError> {
         .map_err(|_| RuntimeError::InvalidArgument(format!("invalid snowflake id: '{raw}'")))
 }
 
-fn parse_gateway_outcome(raw: &str) -> GatewayInterceptOutcome {
+fn parse_request_answer(raw: &str) -> RequestAnswer {
+    let raw = raw.trim();
+    if matches!(raw, "false" | "\"cancel\"" | "cancel") {
+        return RequestAnswer::Cancel;
+    }
+    serde_json::from_str(raw).map_or(RequestAnswer::Pass, RequestAnswer::Change)
+}
+
+pub(crate) fn parse_gateway_outcome(raw: &str) -> GatewayInterceptOutcome {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed == "null" || trimmed == "undefined" || trimmed == "\"Pass\"" || trimmed == "Pass" {
         return GatewayInterceptOutcome::Pass;
@@ -1865,6 +1649,11 @@ globalThis.__sunrise_dispatch = function(tag, a, b) {
         try { parsedVal = JSON.parse(b); } catch (_) {}
         if (ps && typeof ps.onSettingChange === "function") { ps.onSettingChange(a, parsedVal); }
         return null;
+    }
+    if (tag === "menu_filter") {
+        var mf = globalThis.__sunrise_menu_filters[a];
+        var look = mf ? mf(b) : null;
+        return look && typeof look === "object" ? JSON.stringify(look) : Boolean(look);
     }
     if (tag === "shows_activity") {
         var la = globalThis.__sunrise_activity_listeners;
@@ -2103,6 +1892,7 @@ fn install_host_globals<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Res
     }
     decorate::add_to(ctx, &gui, state.clone())?;
     title_bar::add_to(ctx, &gui, state.clone())?;
+    context_menu::add_to(ctx, &gui, state.clone())?;
     host.set("gui", gui)
         .map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
 
@@ -3607,29 +3397,6 @@ fn build_gui_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result<
 
     let st = state.clone();
     gui.set(
-        "addContextMenuItem",
-        Function::new(ctx.clone(), move |ctx: Ctx<'js>, item_json: String| -> rquickjs::Result<()> {
-            st.broker
-                .require(PluginPermission::UI_SLOTS, "gui.addContextMenuItem")
-                .map_err(|e| throw_js(&ctx, e))?;
-            let mut spec: ContextMenuItemSpec = serde_json::from_str(&item_json)
-                .map_err(|e| throw_js(&ctx, e.into()))?;
-            spec.plugin_id = st.plugin_id.clone();
-            if st.is_staging() {
-                st.pending.lock().context_menu_items.push(spec);
-                Ok(())
-            } else {
-                st.bridge
-                    .add_context_menu_item(spec)
-                    .map_err(|e| throw_js(&ctx, e.into()))
-            }
-        })
-        .map_err(make_err)?,
-    )
-    .map_err(make_err)?;
-
-    let st = state.clone();
-    gui.set(
         "registerSettingsSection",
         Function::new(ctx.clone(), move |ctx: Ctx<'js>, section_json: String| -> rquickjs::Result<()> {
             st.broker
@@ -3874,8 +3641,9 @@ mod dispatch_metrics {
 #[cfg(test)]
 mod dispatch_tests {
     use super::*;
+    use crate::events;
     use sunrise_abi::{
-        BridgeError, CompiledStylesheet, SlotStatus,
+        BridgeError, CompiledStylesheet, GatewayEvent, RestResponse, SlotStatus,
     };
 
     #[derive(Default)]
@@ -4043,6 +3811,18 @@ mod dispatch_tests {
         }
     }
 
+    fn tell(host: &JsHost, event: &GatewayEvent) -> GatewayInterceptOutcome {
+        events::run_gateway(&DummyBridge, host.gateway_listeners(&event.name), event.as_ref())
+    }
+
+    fn ask(host: &JsHost, request: &RestRequest) -> Option<RestRequest> {
+        events::run_request(&DummyBridge, host.request_listeners(), request)
+    }
+
+    fn answer(host: &JsHost, request: &RestRequest, response: &RestResponse) -> RestResponse {
+        events::run_response(&DummyBridge, host.response_listeners(""), request, response)
+    }
+
     #[test]
     fn hook_presence_probed_on_load_and_updated_on_reload() {
         let host = make_host();
@@ -4136,7 +3916,7 @@ mod dispatch_tests {
             synthetic: false,
         };
         dispatch_metrics::reset();
-        let outcome = host.dispatch_gateway_event(&unmatched).expect("unmatched");
+        let outcome = tell(&host, &unmatched);
         assert_eq!(outcome, GatewayInterceptOutcome::Pass);
         assert_eq!(dispatch_metrics::snapshot(), (0, 0));
 
@@ -4149,7 +3929,7 @@ mod dispatch_tests {
             synthetic: false,
         };
         dispatch_metrics::reset();
-        let outcome = host.dispatch_gateway_event(&matched).expect("matched");
+        let outcome = tell(&host, &matched);
         assert_eq!(outcome, GatewayInterceptOutcome::Pass);
         assert_eq!(dispatch_metrics::snapshot(), (3, 1));
 
@@ -4162,7 +3942,7 @@ mod dispatch_tests {
             body: Some(r#"{"content":"hello"}"#.to_owned()),
         };
         dispatch_metrics::reset();
-        let out_req = host.dispatch_rest_request(&req).expect("rest req").expect("not cancelled");
+        let out_req = ask(&host, &req).expect("not cancelled");
         assert!(!out_req.headers.contains_key("authorization"));
         assert_eq!(dispatch_metrics::snapshot(), (3, 1));
 
@@ -4177,7 +3957,7 @@ mod dispatch_tests {
             body: r#"{"ok":true}"#.to_owned(),
         };
         dispatch_metrics::reset();
-        let out_resp = host.dispatch_rest_response(&req, &resp).expect("rest resp");
+        let out_resp = answer(&host, &req, &resp);
         assert!(!out_resp.headers.contains_key("set-cookie"));
         assert_eq!(dispatch_metrics::snapshot(), (0, 0));
     }
@@ -4247,7 +4027,7 @@ mod dispatch_tests {
             synthetic: false,
         };
         dispatch_metrics::reset();
-        let gw_out = host.dispatch_gateway_event(&evt).expect("gw");
+        let gw_out = tell(&host, &evt);
         assert_eq!(
             gw_out,
             GatewayInterceptOutcome::MutateJson(r#"{"content":"start:a:b"}"#.to_owned())
@@ -4262,7 +4042,7 @@ mod dispatch_tests {
             body: Some("/test".to_owned()),
         };
         dispatch_metrics::reset();
-        let req_out = host.dispatch_rest_request(&req).expect("req").expect("some");
+        let req_out = ask(&host, &req).expect("some");
         assert_eq!(req_out.body.as_deref(), Some("/test?a=1&b=2"));
         assert_eq!(dispatch_metrics::snapshot(), (2, 2));
 
@@ -4272,7 +4052,7 @@ mod dispatch_tests {
             body: "body".to_owned(),
         };
         dispatch_metrics::reset();
-        let resp_out = host.dispatch_rest_response(&req, &resp).expect("resp");
+        let resp_out = answer(&host, &req, &resp);
         assert_eq!(resp_out.body, "body:a:b");
         // 2 JS calls, 3 serializations (1 for req_json + 1 for initial resp + 1 after A mutated resp).
         assert_eq!(dispatch_metrics::snapshot(), (2, 3));

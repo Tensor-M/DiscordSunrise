@@ -1,11 +1,9 @@
-pub mod json;
 pub mod lexer;
 pub mod render;
 
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
-pub use json::{spans_to_json, transform_payload_json, ui_op_to_json};
 pub use lexer::{extract_fenced_blocks, tokenize, FencedBlock, Language, Token, TokenType};
 pub use render::{
     build_highlight_tree, highlight_spans, token_class, token_rgba, ColorValue, ColoredSpan, Edges,
@@ -13,19 +11,15 @@ pub use render::{
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PluginInfo {
-    pub id: String,
-    pub name: String,
-    pub version: String,
-    pub description: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandResult {
     pub ok: bool,
     pub reply_text: Option<String>,
     pub send_content: Option<String>,
 }
+
+#[used]
+#[cfg_attr(target_arch = "wasm32", link_section = "sunrise-plugin")]
+static INFO: [u8; include_bytes!("info.json").len()] = *include_bytes!("info.json");
 
 static STARTED: AtomicBool = AtomicBool::new(false);
 static SHOW_LINE_NUMBERS: AtomicBool = AtomicBool::new(true);
@@ -36,16 +30,6 @@ fn current_palette() -> PaletteName {
         1 => PaletteName::Gruvbox,
         2 => PaletteName::Monokai,
         _ => PaletteName::Midnight,
-    }
-}
-
-pub fn describe() -> PluginInfo {
-    PluginInfo {
-        id: "code-highlight".to_owned(),
-        name: "Code Highlight".to_owned(),
-        version: "0.1.0".to_owned(),
-        description: "Highlights fenced code blocks for Rust, JS/TS, JSON, Python, CSS, and Bash into colored UiNode spans."
-            .to_owned(),
     }
 }
 
@@ -89,17 +73,6 @@ pub fn on_setting_change(key: &str, value_json: &str) -> Result<(), String> {
         }
         _ => Err(format!("unknown setting: {key}")),
     }
-}
-
-pub fn transform_code_block(language: &str, code: &str) -> Option<String> {
-    if code.is_empty() {
-        return None;
-    }
-    let palette = current_palette();
-    let show_lines = SHOW_LINE_NUMBERS.load(Ordering::Relaxed);
-    let spans = highlight_spans(language, code, palette);
-    let op = build_highlight_tree(language, code, palette, show_lines, 1);
-    Some(transform_payload_json(language, code, &spans, &op))
 }
 
 pub fn highlight_markdown(markdown: &str) -> Vec<(FencedBlock, UiOp)> {
@@ -214,39 +187,6 @@ pub extern "C" fn sunrise_on_start() -> u32 {
 #[no_mangle]
 pub extern "C" fn sunrise_on_stop() {
     on_stop();
-}
-
-#[no_mangle]
-pub extern "C" fn sunrise_describe() -> u64 {
-    let info = describe();
-    let mut out = String::from("{\"id\":");
-    json::push_escaped_str(&mut out, &info.id);
-    out.push_str(",\"name\":");
-    json::push_escaped_str(&mut out, &info.name);
-    out.push_str(",\"version\":");
-    json::push_escaped_str(&mut out, &info.version);
-    out.push_str(",\"description\":");
-    json::push_escaped_str(&mut out, &info.description);
-    out.push('}');
-    pack_string(out)
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn sunrise_transform_code_block(
-    lang_ptr: *const u8,
-    lang_len: usize,
-    code_ptr: *const u8,
-    code_len: usize,
-) -> u64 {
-    if lang_ptr.is_null() || code_ptr.is_null() {
-        return 0;
-    }
-    let lang = std::str::from_utf8(std::slice::from_raw_parts(lang_ptr, lang_len)).unwrap_or("");
-    let code = std::str::from_utf8(std::slice::from_raw_parts(code_ptr, code_len)).unwrap_or("");
-    match transform_code_block(lang, code) {
-        Some(json_str) => pack_string(json_str),
-        None => 0,
-    }
 }
 
 #[no_mangle]

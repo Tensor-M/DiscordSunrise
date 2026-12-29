@@ -17,8 +17,6 @@ bitflags! {
 
         const GPUI_STYLE_PATCH   = 1 << 20;
         const NATIVE_DIV_SPLICE  = 1 << 21;
-        const LEYLINE_MENUS      = 1 << 22;
-        const LEYLINE_MODALS     = 1 << 23;
         const SETTINGS_PAGE      = 1 << 24;
         const MESSAGE_SLOTS      = 1 << 25;
         const SHELL_SLOTS        = 1 << 26;
@@ -65,8 +63,6 @@ impl SunriseCaps {
     pub fn tier2() -> Self {
         Self::GPUI_STYLE_PATCH
             | Self::NATIVE_DIV_SPLICE
-            | Self::LEYLINE_MENUS
-            | Self::LEYLINE_MODALS
             | Self::SETTINGS_PAGE
             | Self::MESSAGE_SLOTS
             | Self::SHELL_SLOTS

@@ -34,9 +34,9 @@ pub use proto::{
     extract_gateway_meta, is_high_frequency_event, parse_snowflake_value,
 };
 pub use rest::{
-    BucketState, HttpRestTransport, RateLimitTracker, RestAllowlist, RestHookId, RestHookOutcome,
+    BucketState, HttpRestTransport, RateLimitTracker, RestAllowlist, RestHookOutcome,
     RestPipeline, RestResponseHookOutcome, RestTransport, TokenBlindRestClient, TransportDone,
-    is_scrubbed_header, route_bucket_key, scrub_btree_headers, scrub_header_map,
+    is_scrubbed_header, route_bucket_key, scrub_btree_headers,
     scrub_request_for_plugin, scrub_response_for_plugin,
 };
 pub use shadow_store::{

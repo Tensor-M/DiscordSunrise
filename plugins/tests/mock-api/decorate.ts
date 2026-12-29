@@ -13,10 +13,8 @@ export function createMockDecorate(send: (handlerId: number, eventJson: string) 
     canReplaceStatusDots: true,
     canShowMenuTranslate: true,
     isMenuTranslateTaken: false,
-    canAddMessageMenuItem: true,
   };
   let menuTranslate: number | null = null;
-  const messageItems = new Map<number, { label: string; icon: string | null; shown: Set<string> }>();
   const raw: RawDecorate = {
     canReplaceStatusDots: () => state.canReplaceStatusDots,
     addDecorator: (prefix, handlerId, beside, placeJson) =>
@@ -41,21 +39,6 @@ export function createMockDecorate(send: (handlerId: number, eventJson: string) 
     hideMenuTranslate(handlerId) {
       if (menuTranslate === handlerId) menuTranslate = null;
     },
-    canAddMessageMenuItem: () => state.canAddMessageMenuItem,
-    addMessageMenuItem: (label, icon, handlerId) => void messageItems.set(handlerId, { label, icon, shown: new Set() }),
-    showMessageMenuItem(handlerId, idsJson, isShown) {
-      const item = messageItems.get(handlerId);
-      if (!item) return;
-      if (idsJson === null) {
-        if (!isShown) item.shown.clear();
-        return;
-      }
-      for (const id of JSON.parse(idsJson) as string[]) {
-        if (isShown) item.shown.add(id);
-        else item.shown.delete(id);
-      }
-    },
-    removeMessageMenuItem: (handlerId) => void messageItems.delete(handlerId),
   };
   const see = (rows: Rows, id: string) => {
     const row = rows.get(id);
@@ -88,27 +71,15 @@ export function createMockDecorate(send: (handlerId: number, eventJson: string) 
     pressMenuTranslate(id: string, language: string | null = null) {
       if (menuTranslate !== null) send(menuTranslate, JSON.stringify({ Submit: JSON.stringify({ id, language }) }));
     },
-    messageMenu(id: string) {
-      return [...messageItems.values()].flatMap(({ label, icon, shown }) => (shown.has(id) ? [{ label, icon }] : []));
-    },
-    pressMessageMenu(id: string, label: string) {
-      for (const [handlerId, item] of messageItems) {
-        if (item.label === label && item.shown.has(id)) send(handlerId, JSON.stringify({ Submit: id }));
-      }
-    },
-    get messageMenuItems() {
-      return messageItems.size;
-    },
     clear() {
       decorators.clear();
       menuTranslate = null;
-      messageItems.clear();
     },
     get shownNodes(): UiNode[] {
       return [...decorators.values()].flatMap(({ rows }) => [...rows.values()].flatMap((row) => row?.nodes ?? []));
     },
     get listeners() {
-      return [...decorators.keys(), ...(menuTranslate === null ? [] : [menuTranslate]), ...messageItems.keys()];
+      return [...decorators.keys(), ...(menuTranslate === null ? [] : [menuTranslate])];
     },
     show(name: string): UiNode[][] {
       return drawings(name).flatMap(({ root, nodes }) => (root == null ? [] : [nodes ?? []]));

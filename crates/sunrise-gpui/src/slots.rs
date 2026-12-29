@@ -6,7 +6,7 @@ use slotmap::{DefaultKey, SlotMap};
 use std::collections::BTreeMap;
 use sunrise_abi::{
     BridgeError, CANONICAL_SLOTS, ColorValue, Edges, ExprValue, IntrinsicSize, NodeId,
-    SLOT_CHANNEL_LIST_DECORATOR, SLOT_CHATBAR_BUTTON, SLOT_CONTEXT_MENU, SLOT_HEADERBAR_ACTION,
+    SLOT_CHANNEL_LIST_DECORATOR, SLOT_CHATBAR_BUTTON, SLOT_HEADERBAR_ACTION,
     SLOT_MEMBER_LIST_DECORATOR, SLOT_MESSAGE_ACCESSORY, SLOT_MESSAGE_AUTHOR, SLOT_MESSAGE_HEADER,
     SLOT_MESSAGE_POPOVER, SLOT_MESSAGE_ROW, SLOT_MESSAGE_TIME, SLOT_PROFILE_BADGE,
     SLOT_SERVER_LIST_ITEM, SLOT_SETTINGS_PAGE, SLOT_USER_AREA_BUTTON, SLOT_USER_AREA_PANEL,
@@ -459,7 +459,6 @@ impl MountedSlotTree {
 
 const QUARANTINED_GLOBAL: u8 = 1 << 0;
 const QUARANTINED_MESSAGE_SLOTS: u8 = 1 << 1;
-const QUARANTINED_LEYLINE_MENU_COPY: u8 = 1 << 2;
 const QUARANTINED_SETTINGS_SIDEBAR: u8 = 1 << 3;
 const QUARANTINED_SHELL_SLOTS: u8 = 1 << 4;
 const QUARANTINED_NATIVE_DIV_SPLICE: u8 = 1 << 5;
@@ -479,7 +478,6 @@ impl SlotStatusSnapshot {
             match q.as_str() {
                 "gpui_div_new" | "gpui_div_into_any" => quarantined_mask |= QUARANTINED_GLOBAL,
                 "message_slots" => quarantined_mask |= QUARANTINED_MESSAGE_SLOTS,
-                "leyline_menu_copy" => quarantined_mask |= QUARANTINED_LEYLINE_MENU_COPY,
                 "settings_sidebar" => quarantined_mask |= QUARANTINED_SETTINGS_SIDEBAR,
                 "shell_slots" => quarantined_mask |= QUARANTINED_SHELL_SLOTS,
                 "native_div_splice" => quarantined_mask |= QUARANTINED_NATIVE_DIV_SPLICE,
@@ -504,11 +502,6 @@ impl SlotStatusSnapshot {
                 SunriseCaps::NATIVE_DIV_SPLICE | SunriseCaps::MESSAGE_SLOTS,
                 "message_slots",
                 QUARANTINED_MESSAGE_SLOTS,
-            ),
-            SLOT_CONTEXT_MENU => (
-                SunriseCaps::LEYLINE_MENUS,
-                "leyline_menu_copy",
-                QUARANTINED_LEYLINE_MENU_COPY,
             ),
             SLOT_SETTINGS_PAGE => (
                 SunriseCaps::NATIVE_DIV_SPLICE | SunriseCaps::SETTINGS_PAGE,

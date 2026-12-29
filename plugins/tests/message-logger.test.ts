@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { createSunriseClient, type LoadedMessage } from "@sunrise/sdk";
 import messageLogger from "../builtin/message-logger.ts";
+import { menuTarget } from "./mock-api/context-menu.ts";
 import { createMockHost } from "./mock-host.ts";
 
 const message = (id: string, content: string, more: Partial<LoadedMessage> = {}): LoadedMessage => ({
@@ -62,7 +63,8 @@ describe("MessageLogger", () => {
     host.decorate.show(`message-content-${id}`).flat().flatMap(({ widget_type }) =>
       typeof widget_type === "object" && "Text" in widget_type ? [widget_type.Text] : []);
   const isRed = (id: string) => host.decorate.styles(`msg-${id}`).some(({ bg }) => bg != null);
-  const menu = (id: string) => host.decorate.messageMenu(id).map(({ label }) => label);
+  const on = (messageId: string) => menuTarget("message", { messageId });
+  const menu = (id: string) => host.contextMenu.open(on(id)).map(({ label }) => label);
 
   test("a deleted message stays, and Discord still deletes it", () => {
     load("1", "hello", { attachments: [{ id: "9", filename: "cat.png", url: "", size: 1 }] });
@@ -158,9 +160,9 @@ describe("MessageLogger", () => {
     expect(menu("1")).toEqual([]);
     remove("1");
     expect(menu("1")).toEqual(["Clear History"]);
-    expect(host.decorate.messageMenu("1")[0].icon).toBe("icons/ChatX.svg");
+    expect(host.contextMenu.open(on("1"))[0].icon).toBe("icons/ChatX.svg");
     expect(menu("2")).toEqual([]);
-    host.decorate.pressMessageMenu("1", "Clear History");
+    host.contextMenu.press(on("1"), "Clear History");
     expect([menu("1"), texts("1"), isRed("1"), host.loaded.kept.size]).toEqual([[], [], false, 0]);
   });
 
@@ -170,7 +172,7 @@ describe("MessageLogger", () => {
     load("1", "two");
     change("1", "three");
     expect([menu("1"), texts("1")]).toEqual([["Clear History"], ["two", "one"]]);
-    host.decorate.pressMessageMenu("1", "Clear History");
+    host.contextMenu.press(on("1"), "Clear History");
     expect([menu("1"), texts("1")]).toEqual([[], []]);
     load("1", "three");
     change("1", "four");
@@ -185,7 +187,7 @@ describe("MessageLogger", () => {
 
   test("works in versions of Sunrise that cannot add to the menu", () => {
     messageLogger.stop();
-    host.decorate.state.canAddMessageMenuItem = false;
+    host.contextMenu.state.canAdd = false;
     messageLogger.start();
     load("1");
     remove("1");
@@ -207,7 +209,7 @@ describe("MessageLogger", () => {
     messageLogger.stop();
     expect(host.loaded.kept.size).toBe(0);
     expect(host.decorate.prefixes).toEqual([]);
-    expect(host.decorate.messageMenuItems).toBe(0);
+    expect(host.contextMenu.state.items).toEqual([]);
     expect(host.loaded.listening).toBe(0);
   });
 
