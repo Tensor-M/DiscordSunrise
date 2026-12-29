@@ -40,7 +40,7 @@ use sunrise_gpui::prepaint::{
     prepaint_recorded_hits,
 };
 use sunrise_gpui::read_all::{ReadMode, mark_read};
-use sunrise_gpui::scope_tree::is_seam3_active;
+use sunrise_gpui::theme_colors::{can_change_colors, is_theme_waiting, palette_builds};
 use sunrise_gpui::settings_nav::{settings_sidebar_click_count, settings_sidebar_splice_count};
 use sunrise_gpui::slash_commands::{
     are_option_fields_installed, held_messages, hold_messages, is_command_list_hook_installed,
@@ -570,7 +570,14 @@ fn build_status_response(
     data.insert("committed_hitboxes".to_owned(), json!(committed_hitbox_count()));
     data.insert("dcomp_attached".to_owned(), json!(dcomp_attached));
     data.insert("dcomp_fallbacks".to_owned(), json!(set_root_fallback_count()));
-    data.insert("seam3_active".to_owned(), json!(is_seam3_active()));
+    data.insert(
+        "theme_colors".to_owned(),
+        json!({
+            "can_change": can_change_colors(),
+            "is_waiting": is_theme_waiting(),
+            "palettes_built": palette_builds(),
+        }),
+    );
     data.insert("plugins_loaded".to_owned(), json!(session.runtime().js_host().loaded_plugin_ids().len()));
     data.insert("loaded_plugin_ids".to_owned(), json!(session.runtime().js_host().loaded_plugin_ids()));
     data.insert("marketplace_count".to_owned(), json!(marketplace_count));

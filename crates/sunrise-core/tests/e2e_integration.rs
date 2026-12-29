@@ -12,8 +12,7 @@ use sunrise_abi::{
 use sunrise_core::{SunriseCoreSession, SunriseSessionConfig};
 use sunrise_css::WatchSource;
 use sunrise_data::{DataError, RestHookOutcome, RestTransport};
-use sunrise_gpui::dcomp::ClipRectF;
-use sunrise_gpui::scope_tree::TaffyGeometrySnapshot;
+use sunrise_gpui::theme_colors::ThemeColors;
 use sunrise_gpui::slots::BoundsTreeSnapshot;
 use sunrise_runtime::SlotEvalResult;
 
@@ -147,7 +146,7 @@ fn build_full_session(
 }
 
 #[test]
-fn e2e_loads_all_js_plugins_wasm_and_5_themes_and_drives_gateway_rest_slots() {
+fn e2e_loads_all_js_plugins_wasm_and_themes_and_drives_gateway_rest_slots() {
     let _guard = FULL_SESSION_LOCK.lock();
     sunrise_hooks::clear_all_endpoint_rules();
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -166,8 +165,8 @@ fn e2e_loads_all_js_plugins_wasm_and_5_themes_and_drives_gateway_rest_slots() {
     );
     assert_eq!(
         session.loaded_themes().len(),
-        5,
-        "all 5 themes (3 sunrise + 2 legacy) must load"
+        3,
+        "all bundled themes must load"
     );
 
     let ready_evt = GatewayEvent {
@@ -550,7 +549,7 @@ fn e2e_loads_all_js_plugins_wasm_and_5_themes_and_drives_gateway_rest_slots() {
     let diag = session.bridge().gpui().drawer.lock().diagnostics.clone();
     assert!(diag.telemetry_shield_enabled);
     assert_eq!(session.bridge().gpui().drawer.lock().plugins.len(), 12);
-    assert_eq!(session.bridge().gpui().drawer.lock().themes.len(), 5);
+    assert_eq!(session.bridge().gpui().drawer.lock().themes.len(), 3);
 }
 
 #[test]
@@ -658,104 +657,56 @@ fn e2e_always_on_telemetry_blocker_and_guard_even_without_no_track_plugin() {
 }
 
 #[test]
-fn e2e_all_5_themes_compile_into_gpui_and_watcher_hot_reloads() {
+fn e2e_themes_change_colors_and_elements_and_quick_css_reloads() {
     let _guard = FULL_SESSION_LOCK.lock();
     let tmp = tempfile::tempdir().expect("tempdir");
-    let root = repo_root();
-    let themes_dir = root.join("plugins/themes");
+    let themes_dir = repo_root().join("plugins/themes");
+    let session =
+        SunriseCoreSession::new(SunriseSessionConfig::headless(tmp.path())).expect("session");
+    let color = |name: &str| {
+        let gpui = session.bridge().gpui();
+        let colors = ThemeColors::of(gpui.scope_tree.read().merged_stylesheet());
+        colors.dark.get(name).copied()
+    };
+    let rules = || {
+        let rules = session.bridge().gpui().mutations.list_rules();
+        let mut names: Vec<String> =
+            rules.iter().map(|rule| rule.selector.canonical_text()).collect();
+        names.sort();
+        names
+    };
 
-    let cfg = SunriseSessionConfig::headless(tmp.path());
-    let session = SunriseCoreSession::new(cfg).expect("session");
-
-    let compact = session
-        .load_theme_file(&themes_dir.join("compact-grid.sunrise.css"), true)
-        .expect("compact-grid");
-    assert!(!compact.is_legacy);
-    assert!(compact.rule_count >= 10);
-
-    let tokens_after_compact = session.bridge().gpui().seams.theme_tokens.read().clone();
-    assert_eq!(tokens_after_compact.background_primary, [0x1a, 0x1d, 0x24, 255]);
-
-    {
-        let mut tree = session.bridge().gpui().scope_tree.write();
-        tree.on_scope_push("message-row-999".to_owned());
-        tree.on_taffy_node_sync(
-            1,
-            &[],
-            TaffyGeometrySnapshot {
-                bounds: ClipRectF::new(0.0, 0.0, 640.0, 32.0),
-                ..TaffyGeometrySnapshot::default()
-            },
-        );
-        tree.on_scope_drop();
+    let own = [
+        ("midnight", [0x0e, 0x13, 0x22, 255], vec![]),
+        ("minimal", [0x14, 0x14, 0x16, 255], vec!["#dm-nitro-row", "#dm-quests", "#dm-shop-row"]),
+        ("slate", [0x1a, 0x1d, 0x24, 255], vec![]),
+    ];
+    for (id, background, hidden) in own {
+        let file = themes_dir.join(format!("{id}.sunrise.css"));
+        let theme = session.load_theme_file(&file, true).expect(id);
+        assert_eq!(theme.name.to_lowercase(), id);
+        assert!(theme.description.is_some());
+        assert!(theme.diagnostics.is_empty(), "{id}: {:?}", theme.diagnostics);
+        assert_eq!(color("background-primary"), Some(background));
+        assert_eq!(rules(), hidden);
+        session.bridge().set_stylesheet_enabled(id, false).expect(id);
+        assert_eq!(color("background-primary"), None);
+        assert!(rules().is_empty());
     }
-    let eval_report = session.bridge().gpui().run_pre_compute_selector_pass();
-    assert!(eval_report.evaluated_nodes >= 1);
-    assert!(
-        session
-            .bridge()
-            .gpui()
-            .scope_tree
-            .read()
-            .last_resolved_patch(1)
-            .is_some(),
-        "compact-grid selector must match message-row-999"
-    );
 
-    session
-        .bridge()
-        .set_stylesheet_enabled(&compact.id, false)
-        .expect("disable compact");
-
-    let frosted = session
-        .load_theme_file(&themes_dir.join("frosted-midnight.sunrise.css"), true)
-        .expect("frosted-midnight");
-    assert!(!frosted.is_legacy);
-    assert!(frosted.has_wallpaper);
-    assert!(
-        session
-            .bridge()
-            .gpui()
-            .scope_tree
-            .read()
-            .merged_stylesheet()
-            .wallpaper
-            .is_some()
-    );
-    session
-        .bridge()
-        .set_stylesheet_enabled(&frosted.id, false)
-        .expect("disable frosted");
-
-    let right_rail = session
-        .load_theme_file(&themes_dir.join("right-rail-minimal.sunrise.css"), true)
-        .expect("right-rail-minimal");
-    assert!(!right_rail.is_legacy);
-    assert!(right_rail.rule_count >= 8);
-    session
-        .bridge()
-        .set_stylesheet_enabled(&right_rail.id, false)
-        .expect("disable right-rail");
-
-    let legacy_midnight = session
-        .load_theme_file(&themes_dir.join("legacy-midnight.theme.css"), true)
-        .expect("legacy-midnight");
-    assert!(legacy_midnight.is_legacy);
-    assert_eq!(legacy_midnight.name, "Midnight Legacy Fixture");
-    assert!(!legacy_midnight.diagnostics.is_empty());
-    let tokens_after_legacy = session.bridge().gpui().seams.theme_tokens.read().clone();
-    assert_eq!(tokens_after_legacy.background_primary, [0x11, 0x13, 0x1a, 255]);
-    session
-        .bridge()
-        .set_stylesheet_enabled(&legacy_midnight.id, false)
-        .expect("disable legacy-midnight");
-
-    let legacy_wallpaper = session
-        .load_theme_file(&themes_dir.join("legacy-wallpaper.theme.css"), true)
-        .expect("legacy-wallpaper");
-    assert!(legacy_wallpaper.is_legacy);
-    assert_eq!(legacy_wallpaper.name, "Wallpaper Legacy Fixture");
-    assert!(legacy_wallpaper.has_wallpaper);
+    let old = tmp.path().join("old.theme.css");
+    std::fs::write(
+        &old,
+        "/** @name Old */
+:root { --background-primary: #11131a; --app-bg: url(\"a.png\"); }
+.theme-dark .container__2637a { border-radius: 8px; }",
+    )
+    .expect("write old theme");
+    let old = session.load_theme_file(&old, true).expect("old theme");
+    assert!(old.is_legacy && old.has_wallpaper);
+    assert_eq!(old.name, "Old");
+    assert_eq!(old.diagnostics.iter().map(|note| note.line).collect::<Vec<_>>(), [0, 3]);
+    assert_eq!(color("bg-primary"), Some([0x11, 0x13, 0x1a, 255]));
 
     let live_css = tmp.path().join("quick.sunrise.css");
     std::fs::write(&live_css, "@layer user { :root { --bg-primary: #223344; } }")
@@ -772,16 +723,7 @@ fn e2e_all_5_themes_compile_into_gpui_and_watcher_hot_reloads() {
             Duration::from_millis(15),
         )
         .expect("start watcher");
-    assert_eq!(
-        session
-            .bridge()
-            .gpui()
-            .seams
-            .theme_tokens
-            .read()
-            .background_primary,
-        [0x22, 0x33, 0x44, 255]
-    );
+    assert_eq!(color("bg-primary"), Some([0x22, 0x33, 0x44, 255]));
 
     std::fs::write(&live_css, "@layer user { :root { --bg-primary: #445566; } }")
         .expect("update live css");
@@ -790,16 +732,7 @@ fn e2e_all_5_themes_compile_into_gpui_and_watcher_hot_reloads() {
         .expect("reload now")
         .expect("compile_us");
     assert!(compile_us < 100_000);
-    assert_eq!(
-        session
-            .bridge()
-            .gpui()
-            .seams
-            .theme_tokens
-            .read()
-            .background_primary,
-        [0x44, 0x55, 0x66, 255]
-    );
+    assert_eq!(color("bg-primary"), Some([0x44, 0x55, 0x66, 255]));
 }
 
 #[test]
@@ -813,11 +746,11 @@ fn e2e_boot_state_handle_telemetry_choke_cache_and_storage_vault() {
     let handle = sunrise_core::BootStateHandle::open(&boot_path).expect("open boot state");
     assert_eq!(handle.stage(), sunrise_abi::BootStage::NormalBoot);
     handle.set_phase(sunrise_abi::BootPhase::EntryHook);
-    handle.set_active_hook(12, "mana_palette_pool_64");
+    handle.set_active_hook(12, "mana_palette_build");
     let snap = handle.read().expect("read boot state");
     assert_eq!(snap.boot_phase(), sunrise_abi::BootPhase::EntryHook);
     assert_eq!(snap.active_hook_id, 12);
-    assert_eq!(snap.active_hook_str(), "mana_palette_pool_64");
+    assert_eq!(snap.active_hook_str(), "mana_palette_build");
 
     handle.clear_active_hook();
     handle.mark_first_frame();
@@ -853,11 +786,11 @@ fn e2e_boot_state_handle_telemetry_choke_cache_and_storage_vault() {
     );
 
     assert!(sunrise_core::is_hook_quarantined(
-        &["seam1_mana".to_owned()],
-        "SEAM1_MANA"
+        &["mana_palette_build".to_owned()],
+        "MANA_PALETTE_BUILD"
     ));
     assert!(!sunrise_core::is_hook_quarantined(
-        &["seam1_mana".to_owned()],
+        &["mana_palette_build".to_owned()],
         "dcomp_iat"
     ));
 
@@ -2596,7 +2529,7 @@ fn e2e_multi_source_watcher_reload_batch_upsert_and_metrics() {
         assert!(ids.contains(&format!("watched-{i:02}")), "missing watched-{i:02}");
     }
     assert_eq!(
-        gpui.seams.theme_tokens.read().background_primary,
+        ThemeColors::of(gpui.scope_tree.read().merged_stylesheet()).dark["bg-primary"],
         [0x33, 0x44, 0x55, 255]
     );
     assert_eq!(gpui.scope_tree.read().merged_stylesheet().rules.len(), 2000);
@@ -2617,7 +2550,7 @@ fn e2e_multi_source_watcher_reload_batch_upsert_and_metrics() {
         "failed reload must not apply side effects"
     );
     assert_eq!(
-        gpui.seams.theme_tokens.read().background_primary,
+        ThemeColors::of(gpui.scope_tree.read().merged_stylesheet()).dark["bg-primary"],
         [0x33, 0x44, 0x55, 255],
         "failed reload must retain previous active GPUI tokens"
     );
@@ -2659,7 +2592,7 @@ fn e2e_fonts_of_a_watched_file_stay_after_it_is_saved() {
         .start_stylesheet_watcher(vec![source], Duration::from_millis(15))
         .expect("start_stylesheet_watcher");
     let gpui = session.bridge().gpui().clone();
-    assert_eq!(gpui.fonts.registered_families(), ["Own"]);
+    assert_eq!(gpui.scope_tree.read().merged_stylesheet().fonts[0].family, "Own");
 
     std::fs::write(&path, css(9)).expect("save css");
     let is_new = || {
@@ -2674,7 +2607,7 @@ fn e2e_fonts_of_a_watched_file_stay_after_it_is_saved() {
     }
     assert!(is_new(), "the watcher saw the change");
     std::thread::sleep(Duration::from_millis(50));
-    assert_eq!(gpui.fonts.registered_families(), ["Own"]);
+    assert_eq!(gpui.scope_tree.read().merged_stylesheet().fonts[0].family, "Own");
 }
 
 #[test]

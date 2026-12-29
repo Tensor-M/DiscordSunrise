@@ -288,7 +288,6 @@ pub struct SelectorIndex {
     by_data_key: FxHashMap<SymbolId, Range>,
     by_id_contains: Range,
     wildcard: Range,
-    id_contains_sym: Option<SymbolId>,
 }
 
 impl SelectorIndex {
@@ -453,7 +452,6 @@ impl SelectorIndex {
             by_data_key,
             by_id_contains,
             wildcard,
-            id_contains_sym,
         }
     }
 
@@ -477,11 +475,6 @@ impl SelectorIndex {
         &self.sorted_rules[index as usize]
     }
 
-    #[inline(always)]
-    pub fn id_contains_symbol(&self) -> Option<SymbolId> {
-        self.id_contains_sym
-    }
-
     #[inline]
     pub fn match_node_in_tree(
         &self,
@@ -494,97 +487,6 @@ impl SelectorIndex {
         out.clear();
         let node = &nodes[node_idx as usize];
         self.collect_candidates(node, nodes, ancestors, prev_sibling, out);
-        if out.len() > 1 {
-            insertion_sort_u32(out);
-        }
-    }
-
-    #[inline(always)]
-    pub fn match_stack(&self, stack: &[MatchNode<'_>], out: &mut SmallVec<[u32; 16]>) {
-        out.clear();
-        let Some((node, parent_stack)) = stack.split_last() else {
-            return;
-        };
-        let mut try_rule = |rule_idx: u32| {
-            let fr = &self.flat_rules[rule_idx as usize];
-            if self.matches_rule_stack(fr, node, parent_stack) {
-                out.push(fr.source_rule_idx);
-            }
-        };
-
-        if let Some(id) = node.id_sym {
-            if let Some(&range) = self.by_id_exact.get(&id) {
-                for &r in range.slice(&self.bucket_pool) {
-                    try_rule(r);
-                }
-            }
-        }
-        if !node.id_str.is_empty() {
-            let bytes = node.id_str.as_bytes();
-            if !self.by_id_prefix.is_empty() {
-                self.by_id_prefix.visit_prefixes(bytes, |r| try_rule(r));
-            }
-            if !self.by_id_suffix.is_empty() {
-                self.by_id_suffix.visit_suffixes(bytes, |r| try_rule(r));
-            }
-            if self.by_id_contains.len != 0 {
-                for &r in self.by_id_contains.slice(&self.bucket_pool) {
-                    try_rule(r);
-                }
-            }
-        }
-        if let Some(v) = node.view_tag {
-            if let Some(&range) = self.by_view.get(&v) {
-                for &r in range.slice(&self.bucket_pool) {
-                    try_rule(r);
-                }
-            }
-        }
-        if let Some(l) = node.leyline_tag {
-            if let Some(&range) = self.by_leyline.get(&l) {
-                for &r in range.slice(&self.bucket_pool) {
-                    try_rule(r);
-                }
-            }
-        }
-        if let Some(role) = node.role {
-            if let Some(&range) = self.by_role.get(&role) {
-                for &r in range.slice(&self.bucket_pool) {
-                    try_rule(r);
-                }
-            }
-        }
-        if let Some(label) = node.label {
-            if let Some(&range) = self.by_label.get(&label) {
-                for &r in range.slice(&self.bucket_pool) {
-                    try_rule(r);
-                }
-            }
-        }
-        if !node.classes.is_empty() && !self.by_class.is_empty() {
-            for &cls in node.classes {
-                if let Some(&range) = self.by_class.get(&cls) {
-                    for &r in range.slice(&self.bucket_pool) {
-                        try_rule(r);
-                    }
-                }
-            }
-        }
-        if !node.data_attrs.is_empty() && !self.by_data_key.is_empty() {
-            for &(k, _) in node.data_attrs {
-                if let Some(&range) = self.by_data_key.get(&k) {
-                    for &r in range.slice(&self.bucket_pool) {
-                        try_rule(r);
-                    }
-                }
-            }
-        }
-        if self.wildcard.len != 0 {
-            for &r in self.wildcard.slice(&self.bucket_pool) {
-                try_rule(r);
-            }
-        }
-
         if out.len() > 1 {
             insertion_sort_u32(out);
         }
@@ -691,53 +593,6 @@ impl SelectorIndex {
             merge_effect_patch(&mut effect, &rule.effect);
         }
         (taffy, visual, effect)
-    }
-
-    #[inline(always)]
-    fn matches_rule_stack(&self, fr: &FlatRule, node: &MatchNode<'_>, parents: &[MatchNode<'_>]) -> bool {
-        if fr.head_extra_len != 0 {
-            let s = fr.head_extra_start as usize;
-            for &pred in &self.pred_pool[s..s + fr.head_extra_len as usize] {
-                if !self.eval_pred(pred, node, None, &[]) {
-                    return false;
-                }
-            }
-        }
-        if fr.steps_len == 0 {
-            return true;
-        }
-        let mut cursor = parents.len();
-        let ss = fr.steps_start as usize;
-        for step in &self.step_pool[ss..ss + fr.steps_len as usize] {
-            match step.combinator {
-                Combinator::Child => {
-                    if cursor == 0 {
-                        return false;
-                    }
-                    cursor -= 1;
-                    if !self.eval_compound(step.compound_start, step.compound_len, &parents[cursor], None, &[]) {
-                        return false;
-                    }
-                }
-                Combinator::Descendant => {
-                    let mut found = false;
-                    while cursor > 0 {
-                        cursor -= 1;
-                        if self.eval_compound(step.compound_start, step.compound_len, &parents[cursor], None, &[]) {
-                            found = true;
-                            break;
-                        }
-                    }
-                    if !found {
-                        return false;
-                    }
-                }
-                Combinator::Adjacent => {
-                    return false;
-                }
-            }
-        }
-        true
     }
 
     #[inline(always)]

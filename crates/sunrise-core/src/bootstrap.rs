@@ -6,9 +6,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
 use sunrise_abi::{
-    BootPhase, BootStage, LayerOrder, LocatorTable, NoticeLevel, NoticeRequest, OFF_MANA_CHECKBOX_DESC_SIZE,
+    BootPhase, BootStage, LocatorTable, NoticeLevel, NoticeRequest, OFF_MANA_CHECKBOX_DESC_SIZE,
     OFF_MANA_RADIO_DESC_SIZE, OFF_MANA_SWITCH_DESC_SIZE, OFF_STYLE_SIZE, RVA_ANY_ELEMENT_DROP,
     RVA_DIV_SET_ID_STR, RVA_DIV_SET_TEXT, RVA_GPUI_SVG_INTO_ANY, RVA_GPUI_IMAGE_INTO_ANY, RVA_MANA_SCALE_FADE,
     RVA_GPUI_IMAGE_NEW, RVA_GPUI_SVG_NEW,
@@ -16,7 +15,6 @@ use sunrise_abi::{
     RVA_MANA_TEXT, RVA_SHARED_STRING_INTO_ANY, SunriseCaps, is_sandbox_isolated,
     OFF_INTERACTIVITY_HITBOX, PluginNotifier, RVA_DIV_SET_LABEL, RVA_DIV_SET_TOOLTIP,
 };
-use sunrise_css::WatchSource;
 use sunrise_data::CATALOG_URL;
 use sunrise_gpui::chat_edits::is_chat_edits_hook_installed;
 use sunrise_gpui::slash_commands::is_slash_commands_hook_installed;
@@ -443,10 +441,9 @@ fn run_entrypoint_bootstrap() {
         global_count = locators.globals.len(),
         caps = locators.resolved_caps,
         dcomp_iat = hooks.dcomp_iat.len(),
-        dwrite_iat = hooks.dwrite_iat.len(),
         peek_message_iat = hooks.peek_message_iat.len(),
-        seam1 = hooks.seam1_detours.len(),
-        seam3 = hooks.seam3_detours.len(),
+        theme_colors = hooks.palette_build_detour.is_some(),
+        theme_fonts = hooks.resolve_font_detour.is_some(),
         asset_load = hooks.asset_source_detour.is_some(),
         settings_sidebar_sunrise = hooks.settings_sidebar_detour.is_some(),
         native_settings = hooks.native_settings_detours.len(),
@@ -533,6 +530,12 @@ fn boot_plugins_and_themes_background(
     data_dir: &Path,
     boot_state: Option<&Arc<BootStateHandle>>,
 ) {
+    let themes_loaded = if session.keeps_plugins_off() {
+        tracing::warn!("plugins and themes stay off after a crash that no hook caused");
+        0
+    } else {
+        session.use_themes(discover_themes_dir())
+    };
     let mut js_loaded = 0usize;
     if let Some(dist_dir) = discover_plugins_dist_dir(data_dir) {
         match session.load_plugins_from_dist(&dist_dir) {
@@ -577,40 +580,7 @@ fn boot_plugins_and_themes_background(
         }
     }
 
-    let mut themes_loaded = 0usize;
-    let mut watcher_active = false;
-    if session.keeps_plugins_off() {
-        tracing::warn!("plugins and themes stay off after a crash that no hook caused");
-    } else if let Some(themes_dir) = discover_themes_dir(data_dir) {
-        match session.load_themes_from_dir(&themes_dir, false) {
-            Ok(themes) => {
-                themes_loaded = themes.len();
-                tracing::info!(count = themes_loaded, dir = %themes_dir.display(), "loaded themes");
-            }
-            Err(err) => {
-                tracing::warn!(error = %err, dir = %themes_dir.display(), "failed to load themes");
-            }
-        }
-        let mut watch_sources = Vec::new();
-        let quick_css_path = data_dir.join("quick.sunrise.css");
-        if quick_css_path.is_file() {
-            watch_sources.push(WatchSource {
-                id: "quick-css.file".to_owned(),
-                path: quick_css_path,
-                layer: LayerOrder::User,
-                is_legacy_theme: false,
-                alias_map: None,
-            });
-        }
-        if !watch_sources.is_empty() {
-            watcher_active = session
-                .start_stylesheet_watcher(watch_sources, Duration::from_millis(25))
-                .is_ok();
-        }
-    } else {
-        tracing::warn!(data_dir = %data_dir.display(), "themes dir not found");
-    }
-
+    let watcher_active = session.use_quick_css();
     session.sync_native_settings_snapshot();
     let marketplace_entries = session
         .marketplace()
@@ -627,7 +597,6 @@ fn boot_plugins_and_themes_background(
         gui_mutation_rules = session.bridge().gpui().mutations.rule_count(),
         chatbar_buttons = session.bridge().gpui().chatbar.len(),
         endpoint_rules = sunrise_hooks::list_endpoint_rules().len(),
-        seam3_active = sunrise_gpui::scope_tree::is_seam3_active(),
         telemetry_blocker = session.bridge().telemetry_blocker().is_enabled(),
         telemetry_guard = is_telemetry_guard_enabled(),
         "sunrise runtime background boot complete"
@@ -784,11 +753,7 @@ fn discover_marketplace_dir(data_dir: &Path) -> Option<PathBuf> {
     None
 }
 
-fn discover_themes_dir(data_dir: &Path) -> Option<PathBuf> {
-    let in_data = data_dir.join("themes");
-    if in_data.is_dir() {
-        return Some(in_data);
-    }
+fn discover_themes_dir() -> Option<PathBuf> {
     if let Some(dll_dir) = current_dll_directory() {
         let sibling = dll_dir.join("themes");
         if sibling.is_dir() {

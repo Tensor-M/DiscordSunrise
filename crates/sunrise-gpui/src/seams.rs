@@ -1,12 +1,11 @@
 use parking_lot::RwLock;
-use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use sunrise_abi::{
-    A11yMeta, AlignValue, ColorValue, DisplayValue, FlexDir, JustifyValue, LengthValue,
-    LocatorTable, OverflowValue, PositionValue, StyleOffsetMap, SunriseCaps, TaffyPatch,
+    AlignValue, ColorValue, DisplayValue, FlexDir, JustifyValue, LengthValue,
+    LocatorTable, OverflowValue, PositionValue, StyleOffsetMap, TaffyPatch,
     VisualStylePatch,
 };
 use windows::Win32::Foundation::HWND;
@@ -14,131 +13,17 @@ use windows::Win32::Graphics::Gdi::InvalidateRect;
 
 use crate::dcomp::ClipRectF;
 use crate::error::GpuiError;
-use crate::scope_tree::{PHOENIX_TAFFY_DISPLAY_NONE_BYTE, ScopeTree};
+use crate::redraw::is_plausible_ptr;
 use crate::zoom::{zoom, zoomed_line_with, zoomed_with};
 pub use crate::theme_tokens::{ColorToken, ManaThemeTokens, parse_css_rgba_token};
 
-pub type FnManaCxTheme = unsafe extern "C" fn(*mut u8) -> *mut u8;
-pub type FnManaPalettePool =
-    unsafe extern "C" fn(*mut u8, *mut u8, *const u8, *mut c_void) -> *mut u8;
-
 static GLOBAL_SEAM_COORDINATOR: OnceLock<Arc<SeamCoordinator>> = OnceLock::new();
-static ORIG_MANA_CX_THEME: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
-static ORIG_MANA_PALETTE_80: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
-static ORIG_MANA_PALETTE_64: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static LATEST_GPUI_APP_PTR: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
-static SEAM1_PATCH_ACTIVE: AtomicBool = AtomicBool::new(false);
-
-pub fn set_seam1_patch_active(active: bool) {
-    SEAM1_PATCH_ACTIVE.store(active, Ordering::Release);
-}
-
-pub fn is_seam1_patch_active() -> bool {
-    SEAM1_PATCH_ACTIVE.load(Ordering::Relaxed)
-}
-
 pub const STYLE_REFINEMENT_SIZE: usize = 640;
 pub const MAX_STYLE_REFINEMENT_SIZE: usize = 2048;
 pub const INTERACTIVITY_STYLE_PTR_OFFSET: usize = 0x448;
-pub const MANA_PALETTE_STRUCT_SIZE: usize = 3012;
-pub const MANA_PALETTE_POOL_80_STRIDE: usize = 80;
-pub const MANA_PALETTE_POOL_64_STRIDE: usize = 64;
-pub const TAFFY_SLOTMAP_NODE_STRIDE: usize = 1144;
-pub const TAFFY_NODE_CACHE_DIRTY_OFFSET: usize = 386;
-pub const TAFFY_NODE_DISPLAY_OFFSET: usize = 547;
-pub const TAFFY_NODE_GENERATION_OFFSET: usize = 1136;
-pub const A11Y_NODE_STRIDE: usize = 192;
-pub const A11Y_NODE_INTERACTION_OFFSET: usize = 128;
-pub const A11Y_NODE_STATE_OFFSET: usize = 136;
-pub const A11Y_NODE_ROLE_OFFSET: usize = 140;
-pub const A11Y_STATE_MODAL_BIT: u32 = 1 << 0;
-pub const A11Y_STATE_READONLY_BIT: u32 = 1 << 1;
-pub const A11Y_STATE_DISABLED_BIT: u32 = 1 << 4;
-pub const A11Y_STATE_CHECKED_BIT: u32 = 1 << 5;
 
 pub type FnTaffyMarkDirty = unsafe extern "C" fn(*mut u8, *mut u8, u64) -> i64;
-pub type FnInvalidateViews = unsafe extern "C" fn(*mut u8);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BoxModelOwner {
-    Seam2StyleRefinement,
-    Seam3TaffyEngine,
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-pub struct ManaPalettePoolEntry80 {
-    pub hash_key: u64,
-    pub arc_palette_ptr: *mut u8,
-    pub saturation_bps: u32,
-    pub theme_mode: u32,
-    pub lru_stamp: u64,
-    pub reserved: [u8; 48],
-}
-
-const _: () = assert!(std::mem::size_of::<ManaPalettePoolEntry80>() == MANA_PALETTE_POOL_80_STRIDE);
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-pub struct ManaPalettePoolEntry64 {
-    pub hash_key: u64,
-    pub arc_palette_ptr: *mut u8,
-    pub saturation_bps: u32,
-    pub theme_mode: u32,
-    pub lru_stamp: u64,
-    pub reserved: [u8; 32],
-}
-
-const _: () = assert!(std::mem::size_of::<ManaPalettePoolEntry64>() == MANA_PALETTE_POOL_64_STRIDE);
-
-#[derive(Debug, Default)]
-pub struct ManaPalettePoolState {
-    pub pool_80_flushes: u64,
-    pub pool_64_flushes: u64,
-    pub patched_palettes: u64,
-}
-
-pub fn flush_mana_palette_pool_80(entries: &mut Vec<ManaPalettePoolEntry80>) -> usize {
-    let count = entries.len();
-    entries.clear();
-    count
-}
-
-pub fn flush_mana_palette_pool_64(entries: &mut Vec<ManaPalettePoolEntry64>) -> usize {
-    let count = entries.len();
-    entries.clear();
-    count
-}
-
-pub fn patch_mana_palette_buffer(
-    palette_buf: &mut [u8],
-    tokens: &ManaThemeTokens,
-    token_offsets: &BTreeMap<String, usize>,
-) -> usize {
-    if palette_buf.len() < MANA_PALETTE_STRUCT_SIZE {
-        return 0;
-    }
-    let mut patched = 0usize;
-    for (token_name, &offset) in token_offsets {
-        if offset + 16 > palette_buf.len() {
-            continue;
-        }
-        if let Some(rgba) = tokens.resolve_color(&ColorValue::Token(token_name.clone())) {
-            let mut hsla = srgba_to_hsla(rgba);
-            if let Some(root_alpha) = tokens.translucent_root_alpha {
-                if token_name.contains("background") {
-                    hsla[3] = hsla[3].min(root_alpha.clamp(0.0, 1.0));
-                }
-            }
-            for (i, comp) in hsla.iter().enumerate() {
-                let bytes = comp.to_le_bytes();
-                palette_buf[offset + i * 4..offset + (i + 1) * 4].copy_from_slice(&bytes);
-            }
-            patched += 1;
-        }
-    }
-    patched
-}
 
 pub fn srgba_to_hsla(rgba: [u8; 4]) -> [f32; 4] {
     let r = rgba[0] as f32 / 255.0;
@@ -471,21 +356,6 @@ impl StyleRefinementPatcher {
 
     pub fn text_field_abs(&self, name: &str) -> Option<usize> {
         resolve_text_field_abs(&self.map, name)
-    }
-
-    pub fn resolve_box_model_owner(&self, caps: SunriseCaps) -> BoxModelOwner {
-        if self.valid && caps.contains(SunriseCaps::GPUI_STYLE_PATCH) {
-            BoxModelOwner::Seam2StyleRefinement
-        } else {
-            BoxModelOwner::Seam3TaffyEngine
-        }
-    }
-
-    pub unsafe fn style_ptr_from_interactivity(&self, interactivity_ptr: *mut u8) -> *mut u8 {
-        if interactivity_ptr.is_null() {
-            return std::ptr::null_mut();
-        }
-        unsafe { *(interactivity_ptr.add(self.map.interactivity_style_ptr_offset) as *const *mut u8) }
     }
 
     pub fn patch_buffer(
@@ -1047,122 +917,6 @@ fn write_f32_le(buf: &mut [u8], off: usize, val: f32) {
     buf[off..off + 4].copy_from_slice(&val.to_le_bytes());
 }
 
-pub fn patch_taffy_slot_node(
-    node_buf: &mut [u8],
-    expected_generation: u32,
-    taffy: &TaffyPatch,
-) -> bool {
-    if node_buf.len() < TAFFY_SLOTMAP_NODE_STRIDE {
-        return false;
-    }
-    let stored_gen = u32::from_le_bytes([
-        node_buf[TAFFY_NODE_GENERATION_OFFSET],
-        node_buf[TAFFY_NODE_GENERATION_OFFSET + 1],
-        node_buf[TAFFY_NODE_GENERATION_OFFSET + 2],
-        node_buf[TAFFY_NODE_GENERATION_OFFSET + 3],
-    ]);
-    if expected_generation != 0 && stored_gen != expected_generation {
-        return false;
-    }
-    let mut changed = false;
-    if let Some(display) = taffy.display {
-        let encoded = match display {
-            DisplayValue::Block => 0,
-            DisplayValue::Flex => 2,
-            DisplayValue::Grid => 3,
-            DisplayValue::None => PHOENIX_TAFFY_DISPLAY_NONE_BYTE,
-        };
-        if node_buf[TAFFY_NODE_DISPLAY_OFFSET] != encoded {
-            node_buf[TAFFY_NODE_DISPLAY_OFFSET] = encoded;
-            changed = true;
-        }
-    }
-    if changed {
-        node_buf[TAFFY_NODE_CACHE_DIRTY_OFFSET] = 1;
-    }
-    changed
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct ParsedA11yNode {
-    pub role_byte: u8,
-    pub role_name: &'static str,
-    pub state_bits: u32,
-    pub interaction_flags: u32,
-    pub is_modal: bool,
-    pub meta: A11yMeta,
-}
-
-pub fn role_byte_to_name(role_byte: u8) -> &'static str {
-    match role_byte {
-        1 => "window",
-        2 => "button",
-        3 => "textbox",
-        4 => "checkbox",
-        5 => "radio",
-        6 => "slider",
-        7 => "dialog",
-        8 => "menu",
-        9 => "menuitem",
-        10 => "tab",
-        11 => "tabpanel",
-        12 => "list",
-        13 => "listitem",
-        14 => "navigation",
-        15 => "link",
-        16 => "region",
-        17 => "heading",
-        18 => "img",
-        19 => "combobox",
-        20 => "tooltip",
-        _ => "generic",
-    }
-}
-
-pub fn parse_a11y_tree_node(node_bytes: &[u8], label: Option<String>) -> Option<ParsedA11yNode> {
-    if node_bytes.len() < A11Y_NODE_STRIDE {
-        return None;
-    }
-    let interaction_flags = u32::from_le_bytes([
-        node_bytes[A11Y_NODE_INTERACTION_OFFSET],
-        node_bytes[A11Y_NODE_INTERACTION_OFFSET + 1],
-        node_bytes[A11Y_NODE_INTERACTION_OFFSET + 2],
-        node_bytes[A11Y_NODE_INTERACTION_OFFSET + 3],
-    ]);
-    let state_bits = u32::from_le_bytes([
-        node_bytes[A11Y_NODE_STATE_OFFSET],
-        node_bytes[A11Y_NODE_STATE_OFFSET + 1],
-        node_bytes[A11Y_NODE_STATE_OFFSET + 2],
-        node_bytes[A11Y_NODE_STATE_OFFSET + 3],
-    ]);
-    let role_byte = node_bytes[A11Y_NODE_ROLE_OFFSET];
-    let role_name = role_byte_to_name(role_byte);
-    let is_modal = (state_bits & A11Y_STATE_MODAL_BIT) != 0 || role_name == "dialog";
-    let disabled = if (state_bits & A11Y_STATE_DISABLED_BIT) != 0 {
-        Some(true)
-    } else {
-        None
-    };
-    let checked = if (state_bits & A11Y_STATE_CHECKED_BIT) != 0 {
-        Some(true)
-    } else {
-        None
-    };
-    Some(ParsedA11yNode {
-        role_byte,
-        role_name,
-        state_bits,
-        interaction_flags,
-        is_modal,
-        meta: A11yMeta {
-            role: Some(role_name.to_owned()),
-            label,
-            checked,
-            disabled,
-        },
-    })
-}
-
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct InvalidationCounts {
     pub mana_pool_flushes: u64,
@@ -1262,34 +1016,15 @@ impl InvalidationCoordinator {
         }
     }
 
-    pub fn take_pending_damage(&self) -> (bool, Vec<ClipRectF>) {
-        let mut full = self.force_full_damage.write();
-        let was_full = *full;
-        *full = false;
-        let mut rects = self.pending_damage_rects.write();
-        let drained = std::mem::take(&mut *rects);
-        (was_full, drained)
-    }
-
     pub fn counts(&self) -> InvalidationCounts {
         self.counts.read().clone()
     }
 
-    pub fn generations(&self) -> (u64, u64, u64, u64) {
-        (
-            self.theme_generation.load(Ordering::Acquire),
-            self.taffy_generation.load(Ordering::Acquire),
-            self.view_cache_generation.load(Ordering::Acquire),
-            self.damage_generation.load(Ordering::Acquire),
-        )
-    }
 }
 
 pub struct SeamCoordinator {
     pub theme_tokens: RwLock<ManaThemeTokens>,
-    user_theme: RwLock<(BTreeMap<String, String>, Option<f32>)>,
-    pub palette_token_offsets: RwLock<BTreeMap<String, usize>>,
-    pub palette_pool_state: RwLock<ManaPalettePoolState>,
+    own_colors: RwLock<BTreeMap<String, [u8; 4]>>,
     pub style_patcher: RwLock<StyleRefinementPatcher>,
     pub invalidation: InvalidationCoordinator,
     pub active_modal_rects: RwLock<Vec<ClipRectF>>,
@@ -1307,87 +1042,24 @@ impl SeamCoordinator {
         };
         Self {
             theme_tokens: RwLock::new(ManaThemeTokens::default()),
-            user_theme: RwLock::new((BTreeMap::new(), None)),
-            palette_token_offsets: RwLock::new(BTreeMap::new()),
-            palette_pool_state: RwLock::new(ManaPalettePoolState::default()),
+            own_colors: RwLock::new(BTreeMap::new()),
             style_patcher: RwLock::new(patcher),
             invalidation: InvalidationCoordinator::new(),
             active_modal_rects: RwLock::new(Vec::new()),
         }
     }
 
-    pub fn set_palette_token_offsets(&self, offsets: BTreeMap<String, usize>) {
-        let has_offsets = !offsets.is_empty();
-        *self.palette_token_offsets.write() = offsets;
-        set_seam1_patch_active(has_offsets);
-    }
-
-    pub unsafe fn patch_live_arc_palette(&self, arc_inner_ptr: *mut u8) -> usize {
-        if (arc_inner_ptr as usize) < 0x10000 {
-            return 0;
-        }
-        let offsets = self.palette_token_offsets.read();
-        if offsets.is_empty() {
-            return 0;
-        }
-        let tokens = self.theme_tokens.read();
-        let data_ptr = unsafe { arc_inner_ptr.add(16) };
-        let slice = unsafe { std::slice::from_raw_parts_mut(data_ptr, MANA_PALETTE_STRUCT_SIZE) };
-        patch_mana_palette_buffer(slice, &tokens, &offsets)
-    }
-
-    pub fn has_palette_token_offsets(&self) -> bool {
-        !self.palette_token_offsets.read().is_empty()
-    }
-
-    pub fn update_theme_tokens(
-        &self,
-        tokens: &BTreeMap<String, String>,
-        translucent_alpha: Option<f32>,
-        hwnd: Option<HWND>,
-    ) {
-        *self.user_theme.write() = (tokens.clone(), translucent_alpha);
+    pub fn set_own_colors(&self, colors: BTreeMap<String, [u8; 4]>) {
+        *self.own_colors.write() = colors;
         self.rebuild_theme_tokens();
-        {
-            let mut pool = self.palette_pool_state.write();
-            pool.pool_80_flushes += 1;
-            pool.pool_64_flushes += 1;
-        }
-        self.invalidation
-            .invalidate_all_three_layers(&[], &[], hwnd, None);
     }
 
-    /// Discord's theme with the user's CSS on top. Built from scratch each time, so turning a
-    /// theme off brings Discord's colours back.
     pub fn rebuild_theme_tokens(&self) {
         let mut next = crate::theme_tokens::live_base_tokens();
-        let user = self.user_theme.read();
-        next.apply_token_map(&user.0);
-        next.translucent_root_alpha = user.1;
+        next.custom_overrides = self.own_colors.read().clone();
         *self.theme_tokens.write() = next;
     }
 
-    pub fn ingest_a11y_snapshot(
-        &self,
-        scope_tree: &mut ScopeTree,
-        entries: &[(String, Vec<u8>, Option<String>, Option<ClipRectF>)],
-    ) -> usize {
-        let mut modal_rects = Vec::new();
-        let mut ingested = 0usize;
-        for (elem_id, raw_node, label, bounds) in entries {
-            if let Some(parsed) = parse_a11y_tree_node(raw_node, label.clone()) {
-                if parsed.is_modal {
-                    if let Some(rect) = bounds {
-                        modal_rects.push(*rect);
-                    }
-                }
-                scope_tree.cache_a11y_meta(elem_id.clone(), parsed.meta);
-                ingested += 1;
-            }
-        }
-        *self.active_modal_rects.write() = modal_rects;
-        ingested
-    }
 }
 
 pub fn register_global_seam_coordinator(seams: Arc<SeamCoordinator>) {
@@ -1398,131 +1070,21 @@ pub fn global_seam_coordinator() -> Option<Arc<SeamCoordinator>> {
     GLOBAL_SEAM_COORDINATOR.get().cloned()
 }
 
-pub struct Seam1HookTargets {
-    pub mana_cx_theme: *const c_void,
-    pub mana_palette_pool_80: *const c_void,
-    pub mana_palette_pool_64: *const c_void,
-}
-
-pub fn seam1_hook_targets() -> Seam1HookTargets {
-    Seam1HookTargets {
-        mana_cx_theme: sunrise_mana_cx_theme_detour as *const c_void,
-        mana_palette_pool_80: sunrise_mana_palette_pool_80_detour as *const c_void,
-        mana_palette_pool_64: sunrise_mana_palette_pool_64_detour as *const c_void,
-    }
-}
-
-pub fn install_seam1_orig_ptrs(
-    cx_theme: *mut c_void,
-    pool_80: *mut c_void,
-    pool_64: *mut c_void,
-) {
-    if !cx_theme.is_null() {
-        ORIG_MANA_CX_THEME.store(cx_theme, Ordering::Release);
-    }
-    if !pool_80.is_null() {
-        ORIG_MANA_PALETTE_80.store(pool_80, Ordering::Release);
-    }
-    if !pool_64.is_null() {
-        ORIG_MANA_PALETTE_64.store(pool_64, Ordering::Release);
-    }
-}
-
 pub fn latest_gpui_app_ptr() -> *mut c_void {
     LATEST_GPUI_APP_PTR.load(Ordering::Acquire)
+}
+
+#[inline]
+pub(crate) fn note_gpui_app(app: *mut c_void) {
+    if LATEST_GPUI_APP_PTR.load(Ordering::Relaxed) != app && is_plausible_ptr(app as usize) {
+        LATEST_GPUI_APP_PTR.store(app, Ordering::Release);
+        crate::theme_tokens::sync_live_tokens_if_changed();
+    }
 }
 
 #[cfg(test)]
 pub(crate) fn set_latest_gpui_app_ptr_for_tests(ptr: *mut c_void) {
     LATEST_GPUI_APP_PTR.store(ptr, Ordering::Release);
-}
-
-pub unsafe extern "C" fn sunrise_mana_cx_theme_detour(cx: *mut u8) -> *mut u8 {
-    let done = Cell::new(None);
-    sunrise_abi::ffi_guard!(
-        "sunrise_mana_cx_theme_detour",
-        {
-        if (cx as usize) >= 0x10000 {
-            LATEST_GPUI_APP_PTR.store(cx as *mut c_void, Ordering::Release);
-        }
-        let orig_raw = ORIG_MANA_CX_THEME.load(Ordering::Acquire);
-        if orig_raw.is_null() {
-            return std::ptr::null_mut();
-        }
-        let orig: FnManaCxTheme = unsafe { std::mem::transmute(orig_raw) };
-        let res = unsafe { orig(cx) };
-        done.set(Some(res));
-        if !res.is_null() {
-            unsafe { crate::native_settings::record_wrapped_cx_theme(res) };
-        }
-        res
-    },
-        fallback => done.get().unwrap_or(std::ptr::null_mut())
-    )
-}
-
-pub unsafe extern "C" fn sunrise_mana_palette_pool_80_detour(
-    out_sret: *mut u8,
-    pool_ctx: *mut u8,
-    key_ptr: *const u8,
-    builder: *mut c_void,
-) -> *mut u8 {
-    sunrise_abi::ffi_guard!(
-        "sunrise_mana_palette_pool_80_detour",
-        {
-        let orig_raw = ORIG_MANA_PALETTE_80.load(Ordering::Acquire);
-        if orig_raw.is_null() {
-            return out_sret;
-        }
-        let orig: FnManaPalettePool = unsafe { std::mem::transmute(orig_raw) };
-        let res = unsafe { orig(out_sret, pool_ctx, key_ptr, builder) };
-        if SEAM1_PATCH_ACTIVE.load(Ordering::Relaxed) {
-            if let Some(seams) = GLOBAL_SEAM_COORDINATOR.get() {
-                if !res.is_null() && seams.has_palette_token_offsets() {
-                    let arc_ptr = unsafe { *(res as *const *mut u8) };
-                    let _ = unsafe { seams.patch_live_arc_palette(arc_ptr) };
-                }
-                if let Some(mut pool) = seams.palette_pool_state.try_write() {
-                    pool.patched_palettes += 1;
-                }
-            }
-        }
-        res
-    },
-        fallback => out_sret,
-    )
-}
-
-pub unsafe extern "C" fn sunrise_mana_palette_pool_64_detour(
-    out_sret: *mut u8,
-    pool_ctx: *mut u8,
-    key_ptr: *const u8,
-    builder: *mut c_void,
-) -> *mut u8 {
-    sunrise_abi::ffi_guard!(
-        "sunrise_mana_palette_pool_64_detour",
-        {
-        let orig_raw = ORIG_MANA_PALETTE_64.load(Ordering::Acquire);
-        if orig_raw.is_null() {
-            return out_sret;
-        }
-        let orig: FnManaPalettePool = unsafe { std::mem::transmute(orig_raw) };
-        let res = unsafe { orig(out_sret, pool_ctx, key_ptr, builder) };
-        if SEAM1_PATCH_ACTIVE.load(Ordering::Relaxed) {
-            if let Some(seams) = GLOBAL_SEAM_COORDINATOR.get() {
-                if !res.is_null() && seams.has_palette_token_offsets() {
-                    let arc_ptr = unsafe { *(res as *const *mut u8) };
-                    let _ = unsafe { seams.patch_live_arc_palette(arc_ptr) };
-                }
-                if let Some(mut pool) = seams.palette_pool_state.try_write() {
-                    pool.patched_palettes += 1;
-                }
-            }
-        }
-        res
-    },
-        fallback => out_sret,
-    )
 }
 
 #[cfg(test)]

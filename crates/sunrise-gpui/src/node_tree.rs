@@ -351,6 +351,10 @@ impl StylePatch {
         Self { taffy, visual }
     }
 
+    pub fn of(taffy: &TaffyPatch, visual: &VisualStylePatch) -> Self {
+        Self { taffy: taffy.clone(), visual: visual.clone() }
+    }
+
     pub fn apply_to_div(
         &self,
         host: &dyn PhoenixHostOps,
@@ -1072,6 +1076,7 @@ pub unsafe extern "C" fn sunrise_node_render_detour(
             }
             unsafe {
                 let orig: FnNodeRender = std::mem::transmute(orig);
+                crate::seams::note_gpui_app(app);
                 render_node(out, node, window, || {
                     let result = orig(out, node, flag, limits, path, scope, window, app);
                     done.set(Some(result));

@@ -12,7 +12,7 @@ fn sunrise_caps_roundtrip_and_tiers() {
     assert_eq!(all, parsed);
     assert!(all.contains(SunriseCaps::OVERLAY_DCOMP));
     assert!(all.contains(SunriseCaps::GATEWAY_DISPATCH));
-    assert_eq!(all.names().len(), 16);
+    assert_eq!(all.names().len(), 14);
     for name in all.names() {
         assert_eq!(SunriseCaps::from_name(name), Some(SunriseCaps::from_name(name).unwrap()));
     }
@@ -20,7 +20,7 @@ fn sunrise_caps_roundtrip_and_tiers() {
     assert_eq!(components.names().len(), 20);
     let full = SunriseCaps::all_verified();
     assert_eq!(full, all | components);
-    assert_eq!(full.names().len(), 36);
+    assert_eq!(full.names().len(), 34);
     assert!(full.contains(SunriseCaps::MANA_CHECKBOX));
     assert!(full.contains(SunriseCaps::MANA_PALETTE_TOKENS));
     assert_eq!(SunriseCaps::from_name("NONEXISTENT_CAP"), None);
@@ -67,8 +67,8 @@ fn locator_table_and_style_map_validation() {
     ]));
 
     assert_eq!(LOCATOR_SCHEMA_VERSION, 39);
-    assert_eq!(CANONICAL_RVA_KEYS.len(), 175);
-    assert_eq!(CANONICAL_OFFSET_KEYS.len(), 68);
+    assert_eq!(CANONICAL_RVA_KEYS.len(), 174);
+    assert_eq!(CANONICAL_OFFSET_KEYS.len(), 73);
 
     let mut table = LocatorTable {
         fingerprint: Some(BuildFingerprint {
@@ -200,6 +200,7 @@ fn css_stylesheet_serde_with_arc_font_bytes() {
     let sym = sheet.interner.intern("message-time-");
     assert_eq!(sheet.interner.resolve(sym), Some("message-time-"));
     sheet.fonts.push(FontFaceSpec {
+        own_name: String::new(),
         family: "TestMono".to_owned(),
         ttf_bytes: Arc::from([1u8, 2, 3, 4]),
         weight: 400,

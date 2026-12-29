@@ -45,15 +45,8 @@ const READ_ALL: &str = "Mark all as read";
 const SMALL: &str = "Smaller things";
 
 pub const HOOKS: &[Hook] = &[
-    hook(THEMES, "mana_cx_theme", RVA_MANA_CX_THEME, 1).part_of("seam1_mana"),
-    hook(THEMES, "mana_palette_pool_80", RVA_MANA_PALETTE_POOL_80, 4).part_of("seam1_mana"),
-    hook(THEMES, "mana_palette_pool_64", RVA_MANA_PALETTE_POOL_64, 4).part_of("seam1_mana"),
-    hook(THEMES, "elem_id_push", RVA_ELEM_ID_PUSH, 2).part_of("seam3_taffy"),
-    hook(THEMES, "elem_id_guard_drop", RVA_ELEM_ID_GUARD_DROP, 1).part_of("seam3_taffy"),
-    hook(THEMES, "taffy_node_style", RVA_TAFFY_NODE_STYLE, 7).part_of("seam3_taffy"),
-    hook(THEMES, "taffy_compute_child_layout", RVA_TAFFY_COMPUTE_CHILD_LAYOUT, 5)
-        .part_of("seam3_taffy")
-        .runs_everything(),
+    hook(THEMES, RVA_MANA_PALETTE_BUILD, RVA_MANA_PALETTE_BUILD, 2),
+    hook("Theme fonts", RVA_RESOLVE_FONT, RVA_RESOLVE_FONT, 2),
     hook("Plugin icons", "composite_asset_load", RVA_ASSET_SOURCE_LOAD, 4),
     hook(SETTINGS, "us_render_nav_item", RVA_US_RENDER_NAV_ITEM, 4).part_of("native_settings_page"),
     hook(SETTINGS, "us_item_click", RVA_US_ITEM_CLICK, 3).part_of("native_settings_page"),
@@ -132,11 +125,9 @@ pub fn find_hook(name: &str) -> Option<&'static Hook> {
 
 const CAP_FEATURES: &[(SunriseCaps, &str)] = &[
     (SunriseCaps::THEME_TOKENS, THEMES),
-    (SunriseCaps::TAFFY_LAYOUT, THEMES),
-    (SunriseCaps::ELEMENT_ID_STACK, THEMES),
-    (SunriseCaps::GPUI_STYLE_PATCH, THEMES),
     (SunriseCaps::MANA_PALETTE_TOKENS, THEMES),
     (SunriseCaps::SETTINGS_PAGE, SETTINGS),
+    (SunriseCaps::GPUI_STYLE_PATCH, DRAWING),
     (SunriseCaps::NATIVE_DIV_SPLICE, DRAWING),
     (SunriseCaps::NODE_RENDER, DRAWING),
     (SunriseCaps::TITLE_BAR_UPDATE, TITLE_BAR),

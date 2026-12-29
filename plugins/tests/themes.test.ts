@@ -29,41 +29,16 @@ async function importExternalizedBundle(filePath: string): Promise<{ default: { 
 }
 
 describe("themes and dist bundle", () => {
-  test("ships 3 valid SunriseSS themes exercising required selectors and tokens", () => {
-    const files = [
-      "compact-grid.sunrise.css",
-      "frosted-midnight.sunrise.css",
-      "right-rail-minimal.sunrise.css",
-    ];
+  test("ships themes with a name, colors and nothing that does not work", () => {
+    const files = readdirSync(themesDir).sort();
+    expect(files).toEqual(["midnight.sunrise.css", "minimal.sunrise.css", "slate.sunrise.css"]);
     for (const file of files) {
       const css = readFileSync(join(themesDir, file), "utf8");
-      expect(css).toContain("@layer theme");
-      expect(css).toContain("--bg-primary:");
-      expect(css).toContain('[id^="message-');
-      expect(css).toContain("view(");
-      expect(css).toContain("leyline(");
-      expect(css).not.toContain("/*");
-      expect(css).not.toContain("//");
-    }
-    const frosted = readFileSync(join(themesDir, "frosted-midnight.sunrise.css"), "utf8");
-    expect(frosted).toContain("@wallpaper");
-    expect(frosted).toContain("backdrop-filter: blur(");
-    const rightRail = readFileSync(join(themesDir, "right-rail-minimal.sunrise.css"), "utf8");
-    expect(rightRail).toContain("display: none;");
-    expect(rightRail).toContain("order: 2;");
-  });
-
-  test("ships 2 legacy BetterDiscord/Vencord .theme.css fixtures with metadata headers", () => {
-    for (const file of ["legacy-midnight.theme.css", "legacy-wallpaper.theme.css"]) {
-      const css = readFileSync(join(themesDir, file), "utf8");
-      expect(css).toContain("@name");
-      expect(css).toContain("@author");
-      expect(css).toContain("@description");
+      expect(css).toContain("@name ");
+      expect(css).toContain("@description ");
       expect(css).toContain("--background-primary:");
+      expect(css).not.toMatch(/view\(|leyline\(|@wallpaper|@keyframes|url\(|transition|--font-/);
     }
-    const wp = readFileSync(join(themesDir, "legacy-wallpaper.theme.css"), "utf8");
-    expect(wp).toContain("--app-bg:");
-    expect(wp).toContain("--backdrop-blur:");
   });
 
   test("publishes only tested and community plugins", () => {

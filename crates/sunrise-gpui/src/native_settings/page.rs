@@ -74,6 +74,7 @@ const ICON_CLOSE: &str = "icons/XSmall.svg";
 const ICON_MORE: &str = "icons/MoreHorizontal.svg";
 const ICON_BACK: &str = "icons/ArrowSmallLeft.svg";
 const ICON_EXTERNAL: &str = "icons/LinkExternalSmall.svg";
+const SHOWN_NOTES: usize = 5;
 
 /// Discord's element that the page scrolls in. It has its own padding around the page.
 const PANE_ID: &str = "user-settings-content";
@@ -503,14 +504,29 @@ fn themes_view(snap: &NativeSettingsPageSnapshot, state: &SettingsUiState) -> Re
         .filter(|t| matches_search(state, [&t.name, &t.description, &t.id]))
         .map(theme_card)
         .collect();
-    let mut children = vec![toolbar(state, "Search themes", Vec::new())];
+    let folder = sized_button(
+        "sunrise-themes-folder",
+        "Open Themes Folder",
+        "secondary",
+        ControlSize::Large,
+        Some(ICON_EXTERNAL),
+        false,
+    );
+    let mut children = vec![toolbar(state, "Search themes", vec![folder])];
+    if !snap.can_theme_colors {
+        children.push(banner(
+            "sunrise-themes-banner",
+            ColorToken::Warning,
+            "Themes cannot change the colors of this version of Discord yet.",
+        ));
+    }
     if !cards.is_empty() {
         children.extend(cards);
     } else if snap.themes.is_empty() {
         children.push(empty_state(
             "sunrise-empty-themes",
             "No themes yet",
-            "Put .css files into your Sunrise themes folder to use them here.",
+            "Put .css files into the themes folder to use them here.",
         ));
     } else {
         children.push(no_results("sunrise-empty-themes"));
@@ -829,12 +845,21 @@ fn permission_text(scope: &str) -> String {
 fn theme_card(theme: &NativeThemeRow) -> RetainedNode {
     let id = format!("sunrise-theme-toggle-{}", theme.id);
     let is_on = shown_bool(&id, theme.enabled);
+    let more = theme.notes.len().saturating_sub(SHOWN_NOTES);
+    let notes = (!theme.notes.is_empty()).then(|| {
+        let shown = theme.notes.iter().take(SHOWN_NOTES).cloned();
+        col()
+            .with_style(|s| s.w_full().gap(4.0))
+            .children(shown.map(wrapped_text).collect())
+            .child_opt((more > 0).then(|| muted(format!("And {more} more"))))
+    });
     item_card(
         format!("sunrise-theme-{}", theme.id),
         vec![heading(&theme.name, 2)],
         &theme.description,
         vec![on_card(switch(id, is_on, false, SwitchStyleMode::Drawn))],
     )
+    .child_opt(notes)
 }
 
 fn card_grid(cards: Vec<RetainedNode>, columns: usize) -> RetainedNode {

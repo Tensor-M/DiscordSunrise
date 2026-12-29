@@ -4,7 +4,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use sunrise_abi::css::{CompiledStylesheet, LayerOrder, ThemeImportDiagnostic, ThemeMetadata};
 
-use crate::compiler::{CompileOptions, compile_ast, is_var_scope_rule, resolve_vars};
+use crate::compiler::{CompileOptions, compile_ast, is_var_scope_rule};
 use crate::error::CssError;
 use crate::parser::{
     AstItem, ParseOptions, PredicateAst, SelectorAst, parse_single_selector,
@@ -130,7 +130,6 @@ pub fn import_legacy_theme(
 ) -> CompiledStylesheet {
     let metadata = extract_theme_metadata(css);
     let mut ast = parse_stylesheet_with_options(css, ParseOptions::default());
-    let mut raw_vars: BTreeMap<String, String> = BTreeMap::new();
     let mut diagnostics = Vec::new();
     let mut kept_items = Vec::with_capacity(ast.items.len());
 
@@ -138,11 +137,6 @@ pub fn import_legacy_theme(
         match item {
             AstItem::Rule(mut rule) => {
                 if is_var_scope_rule(&rule) {
-                    for decl in &rule.declarations {
-                        if decl.name.starts_with("--") {
-                            raw_vars.insert(decl.name.clone(), decl.value.clone());
-                        }
-                    }
                     kept_items.push(AstItem::Rule(rule));
                     continue;
                 }
@@ -196,33 +190,90 @@ pub fn import_legacy_theme(
             id,
             default_layer: LayerOrder::Theme,
             base_dir,
-            initial_vars: Some(&raw_vars),
+            initial_vars: None,
             parse_options: ParseOptions::default(),
             load_fonts: true,
             metadata: Some(metadata),
         },
     );
 
-    let mut semantic_tokens = BTreeMap::new();
-    for (raw_name, raw_val) in &raw_vars {
-        let resolved = resolve_vars(raw_val, &raw_vars, &mut diagnostics, 0);
-        if let Some(alias) = alias_map {
-            if let Some(mapped_key) = alias.tokens.get(raw_name) {
-                semantic_tokens.insert(mapped_key.clone(), resolved.clone());
-            }
-        }
-        if let Some(semantic_key) = map_legacy_token(raw_name) {
-            semantic_tokens.insert(semantic_key.to_owned(), resolved);
-        } else if let Some(prefix_mapped) = map_legacy_prefix(raw_name) {
-            semantic_tokens.entry(prefix_mapped).or_insert(resolved);
-        }
-    }
-
-    for (k, v) in semantic_tokens {
-        sheet.tokens.insert(k, v);
+    add_semantic_tokens(&mut sheet.tokens, alias_map);
+    if let Some(light) = &mut sheet.light_tokens {
+        add_semantic_tokens(light, alias_map);
     }
     sheet.diagnostics.extend(diagnostics);
     sheet
+}
+
+fn add_semantic_tokens(tokens: &mut BTreeMap<String, String>, alias_map: Option<&AliasMap>) {
+    let mut semantic = BTreeMap::new();
+    for (name, value) in tokens.iter().filter(|(name, _)| name.starts_with("--")) {
+        if let Some(mapped) = alias_map.and_then(|alias| alias.tokens.get(name)) {
+            semantic.insert(mapped.clone(), value.clone());
+        }
+        if let Some(key) = map_legacy_token(name) {
+            semantic.insert(key.to_owned(), value.clone());
+        } else if let Some(key) = map_legacy_prefix(name) {
+            semantic.entry(key).or_insert_with(|| value.clone());
+        }
+    }
+    tokens.extend(semantic);
+}
+
+pub fn discord_colors_for(name: &str) -> &'static [&'static str] {
+    match name {
+        "bg-primary" | "background-primary" | "bg-base-primary" | "primary-600" => {
+            &["background-base-lower"]
+        }
+        "bg-secondary" | "background-secondary" | "bg-base-secondary" | "primary-630" => {
+            &["background-base-low"]
+        }
+        "bg-secondary-alt" => &["background-secondary-alt"],
+        "bg-tertiary" | "background-tertiary" | "bg-base-tertiary" | "primary-700" => {
+            &["background-base-lowest"]
+        }
+        "bg-floating" | "background-floating" | "bg-surface-overlay" | "primary-800" => {
+            &["background-surface-high"]
+        }
+        "bg-accent" => &["background-accent"],
+        "bg-modifier-hover" | "background-modifier-hover" => {
+            &["interactive-background-hover", "message-background-hover"]
+        }
+        "bg-modifier-active" | "background-modifier-active" => &["interactive-background-active"],
+        "bg-modifier-selected" | "background-modifier-selected" => {
+            &["interactive-background-selected"]
+        }
+        "bg-modifier-accent" | "background-modifier-accent" => &["border-subtle"],
+        "bg-input" | "input-background" => &["input-background-default"],
+        "bg-channel-textarea" => &["channeltextarea-background"],
+        "bg-modal" => &["modal-background", "modal-footer-background"],
+        "bg-backdrop" | "backdrop-background" => &["background-scrim"],
+        "text-primary" | "text-normal" => &["text-default"],
+        "text-header-primary" | "header-primary" => &["text-strong"],
+        "text-header-secondary" | "header-secondary" => &["text-subtle"],
+        "text-channels-default" => &["channels-default", "channel-icon"],
+        "text-positive" => &["text-feedback-positive"],
+        "text-warning" => &["text-feedback-warning"],
+        "text-danger" => &["text-feedback-critical"],
+        "brand-primary" | "brand-experiment" | "brand-500" | "brand-experiment-500" => {
+            &["control-primary-background-default", "background-brand"]
+        }
+        "brand-hover" | "brand-560" | "brand-experiment-560" => {
+            &["control-primary-background-hover"]
+        }
+        "brand-active" | "brand-600" | "brand-experiment-600" => {
+            &["control-primary-background-active"]
+        }
+        "interactive-normal" => &["interactive-text-default", "interactive-icon-default"],
+        "interactive-hover" => &["interactive-text-hover", "interactive-icon-hover"],
+        "interactive-active" => &["interactive-text-active", "interactive-icon-active"],
+        "green-360" => &["status-positive"],
+        "yellow-300" => &["status-warning"],
+        "red-400" => &["status-danger"],
+        "scrollbar-thumb" => &["scrollbar-auto-thumb", "scrollbar-thin-thumb"],
+        "scrollbar-track" => &["scrollbar-auto-track", "scrollbar-thin-track"],
+        _ => &[],
+    }
 }
 
 fn map_legacy_prefix(name: &str) -> Option<String> {

@@ -16,8 +16,8 @@ use sunrise_abi::{
     ShadowStoreReader, StylesheetRegistry, ThemeImportDiagnostic, UiEvent,
 };
 use sunrise_css::{
-    CompileOptions, StylesheetWatcher, WatchSource, compile_stylesheet_with_options,
-    import_legacy_theme,
+    CompileOptions, FolderWatcher, StylesheetWatcher, WatchSource, compile_stylesheet_with_options,
+    extract_theme_metadata, import_legacy_theme,
 };
 use sunrise_data::{
     DEFAULT_PLUGIN_QUOTA_BYTES, DataError, EventPredicate, HttpRestTransport,
@@ -65,6 +65,7 @@ use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 
 mod menus;
 mod outgoing;
+mod theme_files;
 mod web_requests;
 
 use crate::bootstrap::resolve_launcher_exe;
@@ -276,6 +277,7 @@ pub struct SunriseCoreSession {
     tokio_rt: Arc<tokio::runtime::Runtime>,
     http_rt: Arc<tokio::runtime::Runtime>,
     stylesheet_watcher: Mutex<Option<StylesheetWatcher>>,
+    themes_watcher: Mutex<Option<FolderWatcher>>,
     loaded_manifests: RwLock<Vec<PluginManifest>>,
     loaded_themes: RwLock<Vec<LoadedThemeInfo>>,
     plugin_sources: RwLock<BTreeMap<String, LoadedPluginSource>>,
@@ -458,6 +460,7 @@ impl SunriseCoreSession {
             tokio_rt,
             http_rt,
             stylesheet_watcher: Mutex::new(None),
+            themes_watcher: Mutex::new(None),
             loaded_manifests: RwLock::new(Vec::new()),
             loaded_themes: RwLock::new(Vec::new()),
             plugin_sources: RwLock::new(BTreeMap::new()),
@@ -1525,17 +1528,13 @@ impl SunriseCoreSession {
         path: &Path,
         enabled: bool,
     ) -> Result<LoadedThemeInfo, CoreError> {
-        let source = std::fs::read_to_string(path)?;
+        let source = theme_files::read_css(path)?;
         let file_name = path
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("theme.css");
         let is_legacy = file_name.ends_with(".theme.css") && !file_name.ends_with(".sunrise.css");
-        let id = file_name
-            .trim_end_matches(".sunrise.css")
-            .trim_end_matches(".theme.css")
-            .trim_end_matches(".css")
-            .to_owned();
+        let id = theme_files::theme_id(path);
 
         let (sheet, name, author, description) = if is_legacy {
             let compiled = import_legacy_theme(&source, &id, None, path.parent());
@@ -1548,15 +1547,18 @@ impl SunriseCoreSession {
             let desc = compiled.metadata.description.clone();
             (compiled, name, author, desc)
         } else {
+            let about = extract_theme_metadata(&source);
+            let name = about.name.clone().unwrap_or_else(|| id.clone());
+            let author = about.author.clone().or_else(|| Some("Sunrise".to_owned()));
+            let desc = about.description.clone();
             let opts = CompileOptions {
                 id: &id,
                 default_layer: LayerOrder::Theme,
                 base_dir: path.parent(),
-                load_fonts: false,
+                metadata: Some(about),
                 ..CompileOptions::default()
             };
-            let compiled = compile_stylesheet_with_options(&source, &opts);
-            (compiled, id.clone(), Some("Sunrise".to_owned()), None)
+            (compile_stylesheet_with_options(&source, &opts), name, author, desc)
         };
         let info = LoadedThemeInfo {
             id: id.clone(),
@@ -1566,7 +1568,7 @@ impl SunriseCoreSession {
             is_legacy,
             rule_count: sheet.rules.len(),
             has_wallpaper: sheet.wallpaper.is_some(),
-            diagnostics: sheet.diagnostics.clone(),
+            diagnostics: theme_files::notes_on(&source, &sheet),
         };
 
         self.bridge.upsert_stylesheet_with_enabled(sheet, enabled)?;
@@ -1600,12 +1602,7 @@ impl SunriseCoreSession {
         if !dir.is_dir() {
             return Ok(results);
         }
-        let mut files: Vec<PathBuf> = std::fs::read_dir(dir)?
-            .filter_map(Result::ok)
-            .map(|e| e.path())
-            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("css"))
-            .collect();
-        files.sort();
+        let files = theme_files::css_files(dir)?;
         let persisted_themes = self.load_string_set_config(CONFIG_ENABLED_THEMES);
         let mut enabled_any = false;
         for path in files {
@@ -1613,12 +1610,9 @@ impl SunriseCoreSession {
                 .file_name()
                 .and_then(|s| s.to_str())
                 .unwrap_or_default();
-            let theme_id = file_name
-                .trim_end_matches(".sunrise.css")
-                .trim_end_matches(".theme.css")
-                .trim_end_matches(".css");
+            let theme_id = theme_files::theme_id(&path);
             let is_sunrise = file_name.ends_with(".sunrise.css");
-            let persisted_on = persisted_themes.iter().any(|t| t == theme_id);
+            let persisted_on = persisted_themes.contains(&theme_id);
             let enable = persisted_on || (enable_first_sunrise && is_sunrise && !enabled_any);
             if enable {
                 enabled_any = true;
@@ -1867,6 +1861,7 @@ impl SunriseCoreSession {
                     name: t.name.clone(),
                     description: t.description.clone().unwrap_or_default(),
                     enabled: t.enabled,
+                    notes: t.diagnostics.iter().map(theme_files::note_text).collect(),
                 })
                 .collect();
             (plugins, themes, installed_ids)
@@ -1946,6 +1941,7 @@ impl SunriseCoreSession {
         update_native_settings_snapshot(NativeSettingsPageSnapshot {
             build_version: self.build_version.clone(),
             updates_plugins: self.updates_plugins(),
+            can_theme_colors: sunrise_gpui::theme_colors::can_change_colors(),
             telemetry_shield_enabled: tel_stats.enabled && is_telemetry_guard_enabled(),
             blocked_telemetry_count: tel_stats.total + guard_blocks,
             quarantined_count,
@@ -2085,6 +2081,10 @@ impl SunriseCoreSession {
                     theme_id: theme_id.clone(),
                     enabled: *next_enabled,
                 });
+            }
+            NativeSettingsAction::OpenThemesFolder => {
+                crate::diagnostics::open_folder(&self.themes_folder());
+                return;
             }
             NativeSettingsAction::SetPluginAutoUpdate { is_on } => {
                 let value = if *is_on { "true" } else { "false" };
@@ -2870,7 +2870,7 @@ impl SunriseCoreSession {
                 let sheet = compile_stylesheet_with_options(
                     css,
                     &CompileOptions {
-                        id: "quick-css.user",
+                        id: theme_files::QUICK_CSS,
                         default_layer: LayerOrder::User,
                         base_dir: Some(self.data_dir()),
                         load_fonts: false,
@@ -2878,6 +2878,9 @@ impl SunriseCoreSession {
                     },
                 );
                 let _ = self.bridge.upsert_stylesheet(sheet);
+                if let Err(err) = std::fs::write(self.quick_css_file(), css) {
+                    tracing::warn!(error = %err, "could not save the QuickCSS");
+                }
             }
             DrawerCommand::ToggleTheme { theme_id, enabled } => {
                 let _ = self.bridge.set_stylesheet_enabled(theme_id, *enabled);
@@ -2962,6 +2965,7 @@ impl SunriseCoreSession {
 
     pub fn shutdown(&self) {
         *self.stylesheet_watcher.lock() = None;
+        *self.themes_watcher.lock() = None;
     }
 }
 

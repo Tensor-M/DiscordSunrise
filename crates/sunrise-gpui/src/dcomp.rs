@@ -5,23 +5,17 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use windows::Win32::Foundation::{BOOL, E_POINTER, HWND, S_OK};
-use windows::Win32::Graphics::Direct3D11::{
-    ID3D11Device, ID3D11DeviceContext, ID3D11RenderTargetView, ID3D11Texture2D,
-};
 use windows::Win32::Graphics::DirectComposition::{
     IDCompositionDesktopDevice, IDCompositionDesktopDevice_Vtbl, IDCompositionDevice,
     IDCompositionDevice_Vtbl, IDCompositionDevice2, IDCompositionDevice2_Vtbl,
     IDCompositionDevice3, IDCompositionDevice3_Vtbl, IDCompositionGaussianBlurEffect,
-    IDCompositionRectangleClip, IDCompositionTarget, IDCompositionTarget_Vtbl,
+    IDCompositionTarget, IDCompositionTarget_Vtbl,
     IDCompositionVisual,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_ALPHA_MODE, DXGI_ALPHA_MODE_IGNORE, DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT,
-    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM,
+    DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM,
 };
-use windows::Win32::Graphics::Dxgi::{
-    DXGI_PRESENT, DXGI_PRESENT_PARAMETERS, DXGI_SWAP_CHAIN_DESC1, IDXGISwapChain1,
-};
+use windows::Win32::Graphics::Dxgi::{DXGI_SWAP_CHAIN_DESC1, IDXGISwapChain1};
 use windows::Win32::System::Memory::{PAGE_PROTECTION_FLAGS, PAGE_READWRITE, VirtualProtect};
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
@@ -57,21 +51,6 @@ pub type FnCreateTargetForHwnd = unsafe extern "system" fn(
 pub type FnTargetSetRoot = unsafe extern "system" fn(*mut c_void, *mut c_void) -> HRESULT;
 
 pub type FnDeviceCommit = unsafe extern "system" fn(*mut c_void) -> HRESULT;
-
-pub type FnSwapChainPresent1 = unsafe extern "system" fn(
-    *mut c_void,
-    u32,
-    DXGI_PRESENT,
-    *const DXGI_PRESENT_PARAMETERS,
-) -> HRESULT;
-
-pub type FnCreateSwapChainForComposition = unsafe extern "system" fn(
-    *mut c_void,
-    *mut c_void,
-    *const DXGI_SWAP_CHAIN_DESC1,
-    *mut c_void,
-    *mut *mut c_void,
-) -> HRESULT;
 
 const DCOMP_DEVICE_COMMIT_SLOT: usize =
     std::mem::offset_of!(IDCompositionDevice_Vtbl, Commit) / std::mem::size_of::<usize>();
@@ -110,11 +89,8 @@ static ORIG_DEVICE_COMMIT: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut
 static ORIG_DEVICE2_COMMIT: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static ORIG_DEVICE3_COMMIT: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static ORIG_DESKTOP_DEVICE_COMMIT: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
-static ORIG_SWAPCHAIN_PRESENT1: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
-static ORIG_CREATE_SWAPCHAIN_FOR_COMP: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static UNDERLAY_ACTIVE_GLOBAL: AtomicBool = AtomicBool::new(false);
 static OVERLAY_VISIBLE_GLOBAL: AtomicBool = AtomicBool::new(false);
-static FALLBACK_PRESENT_COUNT: AtomicU64 = AtomicU64::new(0);
 static SET_ROOT_FALLBACK_COUNT: AtomicU64 = AtomicU64::new(0);
 
 static ACTIVE_SANDWICH: OnceLock<Arc<Mutex<DCompSandwich>>> = OnceLock::new();
@@ -209,15 +185,6 @@ impl Default for LayerTreeState {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct SwapChainAlphaDecision {
-    pub original_format: DXGI_FORMAT,
-    pub original_alpha_mode: DXGI_ALPHA_MODE,
-    pub patched_alpha_mode: DXGI_ALPHA_MODE,
-    pub root_clear_rgba: [f32; 4],
-    pub patched_for_hdr_underlay: bool,
-}
-
 pub fn is_direct_composition_disabled() -> bool {
     std::env::var(DCOMP_DISABLE_ENV)
         .map(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"))
@@ -232,63 +199,6 @@ pub fn detect_composition_mode() -> CompositionMode {
     }
 }
 
-pub fn patch_swapchain_desc_for_underlay(
-    desc: &mut DXGI_SWAP_CHAIN_DESC1,
-    underlay_active: bool,
-) -> SwapChainAlphaDecision {
-    let original_format = desc.Format;
-    let original_alpha_mode = desc.AlphaMode;
-    let mut patched_for_hdr_underlay = false;
-
-    if underlay_active && desc.AlphaMode == DXGI_ALPHA_MODE_IGNORE {
-        desc.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
-        patched_for_hdr_underlay = desc.Format == DXGI_FORMAT_R10G10B10A2_UNORM;
-    }
-
-    let root_clear_rgba = root_clear_color(underlay_active);
-
-    SwapChainAlphaDecision {
-        original_format,
-        original_alpha_mode,
-        patched_alpha_mode: desc.AlphaMode,
-        root_clear_rgba,
-        patched_for_hdr_underlay,
-    }
-}
-
-pub fn root_clear_color(underlay_active: bool) -> [f32; 4] {
-    if underlay_active {
-        [0.0, 0.0, 0.0, 0.0]
-    } else {
-        [0.0, 0.0, 0.0, 1.0]
-    }
-}
-
-pub fn should_force_full_frame_present(mode: CompositionMode, overlay_visible: bool) -> bool {
-    mode == CompositionMode::FullFramePresentFallback && overlay_visible
-}
-
-pub fn sanitize_present_parameters(
-    mode: CompositionMode,
-    overlay_visible: bool,
-    params: &mut DXGI_PRESENT_PARAMETERS,
-) -> bool {
-    if should_force_full_frame_present(mode, overlay_visible) {
-        params.DirtyRectsCount = 0;
-        params.pDirtyRects = std::ptr::null_mut();
-        params.pScrollRect = std::ptr::null_mut();
-        params.pScrollOffset = std::ptr::null_mut();
-        FALLBACK_PRESENT_COUNT.fetch_add(1, Ordering::Relaxed);
-        true
-    } else {
-        false
-    }
-}
-
-pub fn fallback_present_count() -> u64 {
-    FALLBACK_PRESENT_COUNT.load(Ordering::Relaxed)
-}
-
 pub fn set_root_fallback_count() -> u64 {
     SET_ROOT_FALLBACK_COUNT.load(Ordering::Relaxed)
 }
@@ -297,16 +207,8 @@ pub fn set_global_underlay_active(active: bool) {
     UNDERLAY_ACTIVE_GLOBAL.store(active, Ordering::Release);
 }
 
-pub fn is_global_underlay_active() -> bool {
-    UNDERLAY_ACTIVE_GLOBAL.load(Ordering::Acquire)
-}
-
 pub fn set_global_overlay_visible(visible: bool) {
     OVERLAY_VISIBLE_GLOBAL.store(visible, Ordering::Release);
-}
-
-pub fn is_global_overlay_visible() -> bool {
-    OVERLAY_VISIBLE_GLOBAL.load(Ordering::Acquire)
 }
 
 pub fn register_global_sandwich(sandwich: Arc<Mutex<DCompSandwich>>) {
@@ -441,7 +343,6 @@ pub struct DCompSandwich {
     gpui_root_layer: Option<IDCompositionVisual>,
     overlay_layer: Option<IDCompositionVisual>,
     underlay_blur: Option<IDCompositionGaussianBlurEffect>,
-    overlay_clip: Option<IDCompositionRectangleClip>,
     underlay_swapchain: Option<IDXGISwapChain1>,
     overlay_swapchain: Option<IDXGISwapChain1>,
     overlay_target_hwnd: Option<isize>,
@@ -472,15 +373,10 @@ impl DCompSandwich {
             gpui_root_layer: None,
             overlay_layer: None,
             underlay_blur: None,
-            overlay_clip: None,
             underlay_swapchain: None,
             overlay_swapchain: None,
             overlay_target_hwnd: None,
         }
-    }
-
-    pub fn set_mode(&mut self, mode: CompositionMode) {
-        self.state.mode = mode;
     }
 
     pub fn mode(&self) -> CompositionMode {
@@ -489,10 +385,6 @@ impl DCompSandwich {
 
     pub fn hwnd(&self) -> Option<HWND> {
         self.hwnd.map(|raw| HWND(raw as *mut c_void))
-    }
-
-    pub fn set_hwnd(&mut self, hwnd: HWND) {
-        self.hwnd = Some(hwnd.0 as isize);
     }
 
     pub fn device(&self) -> Option<&IDCompositionDevice> {
@@ -634,12 +526,6 @@ impl DCompSandwich {
         }
     }
 
-    pub fn bind_overlay_swapchain(&mut self, swapchain: IDXGISwapChain1) -> Result<(), GpuiError> {
-        let hwnd = self.hwnd().unwrap_or(HWND(std::ptr::null_mut()));
-        let _ = self.bind_overlay_swapchain_for_hwnd(hwnd, swapchain)?;
-        Ok(())
-    }
-
     pub fn bind_overlay_swapchain_for_hwnd(
         &mut self,
         hwnd: HWND,
@@ -727,54 +613,6 @@ impl DCompSandwich {
                 underlay
                     .SetEffect(&effect)
                     .map_err(|e| GpuiError::DirectComposition(e.to_string()))?;
-            }
-        }
-        Ok(())
-    }
-
-    pub fn set_overlay_clip(&mut self, clip: Option<ClipRectF>) -> Result<(), GpuiError> {
-        let Some(overlay) = &self.overlay_layer else {
-            return Ok(());
-        };
-        match clip {
-            None => unsafe {
-                overlay
-                    .SetClip(None)
-                    .map_err(|e| GpuiError::DirectComposition(e.to_string()))?;
-            },
-            Some(rect) => {
-                let clip_obj = if let Some(existing) = &self.overlay_clip {
-                    existing.clone()
-                } else if let Some(dev) = &self.device {
-                    let created = unsafe { dev.CreateRectangleClip() }
-                        .map_err(|e| GpuiError::DirectComposition(e.to_string()))?;
-                    self.overlay_clip = Some(created.clone());
-                    created
-                } else if let Some(dev2) = &self.device2 {
-                    let created = unsafe { dev2.CreateRectangleClip() }
-                        .map_err(|e| GpuiError::DirectComposition(e.to_string()))?;
-                    self.overlay_clip = Some(created.clone());
-                    created
-                } else {
-                    return Ok(());
-                };
-                unsafe {
-                    clip_obj
-                        .SetLeft2(rect.left)
-                        .map_err(|e| GpuiError::DirectComposition(e.to_string()))?;
-                    clip_obj
-                        .SetTop2(rect.top)
-                        .map_err(|e| GpuiError::DirectComposition(e.to_string()))?;
-                    clip_obj
-                        .SetRight2(rect.right)
-                        .map_err(|e| GpuiError::DirectComposition(e.to_string()))?;
-                    clip_obj
-                        .SetBottom2(rect.bottom)
-                        .map_err(|e| GpuiError::DirectComposition(e.to_string()))?;
-                    overlay
-                        .SetClip(&clip_obj)
-                        .map_err(|e| GpuiError::DirectComposition(e.to_string()))?;
-                }
             }
         }
         Ok(())
@@ -870,11 +708,6 @@ impl DCompSandwich {
         commit_devices_without_callback(dev.as_ref(), dev2.as_ref())
     }
 
-    pub fn commit_for_hwnd(&self, hwnd: HWND) -> Result<(), GpuiError> {
-        let (dev, dev2) = self.commit_devices_for_hwnd(hwnd);
-        commit_devices_without_callback(dev.as_ref(), dev2.as_ref())
-    }
-
     pub fn commit_devices_for_hwnd(
         &self,
         hwnd: HWND,
@@ -937,23 +770,6 @@ pub fn create_premultiplied_swapchain_desc(width: u32, height: u32) -> DXGI_SWAP
     desc.SwapEffect = windows::Win32::Graphics::Dxgi::DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
     desc.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
     desc
-}
-
-pub unsafe fn clear_swapchain_root_for_underlay(
-    device: &ID3D11Device,
-    context: &ID3D11DeviceContext,
-    swapchain: &IDXGISwapChain1,
-    underlay_active: bool,
-) -> Result<(), GpuiError> {
-    let backbuffer: ID3D11Texture2D = unsafe { swapchain.GetBuffer(0)? };
-    let mut rtv: Option<ID3D11RenderTargetView> = None;
-    unsafe { device.CreateRenderTargetView(&backbuffer, None, Some(&mut rtv))? };
-    let rtv = rtv.ok_or_else(|| GpuiError::D3D11("failed to create root rtv".to_owned()))?;
-    let color = root_clear_color(underlay_active);
-    unsafe {
-        context.ClearRenderTargetView(&rtv, &color);
-    }
-    Ok(())
 }
 
 fn commit_vtable_map() -> &'static Mutex<FxHashMap<usize, usize>> {
@@ -1468,106 +1284,6 @@ pub unsafe extern "system" fn sunrise_dcomp_desktop_device_commit(
             } else {
                 let orig: FnDeviceCommit = unsafe { std::mem::transmute(orig_raw) };
                 unsafe { orig(device_raw) }
-            }
-        }
-    )
-}
-
-pub fn install_present1_orig_ptr(orig: *mut c_void) {
-    if !orig.is_null() {
-        ORIG_SWAPCHAIN_PRESENT1.store(orig, Ordering::Release);
-    }
-}
-
-pub fn present1_hook_target() -> *const c_void {
-    sunrise_dxgi_present1 as *const c_void
-}
-
-pub unsafe extern "system" fn sunrise_dxgi_present1(
-    swapchain: *mut c_void,
-    sync_interval: u32,
-    present_flags: DXGI_PRESENT,
-    present_params: *const DXGI_PRESENT_PARAMETERS,
-) -> HRESULT {
-    sunrise_abi::ffi_guard!(
-        "sunrise_dxgi_present1",
-        {
-            let orig_raw = ORIG_SWAPCHAIN_PRESENT1.load(Ordering::Acquire);
-            if orig_raw.is_null() {
-                return E_POINTER;
-            }
-            let orig: FnSwapChainPresent1 = unsafe { std::mem::transmute(orig_raw) };
-            let mode = global_sandwich()
-                .map(|s| s.lock().mode())
-                .unwrap_or_else(detect_composition_mode);
-            let overlay_vis = is_global_overlay_visible();
-
-            if !present_params.is_null() && should_force_full_frame_present(mode, overlay_vis) {
-                let mut sanitized = unsafe { *present_params };
-                sanitize_present_parameters(mode, overlay_vis, &mut sanitized);
-                return unsafe { orig(swapchain, sync_interval, present_flags, &sanitized) };
-            }
-            unsafe { orig(swapchain, sync_interval, present_flags, present_params) }
-        },
-        fallback => {
-            let orig_raw = ORIG_SWAPCHAIN_PRESENT1.load(Ordering::Acquire);
-            if orig_raw.is_null() {
-                E_POINTER
-            } else {
-                let orig: FnSwapChainPresent1 = unsafe { std::mem::transmute(orig_raw) };
-                unsafe { orig(swapchain, sync_interval, present_flags, present_params) }
-            }
-        }
-    )
-}
-
-pub fn install_create_swapchain_for_comp_orig_ptr(orig: *mut c_void) {
-    if !orig.is_null() {
-        ORIG_CREATE_SWAPCHAIN_FOR_COMP.store(orig, Ordering::Release);
-    }
-}
-
-pub fn create_swapchain_for_comp_hook_target() -> *const c_void {
-    sunrise_dxgi_create_swapchain_for_composition as *const c_void
-}
-
-pub unsafe extern "system" fn sunrise_dxgi_create_swapchain_for_composition(
-    factory: *mut c_void,
-    device: *mut c_void,
-    desc: *const DXGI_SWAP_CHAIN_DESC1,
-    restrict_to_output: *mut c_void,
-    out_swapchain: *mut *mut c_void,
-) -> HRESULT {
-    sunrise_abi::ffi_guard!(
-        "sunrise_dxgi_create_swapchain_for_composition",
-        {
-            let orig_raw = ORIG_CREATE_SWAPCHAIN_FOR_COMP.load(Ordering::Acquire);
-            if orig_raw.is_null() {
-                return E_POINTER;
-            }
-            let orig: FnCreateSwapChainForComposition = unsafe { std::mem::transmute(orig_raw) };
-            if !desc.is_null() && is_global_underlay_active() {
-                let mut patched = unsafe { *desc };
-                let decision = patch_swapchain_desc_for_underlay(&mut patched, true);
-                if decision.patched_for_hdr_underlay {
-                    if let Some(sandwich) = global_sandwich() {
-                        sandwich.lock().state.hdr_alpha_overridden = true;
-                    }
-                }
-                return unsafe {
-                    orig(factory, device, &patched, restrict_to_output, out_swapchain)
-                };
-            }
-            unsafe { orig(factory, device, desc, restrict_to_output, out_swapchain) }
-        },
-        fallback => {
-            let orig_raw = ORIG_CREATE_SWAPCHAIN_FOR_COMP.load(Ordering::Acquire);
-            if orig_raw.is_null() {
-                E_POINTER
-            } else {
-                let orig: FnCreateSwapChainForComposition =
-                    unsafe { std::mem::transmute(orig_raw) };
-                unsafe { orig(factory, device, desc, restrict_to_output, out_swapchain) }
             }
         }
     )

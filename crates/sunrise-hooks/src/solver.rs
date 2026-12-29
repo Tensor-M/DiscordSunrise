@@ -37,21 +37,19 @@ use sunrise_abi::{
     RVA_ASSET_SOURCE_LOAD, RVA_COMPOSER_APPS, RVA_COMPOSER_GIFT_MOUNT_RENDER,
     RVA_DIV_LAYOUT_CORE, RVA_DIV_SET_ID_STR, RVA_DIV_SET_LABEL,
     RVA_DIV_SET_TEXT, RVA_DIV_SET_TOOLTIP,
-    RVA_ELEM_ID_GUARD_DROP,
-    RVA_ELEM_ID_PUSH, RVA_GATEWAY_DISPATCH_SINGLE, RVA_GATEWAY_LOOKUP,
+    RVA_GATEWAY_DISPATCH_SINGLE, RVA_GATEWAY_LOOKUP,
     RVA_GATEWAY_REGISTRY_BUILDER, RVA_GPUI_APP_REFRESH_WINDOWS, RVA_GPUI_DIV_INTO_ANY,
     RVA_GPUI_DIV_NEW, RVA_GPUI_STYLE_DEBUG_FMT,
     RVA_GPUI_IMAGE_INTO_ANY, RVA_GPUI_IMAGE_NEW,
     RVA_GPUI_STYLE_DEFAULT, RVA_GPUI_SVG_INTO_ANY, RVA_GPUI_SVG_NEW,
     RVA_HTTP_TYPING_POLL,
-    RVA_MANA_CHECKBOX, RVA_MANA_CX_THEME, RVA_MANA_ICON_INTO_ANY,
-    RVA_MANA_PALETTE_GET_TOKEN, RVA_MANA_PALETTE_POOL_64, RVA_MANA_PALETTE_POOL_80,
-    RVA_MANA_RADIO, RVA_MANA_SWITCH, RVA_MANA_TEXT, RVA_MANA_THEME_UPDATE,
+    RVA_MANA_CHECKBOX, RVA_MANA_CX_THEME, RVA_MANA_ICON_INTO_ANY, RVA_MANA_PALETTE_BUILD,
+    RVA_MANA_PALETTE_GET_TOKEN, RVA_MANA_PALETTE_POOL_80,
+    RVA_MANA_RADIO, RVA_MANA_SWITCH, RVA_MANA_TEXT,
     RVA_NODE_SET_ID, RVA_NODE_V_FLEX,
     RVA_SETTINGS_ROW_WRAP,
     RVA_SETTINGS_SECTION_APPEND, RVA_SETTINGS_SIDEBAR, RVA_SETTINGS_SIDEBAR_COMMIT,
     RVA_SETTINGS_SIDEBAR_GROW, RVA_SHARED_STRING_INTO_ANY,
-    RVA_TAFFY_COMPUTE_CHILD_LAYOUT, RVA_TAFFY_NODE_STYLE,
     RVA_TEXT_STYLE_DEBUG_FMT, RVA_TRACKING_ALLOC, RVA_TRACKING_DEALLOC, RVA_US_CONTENT,
     RVA_US_CONTENT_HDR, RVA_US_FRAME, RVA_US_ITEM_CLICK, RVA_US_NAV_ITEM_ON_CLICK,
     RVA_US_PANE_DISPATCH, RVA_US_RENDER_NAV_ITEM, RVA_US_SIDEBAR_ROW_WRAP, RVA_WINDOW_REFRESH,
@@ -84,8 +82,6 @@ use crate::style_recovery::{
 
 const RS_ANCHOR_SUFFIXES: &[&str] = &[
     "state-core/src/domains/mod.rs",
-    "vendor/gpui/src/taffy.rs",
-    "src/tree/taffy_tree.rs",
     "vendor/gpui/src/window.rs",
     "vendor/gpui/src/arena.rs",
     "leyline/src/el.rs",
@@ -94,19 +90,14 @@ const RS_ANCHOR_SUFFIXES: &[&str] = &[
 ];
 
 const RS_DOMAINS_MOD: usize = 0;
-const RS_GPUI_TAFFY: usize = 1;
-const RS_TAFFY_TREE: usize = 2;
-const RS_GPUI_WINDOW: usize = 3;
-const RS_GPUI_ARENA: usize = 4;
-const RS_LEYLINE_EL: usize = 5;
-const RS_MANA_THEME: usize = 6;
-const RS_MANA_PALETTE: usize = 7;
+const RS_GPUI_WINDOW: usize = 1;
+const RS_GPUI_ARENA: usize = 2;
+const RS_LEYLINE_EL: usize = 3;
+const RS_MANA_THEME: usize = 4;
+const RS_MANA_PALETTE: usize = 5;
 
 const STR_ANCHORS: &[&[u8]] = &[
     b"no domains::ALL row has this name",
-    b"we should avoid taffy layout errors by construction if possible",
-    b"invalid SecondaryMap key used",
-    b"invalid SlotMap key used",
     b"arena callback produces a result",
     b"attempted to dereference an ArenaRef after its Arena was cleared",
     b"StyleRefinement",
@@ -151,47 +142,44 @@ const TAG_STR_BASE: u16 = 0;
 const TAG_LOC_BASE: u16 = 1000;
 
 const STR_NO_DOMAINS: u16 = TAG_STR_BASE;
-const STR_TAFFY_ERR: u16 = TAG_STR_BASE + 1;
-const STR_SECONDARY_MAP: u16 = TAG_STR_BASE + 2;
-const STR_SLOT_MAP: u16 = TAG_STR_BASE + 3;
-const STR_ARENA_CB: u16 = TAG_STR_BASE + 4;
-const STR_ARENA_DEREF: u16 = TAG_STR_BASE + 5;
-const STR_STYLE_REFINEMENT: u16 = TAG_STR_BASE + 6;
-const STR_ALLOW_CONCURRENT_SCROLL: u16 = TAG_STR_BASE + 7;
-const STR_LOGOUT_SIDEBAR: u16 = TAG_STR_BASE + 8;
-const STR_US_SIDEBAR_FIXED: u16 = TAG_STR_BASE + 9;
-const STR_HOOK_MINIDUMP_KEPT: u16 = TAG_STR_BASE + 10;
-const STR_LIVE_MINIDUMP_NOT_CREATED: u16 = TAG_STR_BASE + 11;
-const STR_METRICS_V2: u16 = TAG_STR_BASE + 12;
-const STR_CAT_ILLOCON: u16 = TAG_STR_BASE + 13;
-const STR_US_CONTENT_ANCHOR: u16 = TAG_STR_BASE + 14;
-const STR_US_PANEL_BOTTOM: u16 = TAG_STR_BASE + 15;
-const STR_US_TOOLS_ROOM: u16 = TAG_STR_BASE + 16;
-const STR_US_CONTENT_HEADER: u16 = TAG_STR_BASE + 17;
-const STR_US_SECTIONS: u16 = TAG_STR_BASE + 18;
-const STR_PHOENIX_CANCEL_SWITCH: u16 = TAG_STR_BASE + 19;
-const STR_OPACITY_SCALE: u16 = TAG_STR_BASE + 20;
-const STR_QUEST_BAR_BOUNTY_SHADOW: u16 = TAG_STR_BASE + 21;
-const STR_APPS_BUTTON: u16 = TAG_STR_BASE + 22;
-const STR_TYPING_ROUTE: u16 = TAG_STR_BASE + 23;
-const STR_TYPING_FAILED: u16 = TAG_STR_BASE + 24;
-const STR_US_HOST_STATE: u16 = TAG_STR_BASE + 25;
-const STR_GIFT_BUTTON_MOUNT: u16 = TAG_STR_BASE + 26;
-const STR_GIFT_BUTTON_WRAP: u16 = TAG_STR_BASE + 27;
-const STR_SEND_MESSAGE: u16 = TAG_STR_BASE + 28;
-const STR_STATEFUL_DIV: u16 = TAG_STR_BASE + 29;
-const STR_TEXT_STYLE_REFINEMENT: u16 = TAG_STR_BASE + 30;
-const STR_PALETTE_TIMEBAR_BG: u16 = TAG_STR_BASE + 31;
-const STR_PALETTE_LAUNCHER_CARD: u16 = TAG_STR_BASE + 32;
-const STR_VE_SWITCH_INDICATOR: u16 = TAG_STR_BASE + 33;
-const STR_VE_CHECKBOX_INDICATOR: u16 = TAG_STR_BASE + 34;
-const STR_VE_RADIO_INDICATOR: u16 = TAG_STR_BASE + 35;
-const STR_TOAST_IMAGE_SAVED: u16 = TAG_STR_BASE + 36;
-const STR_UPDATE_BOUNCE: u16 = TAG_STR_BASE + 37;
-const STR_UPDATE_DOWNLOADED: u16 = TAG_STR_BASE + 38;
-const STR_SCIENCE: u16 = TAG_STR_BASE + 39;
-const STR_CLIENT_TELEMETRY: u16 = TAG_STR_BASE + 40;
-const STR_TOOLTIP_HOVER: u16 = TAG_STR_BASE + 41;
+const STR_ARENA_CB: u16 = TAG_STR_BASE + 1;
+const STR_ARENA_DEREF: u16 = TAG_STR_BASE + 2;
+const STR_STYLE_REFINEMENT: u16 = TAG_STR_BASE + 3;
+const STR_ALLOW_CONCURRENT_SCROLL: u16 = TAG_STR_BASE + 4;
+const STR_LOGOUT_SIDEBAR: u16 = TAG_STR_BASE + 5;
+const STR_US_SIDEBAR_FIXED: u16 = TAG_STR_BASE + 6;
+const STR_HOOK_MINIDUMP_KEPT: u16 = TAG_STR_BASE + 7;
+const STR_LIVE_MINIDUMP_NOT_CREATED: u16 = TAG_STR_BASE + 8;
+const STR_METRICS_V2: u16 = TAG_STR_BASE + 9;
+const STR_CAT_ILLOCON: u16 = TAG_STR_BASE + 10;
+const STR_US_CONTENT_ANCHOR: u16 = TAG_STR_BASE + 11;
+const STR_US_PANEL_BOTTOM: u16 = TAG_STR_BASE + 12;
+const STR_US_TOOLS_ROOM: u16 = TAG_STR_BASE + 13;
+const STR_US_CONTENT_HEADER: u16 = TAG_STR_BASE + 14;
+const STR_US_SECTIONS: u16 = TAG_STR_BASE + 15;
+const STR_PHOENIX_CANCEL_SWITCH: u16 = TAG_STR_BASE + 16;
+const STR_OPACITY_SCALE: u16 = TAG_STR_BASE + 17;
+const STR_QUEST_BAR_BOUNTY_SHADOW: u16 = TAG_STR_BASE + 18;
+const STR_APPS_BUTTON: u16 = TAG_STR_BASE + 19;
+const STR_TYPING_ROUTE: u16 = TAG_STR_BASE + 20;
+const STR_TYPING_FAILED: u16 = TAG_STR_BASE + 21;
+const STR_US_HOST_STATE: u16 = TAG_STR_BASE + 22;
+const STR_GIFT_BUTTON_MOUNT: u16 = TAG_STR_BASE + 23;
+const STR_GIFT_BUTTON_WRAP: u16 = TAG_STR_BASE + 24;
+const STR_SEND_MESSAGE: u16 = TAG_STR_BASE + 25;
+const STR_STATEFUL_DIV: u16 = TAG_STR_BASE + 26;
+const STR_TEXT_STYLE_REFINEMENT: u16 = TAG_STR_BASE + 27;
+const STR_PALETTE_TIMEBAR_BG: u16 = TAG_STR_BASE + 28;
+const STR_PALETTE_LAUNCHER_CARD: u16 = TAG_STR_BASE + 29;
+const STR_VE_SWITCH_INDICATOR: u16 = TAG_STR_BASE + 30;
+const STR_VE_CHECKBOX_INDICATOR: u16 = TAG_STR_BASE + 31;
+const STR_VE_RADIO_INDICATOR: u16 = TAG_STR_BASE + 32;
+const STR_TOAST_IMAGE_SAVED: u16 = TAG_STR_BASE + 33;
+const STR_UPDATE_BOUNCE: u16 = TAG_STR_BASE + 34;
+const STR_UPDATE_DOWNLOADED: u16 = TAG_STR_BASE + 35;
+const STR_SCIENCE: u16 = TAG_STR_BASE + 36;
+const STR_CLIENT_TELEMETRY: u16 = TAG_STR_BASE + 37;
+const STR_TOOLTIP_HOVER: u16 = TAG_STR_BASE + 38;
 
 const INTERACTIVITY_FIELDS: std::ops::Range<usize> = 0x100..0x1000;
 
@@ -380,20 +368,6 @@ pub fn resolve_binary_with_report(
     let lazylock_vtable_rva =
         gw_builder.and_then(|b| find_gateway_lazylock_vtable(&pe, b, &text_ptr_relocs));
 
-    let taffy_node_style = solve_taffy_node_style(&pe, &xrefs_by_tag);
-    if let Some(rva) = taffy_node_style {
-        table
-            .rvas
-            .insert(RVA_TAFFY_NODE_STYLE.to_owned(), rva as u64);
-    }
-
-    let taffy_compute = solve_taffy_compute_child_layout(&pe, &xrefs_by_tag);
-    if let Some(rva) = taffy_compute {
-        table
-            .rvas
-            .insert(RVA_TAFFY_COMPUTE_CHILD_LAYOUT.to_owned(), rva as u64);
-    }
-
     let gpui_style_debug_fmt = solve_gpui_style_debug_fmt(&pe, &xrefs_by_tag);
     if let Some(rva) = gpui_style_debug_fmt {
         table
@@ -409,35 +383,14 @@ pub fn resolve_binary_with_report(
             .insert(RVA_GPUI_STYLE_DEFAULT.to_owned(), rva as u64);
     }
 
-    let (elem_id_push, elem_id_guard_drop) = solve_elem_id_family(&pe, &xrefs_by_tag, tracking_alloc);
-    if let Some(rva) = elem_id_push {
-        table.rvas.insert(RVA_ELEM_ID_PUSH.to_owned(), rva as u64);
-    }
-    if let Some(rva) = elem_id_guard_drop {
-        table
-            .rvas
-            .insert(RVA_ELEM_ID_GUARD_DROP.to_owned(), rva as u64);
-    }
-
-    let (mana_pool_80, mana_pool_64) = solve_mana_palette_pools(&pe, &xrefs_by_tag, tracking_alloc);
-    if let Some(rva) = mana_pool_80 {
+    if let Some(rva) = solve_mana_palette_pool(&pe, &xrefs_by_tag, tracking_alloc) {
         table
             .rvas
             .insert(RVA_MANA_PALETTE_POOL_80.to_owned(), rva as u64);
     }
-    if let Some(rva) = mana_pool_64 {
-        table
-            .rvas
-            .insert(RVA_MANA_PALETTE_POOL_64.to_owned(), rva as u64);
-    }
 
     let mana_theme_candidates = funcs_for_tag(&pe, &xrefs_by_tag, TAG_LOC_BASE + RS_MANA_THEME as u16);
     let mana_theme_update = solve_mana_theme_update(&pe, &mana_theme_candidates);
-    if let Some(rva) = mana_theme_update {
-        table
-            .rvas
-            .insert(RVA_MANA_THEME_UPDATE.to_owned(), rva as u64);
-    }
 
     if let Some(rva) = solve_settings_sidebar(&pe, &xrefs_by_tag) {
         table
@@ -885,6 +838,8 @@ pub fn resolve_binary_with_report(
     voice_volume::add_volume_locators(&pe, &section_index, &mut table);
     crate::zoom::add_locators(&pe, &section_index, &mut table);
     crate::sidebar::add_locators(&pe, &section_index, &mut table);
+    crate::palettes::add_locators(&pe, &section_index, &mut table);
+    crate::fonts::add_locators(&pe, &section_index, &mut table);
 
     insert_node_render(&pe, &section_index, &mut table);
     solve_view_element_components(&pe, &xrefs_by_tag, &mut table);
@@ -1088,18 +1043,10 @@ fn compute_resolved_caps(table: &LocatorTable) -> SunriseCaps {
         caps |= SunriseCaps::HTTP_TRANSPORT;
     }
     if table.rva(RVA_MANA_CX_THEME).is_some()
-        && table.rva(RVA_MANA_PALETTE_POOL_80).is_some()
-        && table.rva(RVA_MANA_PALETTE_POOL_64).is_some()
+        && table.rva(RVA_MANA_PALETTE_GET_TOKEN).is_some()
+        && table.rva(RVA_MANA_PALETTE_BUILD).is_some()
     {
         caps |= SunriseCaps::THEME_TOKENS;
-    }
-    if table.rva(RVA_TAFFY_NODE_STYLE).is_some()
-        && table.rva(RVA_TAFFY_COMPUTE_CHILD_LAYOUT).is_some()
-    {
-        caps |= SunriseCaps::TAFFY_LAYOUT;
-    }
-    if table.rva(RVA_ELEM_ID_PUSH).is_some() && table.rva(RVA_ELEM_ID_GUARD_DROP).is_some() {
-        caps |= SunriseCaps::ELEMENT_ID_STACK;
     }
     if table.style_map.validate_bounds()
         && !table.style_map.fields.is_empty()
@@ -1118,7 +1065,9 @@ fn compute_resolved_caps(table: &LocatorTable) -> SunriseCaps {
         && table.offset(OFF_INTERACTIVITY_SIZE).is_some_and(|s| s > table.style_map.interactivity_style_ptr_offset)
         && table.offset(OFF_DIV_CHILDREN).is_some()
     {
-        caps |= SunriseCaps::NATIVE_DIV_SPLICE;
+        caps |= SunriseCaps::NATIVE_DIV_SPLICE
+            | SunriseCaps::MESSAGE_SLOTS
+            | SunriseCaps::SHELL_SLOTS;
     }
     if caps.contains(SunriseCaps::NATIVE_DIV_SPLICE)
         && table.rva(RVA_SETTINGS_SIDEBAR).is_some()
@@ -1129,10 +1078,6 @@ fn compute_resolved_caps(table: &LocatorTable) -> SunriseCaps {
     {
         caps |= SunriseCaps::SETTINGS_PAGE;
     }
-    if caps.contains(SunriseCaps::ELEMENT_ID_STACK) && caps.contains(SunriseCaps::TAFFY_LAYOUT) {
-        caps |= SunriseCaps::MESSAGE_SLOTS | SunriseCaps::SHELL_SLOTS;
-    }
-
     if table.rva(RVA_TEXT_STYLE_DEBUG_FMT).is_some()
         && table.style_map.validate_text_bounds()
         && !table.style_map.text_fields.is_empty()
@@ -1381,6 +1326,9 @@ fn all_static_rdata_anchors() -> Vec<&'static [u8]> {
         push(s);
     }
     for &s in crate::expressions::RDATA_ANCHORS {
+        push(s);
+    }
+    for &s in crate::fonts::RDATA_ANCHORS {
         push(s);
     }
     for &s in crate::gateway_login::RDATA_ANCHORS {
@@ -2594,56 +2542,6 @@ fn solve_gateway_dispatch_single(
         .map(|(rva, _)| rva)
 }
 
-fn solve_taffy_node_style(pe: &PeImage, xrefs: &FxHashMap<u16, Vec<RdataXref>>) -> Option<u32> {
-    let by_err = funcs_for_tag(pe, xrefs, STR_TAFFY_ERR);
-    let by_sec = funcs_for_tag(pe, xrefs, STR_SECONDARY_MAP);
-    let by_slot = funcs_for_tag(pe, xrefs, STR_SLOT_MAP);
-    let by_taffy = funcs_for_tag(pe, xrefs, TAG_LOC_BASE + RS_GPUI_TAFFY as u16);
-    let node_candidates = intersect_funcs(&intersect_funcs(&by_err, &by_sec), &by_slot);
-    let node_with_taffy = intersect_funcs(&node_candidates, &by_taffy);
-    if !node_with_taffy.is_empty() {
-        node_with_taffy
-    } else {
-        node_candidates
-    }
-    .into_iter()
-    .max_by_key(|&rva| pe.find_function(rva).map(|f| f.len()).unwrap_or(0))
-}
-
-fn solve_taffy_compute_child_layout(
-    pe: &PeImage,
-    xrefs: &FxHashMap<u16, Vec<RdataXref>>,
-) -> Option<u32> {
-    let by_tree = funcs_for_tag(pe, xrefs, TAG_LOC_BASE + RS_TAFFY_TREE as u16);
-    let by_slot = funcs_for_tag(pe, xrefs, STR_SLOT_MAP);
-    let cands = intersect_funcs(&by_tree, &by_slot);
-
-    for rva in cands {
-        let Some(f) = pe.find_function(rva) else {
-            continue;
-        };
-        if !(500..=3000).contains(&f.len()) {
-            continue;
-        }
-        let Some(code) = pe.function_bytes(f) else {
-            continue;
-        };
-        let has_stride = memmem::find(code, &0x478u32.to_le_bytes()).is_some();
-        let has_display = memmem::find(code, &0x223u32.to_le_bytes()).is_some();
-        if has_stride && has_display {
-            let calls_layout_solver = direct_callees(pe, f).iter().any(|&c| {
-                pe.find_function(c)
-                    .map(|cf| cf.len() >= 10_000)
-                    .unwrap_or(false)
-            });
-            if calls_layout_solver {
-                return Some(rva);
-            }
-        }
-    }
-    None
-}
-
 fn solve_gpui_style_debug_fmt(pe: &PeImage, xrefs: &FxHashMap<u16, Vec<RdataXref>>) -> Option<u32> {
     let a = funcs_for_tag(pe, xrefs, STR_STYLE_REFINEMENT);
     let b = funcs_for_tag(pe, xrefs, STR_ALLOW_CONCURRENT_SCROLL);
@@ -2794,150 +2692,25 @@ fn solve_div_styled_setter(pe: &PeImage, xrefs: &FxHashMap<u16, Vec<RdataXref>>)
     None
 }
 
-fn solve_elem_id_family(
+fn solve_mana_palette_pool(
     pe: &PeImage,
     xrefs: &FxHashMap<u16, Vec<RdataXref>>,
     tracking_alloc: Option<u32>,
-) -> (Option<u32>, Option<u32>) {
-    let win_funcs = funcs_for_tag(pe, xrefs, TAG_LOC_BASE + RS_GPUI_WINDOW as u16);
-    for rva in win_funcs {
-        let Some(f) = pe.find_function(rva) else {
-            continue;
-        };
-        if !(500..=3000).contains(&f.len()) {
-            continue;
-        }
-        let callees = direct_callees(pe, f);
-        if let Some(al) = tracking_alloc {
-            if !callees.contains(&al) {
-                continue;
-            }
-        }
-
-        let mut push = None;
-        let mut guard_drop = None;
-
-        for &callee in &callees {
-            if let Some(cf) = pe.find_function(callee) {
-                if push.is_none() && (200..=800).contains(&cf.len()) && is_elem_id_push(pe, cf) {
-                    push = Some(callee);
-                }
-                if guard_drop.is_none() && (80..=300).contains(&cf.len()) && is_elem_id_guard_drop(pe, cf) {
-                    guard_drop = Some(callee);
-                }
-            }
-        }
-
-        if push.is_some() && guard_drop.is_some() {
-            return (push, guard_drop);
-        }
-    }
-    (None, None)
-}
-
-fn is_elem_id_push(pe: &PeImage, func: RuntimeFunction) -> bool {
-    let Some(code) = pe.function_bytes(func) else {
-        return false;
-    };
-    let mut dec = Decoder::with_ip(64, code, func.begin_rva as u64, DecoderOptions::NONE);
-    let mut saw_508 = false;
-    let mut saw_rol_26 = false;
-    while dec.can_decode() {
-        let instr = dec.decode();
-        if instr.mnemonic() == Mnemonic::Lea
-            && instr.op1_kind() == OpKind::Memory
-            && instr.memory_displacement64() == 0x508
-        {
-            saw_508 = true;
-        }
-        if instr.mnemonic() == Mnemonic::Rol
-            && instr.op1_kind() == OpKind::Immediate8
-            && instr.immediate(1) == 26
-        {
-            saw_rol_26 = true;
-        }
-    }
-    saw_508 && saw_rol_26
-}
-
-fn is_elem_id_guard_drop(pe: &PeImage, func: RuntimeFunction) -> bool {
-    let Some(code) = pe.function_bytes(func) else {
-        return false;
-    };
-    let mut dec = Decoder::with_ip(64, code, func.begin_rva as u64, DecoderOptions::NONE);
-    let mut len_off: Option<usize> = None;
-    let mut hash_len_off: Option<usize> = None;
-    while dec.can_decode() {
-        let instr = dec.decode();
-        if instr.mnemonic() == Mnemonic::Cmp
-            && instr.op0_kind() == OpKind::Memory
-            && matches!(instr.op1_kind(), OpKind::Immediate8 | OpKind::Immediate8to64)
-            && instr.immediate(1) == 0x21
-        {
-            let disp = instr.memory_displacement64() as usize;
-            if disp > 0x1000 && disp < 0x10000 {
-                if len_off.is_none() {
-                    len_off = Some(disp);
-                } else if Some(disp) != len_off {
-                    hash_len_off = Some(disp);
-                }
-            }
-        }
-    }
-    matches!((len_off, hash_len_off), (Some(len), Some(hash_len)) if hash_len == len + 0x108)
-}
-
-fn solve_mana_palette_pools(
-    pe: &PeImage,
-    xrefs: &FxHashMap<u16, Vec<RdataXref>>,
-    tracking_alloc: Option<u32>,
-) -> (Option<u32>, Option<u32>) {
-    let cands = funcs_for_tag(pe, xrefs, TAG_LOC_BASE + RS_MANA_PALETTE as u16);
-    let mut pool_80 = None;
-    let mut pool_64 = None;
-
-    for rva in cands {
-        let Some(f) = pe.find_function(rva) else {
-            continue;
-        };
-        let Some(code) = pe.function_bytes(f) else {
-            continue;
-        };
-        let mut dec = Decoder::with_ip(64, code, f.begin_rva as u64, DecoderOptions::NONE);
-        let mut has_add_80 = false;
-        let mut has_add_64 = false;
-        let mut has_shl_6 = false;
-        while dec.can_decode() {
-            let instr = dec.decode();
-            if instr.mnemonic() == Mnemonic::Add
+) -> Option<u32> {
+    let candidates = funcs_for_tag(pe, xrefs, TAG_LOC_BASE + RS_MANA_PALETTE as u16);
+    candidates.into_iter().find(|&rva| {
+        let code = pe.find_function(rva).and_then(|f| pe.function_bytes(f)).unwrap_or_default();
+        let mut decoder = Decoder::with_ip(64, code, rva as u64, DecoderOptions::NONE);
+        let has_add_80 = decoder.iter().any(|instr| {
+            instr.mnemonic() == Mnemonic::Add
                 && matches!(instr.op1_kind(), OpKind::Immediate8to64 | OpKind::Immediate8)
-            {
-                match instr.immediate(1) {
-                    0x50 => has_add_80 = true,
-                    0x40 => has_add_64 = true,
-                    _ => {}
-                }
-            }
-            if instr.mnemonic() == Mnemonic::Shl
-                && instr.op1_kind() == OpKind::Immediate8
-                && instr.immediate(1) == 6
-            {
-                has_shl_6 = true;
-            }
-        }
-
-        let allocs_palette = tracking_alloc
-            .and_then(|al| extract_alloc_size_in_fn(pe, rva, al))
-            .map(|sz| (2800..=3600).contains(&sz))
-            .unwrap_or(false);
-
-        if has_add_80 && allocs_palette && pool_80.is_none() {
-            pool_80 = Some(rva);
-        } else if has_add_64 && has_shl_6 && !allocs_palette && pool_64.is_none() {
-            pool_64 = Some(rva);
-        }
-    }
-    (pool_80, pool_64)
+                && instr.immediate(1) == 0x50
+        });
+        has_add_80
+            && tracking_alloc
+                .and_then(|alloc| extract_alloc_size_in_fn(pe, rva, alloc))
+                .is_some_and(|size| (2800..=3600).contains(&size))
+    })
 }
 
 fn solve_mana_theme_update(pe: &PeImage, theme_funcs: &[u32]) -> Option<u32> {
@@ -5423,31 +5196,13 @@ mod tests {
         assert!(!caps.contains(SunriseCaps::MANA_CHECKBOX));
         assert!(!caps.contains(SunriseCaps::LEY_TOOLTIP));
         assert!(caps.contains(SunriseCaps::SETTINGS_PAGE));
+        let slots = SunriseCaps::MESSAGE_SLOTS | SunriseCaps::SHELL_SLOTS;
+        assert!(caps.contains(slots));
 
         table.struct_offsets.insert(OFF_DIV_SIZE.to_owned(), 1024);
         let degraded = compute_resolved_caps(&table);
-        assert!(!degraded.contains(SunriseCaps::NATIVE_DIV_SPLICE));
+        assert!(!degraded.intersects(SunriseCaps::NATIVE_DIV_SPLICE | slots));
         assert!(!degraded.contains(SunriseCaps::SETTINGS_PAGE));
-    }
-
-    #[test]
-    fn message_slots_need_only_what_their_hooks_use() {
-        let used = [
-            RVA_TAFFY_NODE_STYLE,
-            RVA_TAFFY_COMPUTE_CHILD_LAYOUT,
-            RVA_ELEM_ID_PUSH,
-            RVA_ELEM_ID_GUARD_DROP,
-        ];
-        let table = |keys: &[&str]| LocatorTable {
-            rvas: keys.iter().map(|key| (key.to_string(), 0x1000)).collect(),
-            ..Default::default()
-        };
-        let slots = SunriseCaps::MESSAGE_SLOTS | SunriseCaps::SHELL_SLOTS;
-        assert!(compute_resolved_caps(&table(&used)).contains(slots));
-        for missing in used {
-            let rest: Vec<&str> = used.into_iter().filter(|key| *key != missing).collect();
-            assert!(!compute_resolved_caps(&table(&rest)).intersects(slots), "{missing}");
-        }
     }
 
     static TEST_SCAN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
