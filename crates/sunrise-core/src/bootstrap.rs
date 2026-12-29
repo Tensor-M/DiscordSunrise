@@ -538,6 +538,7 @@ fn boot_plugins_and_themes_background(
     data_dir: &Path,
     boot_state: Option<&Arc<BootStateHandle>>,
 ) {
+    let themes_loaded = session.use_themes(discover_themes_dir());
     let mut js_loaded = 0usize;
     if let Some(dist_dir) = discover_plugins_dist_dir(data_dir) {
         match session.load_plugins_from_dist(&dist_dir) {
@@ -582,36 +583,19 @@ fn boot_plugins_and_themes_background(
         }
     }
 
-    let mut themes_loaded = 0usize;
     let mut watcher_active = false;
-    if let Some(themes_dir) = discover_themes_dir(data_dir) {
-        match session.load_themes_from_dir(&themes_dir, false) {
-            Ok(themes) => {
-                themes_loaded = themes.len();
-                tracing::info!(count = themes_loaded, dir = %themes_dir.display(), "loaded themes");
-            }
-            Err(err) => {
-                tracing::warn!(error = %err, dir = %themes_dir.display(), "failed to load themes");
-            }
-        }
-        let mut watch_sources = Vec::new();
-        let quick_css_path = data_dir.join("quick.sunrise.css");
-        if quick_css_path.is_file() {
-            watch_sources.push(WatchSource {
-                id: "quick-css.file".to_owned(),
-                path: quick_css_path,
-                layer: LayerOrder::User,
-                is_legacy_theme: false,
-                alias_map: None,
-            });
-        }
-        if !watch_sources.is_empty() {
-            watcher_active = session
-                .start_stylesheet_watcher(watch_sources, Duration::from_millis(25))
-                .is_ok();
-        }
-    } else {
-        tracing::warn!(data_dir = %data_dir.display(), "themes dir not found");
+    let quick_css_path = data_dir.join("quick.sunrise.css");
+    if quick_css_path.is_file() {
+        let quick_css = WatchSource {
+            id: "quick-css.file".to_owned(),
+            path: quick_css_path,
+            layer: LayerOrder::User,
+            is_legacy_theme: false,
+            alias_map: None,
+        };
+        watcher_active = session
+            .start_stylesheet_watcher(vec![quick_css], Duration::from_millis(25))
+            .is_ok();
     }
 
     session.sync_native_settings_snapshot();
@@ -772,11 +756,7 @@ fn discover_marketplace_dir(data_dir: &Path) -> Option<PathBuf> {
     None
 }
 
-fn discover_themes_dir(data_dir: &Path) -> Option<PathBuf> {
-    let in_data = data_dir.join("themes");
-    if in_data.is_dir() {
-        return Some(in_data);
-    }
+fn discover_themes_dir() -> Option<PathBuf> {
     if let Some(dll_dir) = current_dll_directory() {
         let sibling = dll_dir.join("themes");
         if sibling.is_dir() {

@@ -1979,7 +1979,9 @@ fn native_settings_page_reuses_discord_builders_highlights_tab_and_dispatches_ac
             name: "Frosted Midnight".to_owned(),
             description: "Dark glass".to_owned(),
             enabled: false,
+            notes: Vec::new(),
         }],
+        can_theme_colors: true,
         marketplace_status: String::new(),
     });
 
@@ -3697,14 +3699,17 @@ fn sample_native_settings_snapshot() -> sunrise_gpui::native_settings::NativeSet
                 name: "Midnight".to_owned(),
                 description: "OLED dark".to_owned(),
                 enabled: true,
+                notes: Vec::new(),
             },
             NativeThemeRow {
                 id: "slate".to_owned(),
                 name: "Slate".to_owned(),
                 description: "Clean grey".to_owned(),
                 enabled: false,
+                notes: (1..=7).map(|line| format!("Line {line}: `order` does nothing")).collect(),
             },
         ],
+        can_theme_colors: false,
         marketplace_status: "verified".to_owned(),
     }
 }
@@ -5681,7 +5686,7 @@ fn native_settings_page_controls_take_the_pointer() {
     reachable("package", &["sunrise-market-back", "sunrise-market-more-demo"]);
 
     press("sunrise-tab-themes");
-    reachable("themes", &["sunrise-theme-toggle-dusk"]);
+    reachable("themes", &["sunrise-theme-toggle-dusk", "sunrise-themes-folder"]);
     press("sunrise-tab-settings");
     reachable("tools", &[
         "sunrise-auto-update",

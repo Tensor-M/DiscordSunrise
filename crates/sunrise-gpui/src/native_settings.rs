@@ -216,6 +216,7 @@ pub enum NativeSettingsAction {
     RunPluginAction { plugin_id: String, key: String },
     ResetPluginSettings { plugin_id: String },
     ToggleTheme { theme_id: String, next_enabled: bool },
+    OpenThemesFolder,
     ToggleTelemetryShield { next_enabled: bool },
     InstallMarketplacePlugin { plugin_id: String },
     UninstallMarketplacePlugin { plugin_id: String },
@@ -294,6 +295,7 @@ pub struct NativeThemeRow {
     pub name: String,
     pub description: String,
     pub enabled: bool,
+    pub notes: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -306,6 +308,7 @@ pub struct NativeSettingsPageSnapshot {
     pub plugins: Vec<NativePluginRow>,
     pub marketplace: Vec<NativeMarketplaceEntry>,
     pub themes: Vec<NativeThemeRow>,
+    pub can_theme_colors: bool,
     pub marketplace_status: String,
 }
 
@@ -1164,6 +1167,9 @@ fn dispatch_view_control(element_id: &str) -> bool {
         "sunrise-error-dismiss" => {
             update_state(|st| st.error_banner = None);
             redraw_page();
+        }
+        "sunrise-themes-folder" => {
+            emit_native_settings_action(NativeSettingsAction::OpenThemesFolder);
         }
         "sunrise-quickcss-drawer" => {
             emit_native_settings_action(NativeSettingsAction::OpenSafeModeDrawer);

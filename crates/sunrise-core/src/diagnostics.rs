@@ -47,6 +47,11 @@ pub(crate) fn show_in_explorer(path: &Path) {
     };
 }
 
+pub(crate) fn open_folder(folder: &Path) {
+    let folder = HSTRING::from(folder.as_os_str());
+    unsafe { ShellExecuteW(None, w!("open"), &folder, PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) };
+}
+
 fn file_name(now: SYSTEMTIME, with_log: bool) -> String {
     let name = if with_log { "sunrise-diagnostics-with-log" } else { "sunrise-diagnostics" };
     format!(
