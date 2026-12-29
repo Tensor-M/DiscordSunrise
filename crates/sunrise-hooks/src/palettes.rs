@@ -169,5 +169,5 @@ fn theme_list(pe: &PeImage, rva: u32) -> Option<(usize, usize)> {
     let state = address(Mnemonic::Mov)?;
     let len = state.checked_sub(list)? as usize;
     let count = len.checked_div(size)?;
-    (len % size == 0 && (1..=MAX_THEMES).contains(&count)).then_some((size, count))
+    (len.is_multiple_of(size) && (1..=MAX_THEMES).contains(&count)).then_some((size, count))
 }

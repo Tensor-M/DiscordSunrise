@@ -158,7 +158,7 @@ impl Bindings {
         let fits = palette_size % COLOR_SIZE == 0 && theme_palette + palette_size <= theme_size;
         unsafe {
             Some(Self {
-                palette_size: Some(palette_size).filter(|_| fits)?,
+                palette_size: fits.then_some(palette_size)?,
                 theme_palette,
                 theme_size,
                 theme_count: locators.offset(OFF_BUILT_IN_THEME_COUNT)?,
