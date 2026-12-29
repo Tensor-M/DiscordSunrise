@@ -1,10 +1,10 @@
-export const PERMISSION_MEANINGS: Record<string, string> = {
+const PERMISSION_MEANINGS: Record<string, string> = {
   STORE_READ: "Read the servers, channels, people and messages Discord has loaded",
   GATEWAY_LISTEN: "Notice what happens in Discord, such as new messages",
   GATEWAY_MUTATE: "Change what arrives before Discord shows it",
   GATEWAY_REPLAY: "Show something again, such as a deleted message",
   REST_SEND: "Send requests to Discord, without your login",
-  REST_INTERCEPT: "Change or stop what Discord sends, such as your messages",
+  REST_INTERCEPT: "Stop your typing signal, and change what plugins load from Discord",
   UI_SLOTS: "Add buttons and labels to Discord",
   STYLESHEETS: "Add CSS",
   STORAGE_KV: "Save its data on your PC",
@@ -18,5 +18,10 @@ export const PERMISSION_MEANINGS: Record<string, string> = {
   ACCOUNT_ACTIONS: "Change your activity sharing and mark messages as read when you click",
   VOICE_VOLUME: "Change how loud people and streams are for you",
   ADD_EXPRESSIONS: "Add an emoji or sticker to one of your servers when you click",
-  EXTERNAL_FETCH: "Contact a website other than Discord",
+  EXTERNAL_FETCH: "Contact a server that you enter in its settings",
 };
+
+export function permissionMeaning(permission: string): string {
+  const [, host] = permission.split("network:");
+  return host ? `Contact ${host}` : (PERMISSION_MEANINGS[permission] ?? permission);
+}
