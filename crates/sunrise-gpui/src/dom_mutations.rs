@@ -42,7 +42,6 @@ static GLOBAL_MUTATION_ENGINE: OnceLock<Arc<GuiMutationEngine>> = OnceLock::new(
 static ORIG_DIV_REQUEST_LAYOUT: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static ORIG_DIV_LAYOUT_CORE: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static DOM_MUTATIONS_ACTIVE: AtomicBool = AtomicBool::new(false);
-static DOM_MUTATION_HITS: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone)]
 pub enum ElementSelector {
@@ -607,7 +606,6 @@ impl GuiMutationEngine {
                             plan.hosts.extend(is_measured.then_some(ruler));
                             plan.hosts.push(host);
                             self.count_match(&rule.plugin_id, &rule.rule_id);
-                            DOM_MUTATION_HITS.fetch_add(1, Ordering::Relaxed);
                         }
                     }
                     None => match style {
@@ -804,9 +802,6 @@ fn apply_rules(
             }
         }
     }
-    if applied > 0 {
-        DOM_MUTATION_HITS.fetch_add(applied as u64, Ordering::Relaxed);
-    }
     applied
 }
 
@@ -826,10 +821,6 @@ pub fn are_dom_mutations_active() -> bool {
     DOM_MUTATIONS_ACTIVE.load(Ordering::Relaxed)
         || global_decorations().is_active()
         || crate::native_settings::is_window_dialog_shown()
-}
-
-pub fn dom_mutation_hits() -> u64 {
-    DOM_MUTATION_HITS.load(Ordering::Relaxed)
 }
 
 pub fn div_request_layout_hook_target() -> *const c_void {

@@ -1806,18 +1806,10 @@ pub struct ContextMenuItem {
     pub handler_id: HandlerId,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NativeSettingsSection {
-    pub id: String,
-    pub label: String,
-    pub active_native: bool,
-}
-
 pub struct VNodeMaterializer {
     host: Arc<dyn PhoenixHostOps>,
     style_patcher: RwLock<StyleRefinementPatcher>,
     menu_items: RwLock<Vec<ContextMenuItem>>,
-    settings_section: RwLock<NativeSettingsSection>,
     materialized_count: AtomicUsize,
 }
 
@@ -1827,11 +1819,6 @@ impl VNodeMaterializer {
             host,
             style_patcher: RwLock::new(style_patcher),
             menu_items: RwLock::new(Vec::new()),
-            settings_section: RwLock::new(NativeSettingsSection {
-                id: "sunrise-settings".to_owned(),
-                label: "Sunrise".to_owned(),
-                active_native: false,
-            }),
             materialized_count: AtomicUsize::new(0),
         }
     }
@@ -1842,10 +1829,6 @@ impl VNodeMaterializer {
 
     pub fn materialized_count(&self) -> usize {
         self.materialized_count.load(Ordering::Relaxed)
-    }
-
-    pub fn update_style_patcher(&self, patcher: StyleRefinementPatcher) {
-        *self.style_patcher.write() = patcher;
     }
 
     pub fn register_context_menu_item(&self, item: ContextMenuItem) {
@@ -1880,13 +1863,6 @@ impl VNodeMaterializer {
         }
         let items = self.menu_items.read();
         Ok(items.len())
-    }
-
-    pub fn configure_native_settings_page(&self, caps: SunriseCaps) -> NativeSettingsSection {
-        let mut section = self.settings_section.write();
-        section.active_native =
-            caps.contains(SunriseCaps::SETTINGS_PAGE) && caps.contains(SunriseCaps::NATIVE_DIV_SPLICE);
-        section.clone()
     }
 
     pub fn materialize_tree(

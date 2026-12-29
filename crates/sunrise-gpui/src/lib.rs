@@ -58,7 +58,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use sunrise_abi::{
     BridgeError, CompiledStylesheet, HandlerId, LocatorTable, ModalSpec,
     SlotCommitBatch, SlotCommitSink, SlotDiagnostics, SlotStatus, Snowflake, StylesheetRegistry,
-    SunriseCaps, TemplateDef, UiEvent,
+    TemplateDef, UiEvent,
 };
 use windows::Win32::Foundation::HWND;
 
@@ -78,7 +78,7 @@ use crate::picker::{ElementPicker, copy_text_to_windows_clipboard};
 use crate::scope_tree::{
     ScopeTree, TopDownEvalReport, on_seam3_frame_committed, set_seam3_active,
 };
-use crate::seams::{SeamCoordinator, StyleRefinementPatcher};
+use crate::seams::SeamCoordinator;
 use crate::slots::{BoundsTreeSnapshot, SlotRegistry, TemplateContextProvider};
 use crate::splicer::{PhoenixHostOps, SimulatedPhoenixHostOps, VNodeMaterializer};
 use crate::underlay::UnderlayWallpaper;
@@ -191,12 +191,6 @@ impl GpuiSubsystem {
                 request_overlay_redraw(h);
             }
         });
-    }
-
-    pub fn update_caps(&self, caps: SunriseCaps) {
-        self.locators.write().set_caps(caps);
-        self.slots.set_caps(caps);
-        let _ = self.splicer.configure_native_settings_page(caps);
     }
 
     pub fn drain_ui_events(&self) -> Vec<(HandlerId, UiEvent)> {
@@ -337,14 +331,6 @@ impl GpuiSubsystem {
             );
         }
         report
-    }
-
-    pub fn sync_style_patcher_from_locators(&self) {
-        let map = self.locators.read().style_map.clone();
-        if let Ok(patcher) = StyleRefinementPatcher::from_map(map) {
-            *self.seams.style_patcher.write() = patcher.clone();
-            self.splicer.update_style_patcher(patcher);
-        }
     }
 
     pub fn tick_frame(

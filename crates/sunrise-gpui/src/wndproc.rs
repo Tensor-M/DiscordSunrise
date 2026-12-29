@@ -102,15 +102,6 @@ pub enum HotkeyAction {
     EscapeClose,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PointerEventData {
-    pub x: f32,
-    pub y: f32,
-    pub button: Option<PointerButton>,
-    pub pressed: bool,
-    pub wheel_delta: f32,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowInputDecision {
     PassToPhoenix,
@@ -522,53 +513,8 @@ fn run_due_tasks(hwnd: HWND) {
     start_task_timer(hwnd);
 }
 
-pub fn post_background_client_click(hwnd: HWND, phys_x: i32, phys_y: i32) -> bool {
-    if hwnd.0.is_null() {
-        return false;
-    }
-    let lp = LPARAM(((phys_y as i16 as u16 as usize) << 16 | (phys_x as i16 as u16 as usize)) as isize);
-    unsafe {
-        let _ = PostMessageW(hwnd, WM_MOUSEMOVE, WPARAM(0), lp);
-        let ok_down = PostMessageW(hwnd, WM_LBUTTONDOWN, WPARAM(0x0001), lp).is_ok();
-        let ok_up = PostMessageW(hwnd, WM_LBUTTONUP, WPARAM(0), lp).is_ok();
-        ok_down && ok_up
-    }
-}
-
-pub fn post_background_client_dblclick(hwnd: HWND, phys_x: i32, phys_y: i32) -> bool {
-    if hwnd.0.is_null() {
-        return false;
-    }
-    let lp = LPARAM(((phys_y as i16 as u16 as usize) << 16 | (phys_x as i16 as u16 as usize)) as isize);
-    unsafe {
-        let _ = PostMessageW(hwnd, WM_MOUSEMOVE, WPARAM(0), lp);
-        let ok_down = PostMessageW(hwnd, WM_LBUTTONDBLCLK, WPARAM(0x0001), lp).is_ok();
-        let ok_up = PostMessageW(hwnd, WM_LBUTTONUP, WPARAM(0), lp).is_ok();
-        ok_down && ok_up
-    }
-}
-
-pub fn post_background_client_hover(hwnd: HWND, phys_x: i32, phys_y: i32) -> bool {
-    if hwnd.0.is_null() {
-        return false;
-    }
-    let lp = LPARAM(((phys_y as i16 as u16 as usize) << 16 | (phys_x as i16 as u16 as usize)) as isize);
-    unsafe { PostMessageW(hwnd, WM_MOUSEMOVE, WPARAM(0), lp).is_ok() }
-}
-
-pub fn post_background_client_mouseleave(hwnd: HWND) -> bool {
-    if hwnd.0.is_null() {
-        return false;
-    }
-    unsafe { PostMessageW(hwnd, WM_MOUSELEAVE, WPARAM(0), LPARAM(0)).is_ok() }
-}
-
 pub fn last_real_mouse_lparam() -> LPARAM {
     LPARAM(LAST_REAL_MOUSE_LPARAM.load(Ordering::Acquire))
-}
-
-pub fn set_last_real_mouse_lparam_for_tests(lp: LPARAM) {
-    LAST_REAL_MOUSE_LPARAM.store(lp.0, Ordering::Release);
 }
 
 pub fn is_on_ui_thread() -> bool {

@@ -3125,11 +3125,10 @@ fn prepaint_prefixed_settings_row_union_and_qa_pipe_helpers() {
         clear_committed_hitboxes, hit_test_native_clickable, install_div_prepaint_orig_ptr,
         list_committed_hitboxes, record_native_hitbox_for_frame,
     };
-    use sunrise_gpui::wndproc::{post_background_client_click, post_ui_thread_task};
+    use sunrise_gpui::wndproc::post_ui_thread_task;
     use windows::Win32::Foundation::HWND;
 
     assert!(!post_ui_thread_task(HWND(std::ptr::null_mut()), |_| {}));
-    assert!(!post_background_client_click(HWND(std::ptr::null_mut()), 10, 10));
 
     install_div_prepaint_orig_ptr(mock_div_prepaint_noop as *mut c_void);
     clear_committed_hitboxes();

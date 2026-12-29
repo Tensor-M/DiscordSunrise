@@ -254,10 +254,6 @@ pub fn set_picker_active_fast(active: bool) {
     }
 }
 
-pub fn is_picker_active_fast() -> bool {
-    PICKER_ACTIVE_FAST.load(Ordering::Relaxed)
-}
-
 pub fn prepaint_recorded_hits() -> u64 {
     PREPAINT_RECORDED_HITS.load(Ordering::Relaxed)
 }
