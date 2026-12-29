@@ -465,3 +465,10 @@ pub struct ReplyMove {
     pub to: ReplyTo,
     pub ping: bool,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DeleteKey {
+    Backspace,
+    Delete,
+}

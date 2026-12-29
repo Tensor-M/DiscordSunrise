@@ -18,6 +18,7 @@ const PERMISSION_MEANINGS: Record<string, string> = {
   ACCOUNT_ACTIONS: "Change your activity sharing and mark messages as read when you click",
   VOICE_VOLUME: "Change how loud people and streams are for you",
   ADD_EXPRESSIONS: "Add an emoji or sticker to one of your servers when you click",
+  MESSAGE_DELETE: "Delete messages when you click them",
   EXTERNAL_FETCH: "Contact a server that you enter in its settings",
 };
 

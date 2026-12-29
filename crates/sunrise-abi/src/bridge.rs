@@ -9,7 +9,7 @@ use crate::plugin_api::{
     VoiceVolume,
 };
 use crate::proto::{
-    CommandDef, EndpointRuleSpec, KeybindDef, ReplyMove, RestRequest, RestResponse,
+    CommandDef, DeleteKey, EndpointRuleSpec, KeybindDef, ReplyMove, RestRequest, RestResponse,
     SyntheticReplayRequest,
 };
 use crate::store::{ShadowStoreReader, Snowflake};
@@ -62,6 +62,7 @@ bitflags! {
         const ACCOUNT_ACTIONS    = 1 << 17;
         const VOICE_VOLUME       = 1 << 18;
         const ADD_EXPRESSIONS    = 1 << 19;
+        const MESSAGE_DELETE     = 1 << 20;
     }
 }
 
@@ -303,6 +304,14 @@ pub trait ActionKeybindRegistry: Send + Sync {
 
 pub trait MessageBox: Send + Sync {
     fn move_reply(&self, reply: ReplyMove) -> Result<(), BridgeError>;
+
+    fn can_delete_on_click(&self) -> bool {
+        false
+    }
+
+    fn delete_on_click(&self, _plugin_id: &str, _key: Option<DeleteKey>) -> Result<(), BridgeError> {
+        Ok(())
+    }
 }
 
 pub trait SyntheticGatewayInjector: Send + Sync {

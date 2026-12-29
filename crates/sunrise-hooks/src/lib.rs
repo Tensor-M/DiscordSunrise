@@ -4,6 +4,7 @@ pub mod allocator;
 pub mod analytics;
 mod avatars;
 mod chat_commands;
+mod chat_delete;
 mod chat_edits;
 mod chat_reply;
 mod context_menus;

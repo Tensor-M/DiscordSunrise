@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 
 use crate::caps::SunriseCaps;
 
-pub const LOCATOR_SCHEMA_VERSION: u32 = 39;
+pub const LOCATOR_SCHEMA_VERSION: u32 = 41;
 
 pub const RVA_TRACKING_ALLOC: &str = "tracking_alloc";
 pub const RVA_TRACKING_DEALLOC: &str = "tracking_dealloc";
@@ -123,6 +123,8 @@ pub const RVA_CHAT_EDIT_LAST: &str = "chat_edit_last";
 pub const RVA_EDIT_LAST_ACTION: &str = "edit_last_action";
 pub const RVA_LAYER_OPEN: &str = "layer_open";
 pub const RVA_MESSAGE_ACTION: &str = "message_action";
+pub const RVA_MESSAGE_RIGHTS: &str = "message_rights";
+pub const RVA_CHAT_ACCOUNT: &str = "chat_account";
 pub const RVA_REPLY_CANCEL: &str = "reply_cancel";
 pub const RVA_CHAT_IN_SLOT: &str = "chat_in_slot";
 pub const RVA_ESCAPE_CHANNELS: &str = "escape_channels";
@@ -218,6 +220,11 @@ pub const OFF_CHAT_FOCUS_MESSAGE: &str = "chat_focus_message";
 pub const OFF_CHAT_ITEMS: &str = "chat_items";
 pub const OFF_CHAT_STATE: &str = "chat_state";
 pub const OFF_CHAT_STATE_REPLY: &str = "chat_state_reply";
+pub const OFF_CHAT_HOVERED: &str = "chat_hovered";
+pub const OFF_CHAT_HOVERED_PAUSED: &str = "chat_hovered_paused";
+pub const OFF_CHAT_HOVER_PAUSED: &str = "chat_hover_paused";
+pub const OFF_MESSAGE_ACTION_DELETE: &str = "message_action_delete";
+pub const OFF_MAY_DELETE: &str = "may_delete";
 pub const OFF_CHAT_STATE_EDIT: &str = "chat_state_edit";
 pub const OFF_ITEM_ID: &str = "item_id";
 pub const OFF_ITEM_LIST: &str = "item_list";
@@ -370,6 +377,8 @@ pub const CANONICAL_RVA_KEYS: &[&str] = &[
     RVA_EDIT_LAST_ACTION,
     RVA_LAYER_OPEN,
     RVA_MESSAGE_ACTION,
+    RVA_MESSAGE_RIGHTS,
+    RVA_CHAT_ACCOUNT,
     RVA_REPLY_CANCEL,
     RVA_CHAT_IN_SLOT,
     RVA_ESCAPE_CHANNELS,
@@ -479,6 +488,11 @@ pub const CANONICAL_OFFSET_KEYS: &[&str] = &[
     OFF_CHAT_ITEMS,
     OFF_CHAT_STATE,
     OFF_CHAT_STATE_REPLY,
+    OFF_CHAT_HOVERED,
+    OFF_CHAT_HOVERED_PAUSED,
+    OFF_CHAT_HOVER_PAUSED,
+    OFF_MESSAGE_ACTION_DELETE,
+    OFF_MAY_DELETE,
     OFF_CHAT_STATE_EDIT,
     OFF_ITEM_ID,
     OFF_ITEM_LIST,

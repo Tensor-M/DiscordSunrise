@@ -46,6 +46,10 @@ pub use locators::{
     RVA_SHARE_ACTIVITY, RVA_SHARES_ACTIVITY, RVA_USER_SETTINGS_DROP, RVA_USER_SETTINGS_READ,
 };
 pub use locators::{
+    OFF_CHAT_HOVER_PAUSED, OFF_CHAT_HOVERED, OFF_CHAT_HOVERED_PAUSED, OFF_MAY_DELETE,
+    OFF_MESSAGE_ACTION_DELETE, RVA_CHAT_ACCOUNT, RVA_MESSAGE_RIGHTS,
+};
+pub use locators::{
     OFF_HTTP_CLIENT, OFF_MENU_EXPRESSION, OFF_MENU_ITEM_COLOR, OFF_MENU_ITEM_DISABLED, OFF_MENU_MESSAGE, RVA_CREATE_EMOJI, RVA_CREATE_STICKER, RVA_RUNTIME_ENTER, RVA_RUNTIME_LEAVE, RVA_MANA_SCALE_FADE,
     RVA_MENU_ITEM_NEW,
     RVA_MENU_ITEM_WITH_ICON, RVA_MENU_ITEM_WITH_ID, RVA_MENU_BUILD, RVA_MENU_OPEN, RVA_MESSAGE_MENU_ITEMS, RVA_PICKER_EMOJI_CHOSEN,
@@ -132,7 +136,7 @@ pub use proto::{
     EndpointRuleAction, EndpointRuleSpec, GatewayEvent, GatewayEventRef, GatewayInterceptOutcome,
     HttpMethod, is_login_event,
     is_sensitive_rest_path,
-    KeybindDef, ReplyMove, ReplyTo, RestRequest, RestResponse, SyntheticReplayRequest,
+    DeleteKey, KeybindDef, ReplyMove, ReplyTo, RestRequest, RestResponse, SyntheticReplayRequest,
     is_forbidden_plugin_header, is_sensitive_header,
     matches_endpoint_path_pattern, normalize_endpoint_path,
 };
