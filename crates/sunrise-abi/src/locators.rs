@@ -17,7 +17,6 @@ pub const RVA_CACHED_STICKERS: &str = "cached_stickers";
 pub const RVA_CACHED_CHANNEL: &str = "cached_channel";
 pub const RVA_GATEWAY_LOOKUP: &str = "gateway_lookup";
 pub const RVA_GATEWAY_REGISTRY_BUILDER: &str = "gateway_registry_builder";
-pub const GLOBAL_GATEWAY_HASHMAP: &str = "gateway_hashmap";
 
 pub const RVA_HTTP_CLIENT_POLL: &str = "http_client_poll";
 pub const RVA_HTTP_RESPONSE_POLL: &str = "http_response_poll";
@@ -36,7 +35,6 @@ pub const OFF_WINDOW_LAYOUT_FRAME_STACK: &str = "window_layout_frame_stack";
 
 pub const RVA_GPUI_DIV_NEW: &str = "gpui_div_new";
 pub const RVA_GPUI_DIV_INTO_ANY: &str = "gpui_div_into_any";
-pub const RVA_GPUI_DIV_REQUEST_LAYOUT: &str = "gpui_div_request_layout";
 pub const RVA_GPUI_STYLE_DEFAULT: &str = "gpui_style_default";
 pub const RVA_GPUI_STYLE_DEBUG_FMT: &str = "gpui_style_debug_fmt";
 pub const RVA_GPUI_APP_REFRESH_WINDOWS: &str = "gpui_app_refresh_windows";
@@ -307,7 +305,6 @@ pub const CANONICAL_RVA_KEYS: &[&str] = &[
     RVA_ELEM_ID_GUARD_DROP,
     RVA_GPUI_DIV_NEW,
     RVA_GPUI_DIV_INTO_ANY,
-    RVA_GPUI_DIV_REQUEST_LAYOUT,
     RVA_GPUI_STYLE_DEFAULT,
     RVA_GPUI_STYLE_DEBUG_FMT,
     RVA_GPUI_APP_REFRESH_WINDOWS,
@@ -479,7 +476,6 @@ pub const CANONICAL_RVA_KEYS: &[&str] = &[
 
 pub const CANONICAL_GLOBAL_KEYS: &[&str] = &[
     GLOBAL_TRACKING_LIVE_BYTES,
-    GLOBAL_GATEWAY_HASHMAP,
     GLOBAL_VOLUME_SLIDERS,
     GLOBAL_NAME_LINE,
     GLOBAL_NAME_LINE_OTHER,

@@ -10,7 +10,7 @@ use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use sunrise_abi::{
-    BuildFingerprint, GLOBAL_GATEWAY_HASHMAP, GLOBAL_TRACKING_LIVE_BYTES,
+    BuildFingerprint, GLOBAL_TRACKING_LIVE_BYTES,
     LOCATOR_SCHEMA_VERSION, LocatorTable, OFF_DIV_CHILDREN, OFF_DIV_SIZE, OFF_DRAWABLE_DIV_INNER,
     OFF_DRAWABLE_DIV_INTERACTIVITY, OFF_INTERACTIVITY_ELEMENT_ID, OFF_INTERACTIVITY_HITBOX,
     OFF_INTERACTIVITY_CONTENT_SIZE, OFF_INTERACTIVITY_SCROLL_OFFSET,
@@ -42,7 +42,7 @@ use sunrise_abi::{
     RVA_ELEM_ID_GUARD_DROP,
     RVA_ELEM_ID_PUSH, RVA_GATEWAY_DISPATCH_SINGLE, RVA_GATEWAY_LOOKUP,
     RVA_GATEWAY_REGISTRY_BUILDER, RVA_GPUI_APP_REFRESH_WINDOWS, RVA_GPUI_DIV_INTO_ANY,
-    RVA_GPUI_DIV_NEW, RVA_GPUI_DIV_REQUEST_LAYOUT, RVA_GPUI_STYLE_DEBUG_FMT,
+    RVA_GPUI_DIV_NEW, RVA_GPUI_STYLE_DEBUG_FMT,
     RVA_GPUI_IMAGE_INTO_ANY, RVA_GPUI_IMAGE_NEW,
     RVA_GPUI_STYLE_DEFAULT, RVA_GPUI_SVG_INTO_ANY, RVA_GPUI_SVG_NEW, RVA_HTTP_CLIENT_POLL,
     RVA_HTTP_RESPONSE_POLL, RVA_HTTP_TYPING_POLL, RVA_LEYLINE_MENU_COPY,
@@ -116,7 +116,6 @@ const RS_TAFFY_TREE: usize = 4;
 const RS_TAFFY_CACHE: usize = 5;
 const RS_GPUI_WINDOW: usize = 6;
 const RS_GPUI_ARENA: usize = 7;
-const RS_A11Y_DEBUG: usize = 8;
 const RS_GPUI_ELEMENT: usize = 9;
 const RS_LEYLINE_EL: usize = 10;
 const RS_MANA_THEME: usize = 11;
@@ -462,13 +461,6 @@ pub fn resolve_binary_with_report(
         table
             .rvas
             .insert(RVA_GPUI_STYLE_DEFAULT.to_owned(), rva as u64);
-    }
-
-    let gpui_div_request_layout = solve_gpui_div_request_layout(&pe, &xrefs_by_tag);
-    if let Some(rva) = gpui_div_request_layout {
-        table
-            .rvas
-            .insert(RVA_GPUI_DIV_REQUEST_LAYOUT.to_owned(), rva as u64);
     }
 
     let (elem_id_as_slice, elem_id_push, elem_id_guard_drop, win_elem_stack, win_hash_stack) =
@@ -1072,21 +1064,14 @@ pub fn resolve_binary_with_report(
             .insert(RVA_HTTP_TYPING_POLL.to_owned(), rva as u64);
     }
 
-    let (gateway_lookup, gateway_hashmap) = lazylock_force_fn
-        .and_then(|force_rva| {
-            let callers = batch_callers.get(&force_rva)?;
-            solve_gateway_lookup_and_hashmap(&pe, callers)
-        })
-        .unwrap_or((None, None));
+    let gateway_lookup = lazylock_force_fn.and_then(|force_rva| {
+        let callers = batch_callers.get(&force_rva)?;
+        solve_gateway_lookup(&pe, callers)
+    });
     if let Some(rva) = gateway_lookup {
         table
             .rvas
             .insert(RVA_GATEWAY_LOOKUP.to_owned(), rva as u64);
-    }
-    if let Some(rva) = gateway_hashmap {
-        table
-            .globals
-            .insert(GLOBAL_GATEWAY_HASHMAP.to_owned(), rva as u64);
     }
 
     if let Some(lookup_rva) = gateway_lookup {
@@ -2730,7 +2715,7 @@ fn find_gateway_lazylock_vtable(
     None
 }
 
-fn solve_gateway_lookup_and_hashmap(pe: &PeImage, force_callers: &[u32]) -> Option<(Option<u32>, Option<u32>)> {
+fn solve_gateway_lookup(pe: &PeImage, force_callers: &[u32]) -> Option<u32> {
     for &caller in force_callers {
         let Some(f) = pe.find_function(caller) else {
             continue;
@@ -2738,9 +2723,8 @@ fn solve_gateway_lookup_and_hashmap(pe: &PeImage, force_callers: &[u32]) -> Opti
         if !(150..=1000).contains(&f.len()) {
             continue;
         }
-        let drefs = data_rip_refs(pe, f);
-        if let Some(&map_rva) = drefs.first() {
-            return Some((Some(caller), Some(map_rva)));
+        if !data_rip_refs(pe, f).is_empty() {
+            return Some(caller);
         }
     }
     None
@@ -3001,24 +2985,6 @@ fn solve_gpui_style_default(
         }
     }
     (None, None)
-}
-
-fn solve_gpui_div_request_layout(
-    pe: &PeImage,
-    xrefs: &FxHashMap<u16, Vec<RdataXref>>,
-) -> Option<u32> {
-    let counts = func_tag_counts(pe, xrefs, TAG_LOC_BASE + RS_A11Y_DEBUG as u16);
-    counts
-        .into_iter()
-        .filter(|&(rva, cnt)| {
-            cnt >= 8
-                && pe
-                    .find_function(rva)
-                    .map(|f| f.len() >= 4000)
-                    .unwrap_or(false)
-        })
-        .max_by_key(|&(_, cnt)| cnt)
-        .map(|(rva, _)| rva)
 }
 
 fn find_div_new_candidates(
