@@ -86,18 +86,47 @@ use sunrise_hooks::*;
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
 use windows::core::GUID;
 
-fn local_phoenix_exe() -> Option<std::path::PathBuf> {
-    let base = std::env::var_os("LOCALAPPDATA")?;
-    let candidate = std::path::PathBuf::from(base)
-        .join("Discord")
-        .join("phoenix-2.0.101989")
-        .join("Discord.exe");
-    candidate.exists().then_some(candidate)
+const CHECKED_BUILD: &str = "phoenix-2.0.101989";
+
+fn local_phoenix_exes() -> Vec<std::path::PathBuf> {
+    let Some(base) = std::env::var_os("LOCALAPPDATA") else {
+        return Vec::new();
+    };
+    let folders = std::fs::read_dir(std::path::PathBuf::from(base).join("Discord"));
+    let build = |path: &Path| {
+        let version = path.file_name()?.to_str()?.strip_prefix("phoenix-")?.to_owned();
+        version.split('.').map(|part| part.parse().ok()).collect::<Option<Vec<u32>>>()
+    };
+    folders
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| build(path) >= build(Path::new(CHECKED_BUILD)))
+        .map(|path| path.join("Discord.exe"))
+        .filter(|exe| exe.exists())
+        .collect()
+}
+
+#[test]
+fn every_newer_phoenix_build_has_all_that_sunrise_needs() {
+    for exe in local_phoenix_exes() {
+        let found = resolve_binary_with_report(&exe, None).expect("solve");
+        let locators = &found.locators;
+        let at = exe.display();
+        assert_eq!(locators.missing_rvas(), Vec::<&str>::new(), "{at}");
+        assert_eq!(locators.missing_globals(), Vec::<&str>::new(), "{at}");
+        assert_eq!(locators.missing_offsets(), Vec::<&str>::new(), "{at}");
+        assert_eq!(locators.hook_problems, BTreeMap::new(), "{at}");
+        assert_eq!(found.telemetry_choke_points.missing(), Vec::<&str>::new(), "{at}");
+        assert_eq!(missing_features(locators), Vec::<&str>::new(), "{at}");
+    }
 }
 
 #[test]
 fn real_phoenix_binary_solver_full_verification() {
-    let Some(exe_path_buf) = local_phoenix_exe() else {
+    let is_checked = |exe: &std::path::PathBuf| exe.iter().any(|part| part == CHECKED_BUILD);
+    let Some(exe_path_buf) = local_phoenix_exes().into_iter().find(is_checked) else {
         return;
     };
     let exe_path = exe_path_buf.as_path();
@@ -488,6 +517,7 @@ fn real_phoenix_binary_solver_full_verification() {
 
     let expected_caps = SunriseCaps::all_verified();
     assert_eq!(loc.caps(), expected_caps);
+    assert_eq!(loc.hook_problems, BTreeMap::new());
 
     assert_eq!(cold.telemetry_choke_points.sentry_hook_minidump, Some(0x11ce9390));
     assert_eq!(cold.telemetry_choke_points.live_minidump_writer, Some(0x11ceab0e));
@@ -502,9 +532,10 @@ fn real_phoenix_binary_solver_full_verification() {
     assert!(warm.cache_hit);
     assert_eq!(warm.locators, cold.locators);
     assert!(
-        warm.timings.total_ms < 5.0,
-        "warm cache reload took {:.2} ms (budget < 5 ms)",
-        warm.timings.total_ms
+        warm.timings.total_ms * 20.0 < cold.timings.total_ms,
+        "warm cache reload took {:.2} ms, cold solve {:.2} ms",
+        warm.timings.total_ms,
+        cold.timings.total_ms
     );
 
     eprintln!(

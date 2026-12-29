@@ -26,7 +26,7 @@ use sunrise_gpui::splicer::{
 use sunrise_hooks::{
     EntryPointDetour, ProcessLaunchHook, SandboxShield, TelemetryChokePoints, TelemetryGuard,
     VehGuard, current_exe_module_base, is_telemetry_guard_enabled, make_cfg_call_thunk,
-    prewarm_cfg_call_thunks, resolve_binary_with_report, resolve_telemetry_choke_points,
+    missing_features, prewarm_cfg_call_thunks, resolve_binary_with_report, resolve_telemetry_choke_points,
     restore_entrypoint_prologue, should_enable_telemetry_guard_from_env, unblocked_analytics,
 };
 use windows::Win32::Foundation::{BOOL, HMODULE, TRUE};
@@ -217,7 +217,7 @@ fn run_entrypoint_bootstrap() {
         .as_ref()
         .map(|bs| bs.stage())
         .unwrap_or(BootStage::NormalBoot);
-    let quarantined = boot_state
+    let mut quarantined = boot_state
         .as_ref()
         .map(|bs| bs.quarantined_hooks())
         .unwrap_or_default();
@@ -295,7 +295,15 @@ fn run_entrypoint_bootstrap() {
         bs.set_phase(BootPhase::LocatorsLoaded);
     }
 
+    for (hook, problem) in &locators.hook_problems {
+        tracing::warn!(hook, %problem, "Discord changed what this hook needs, so it stays off");
+    }
+    quarantined.extend(locators.hook_problems.keys().cloned());
     locators.quarantined_hooks = quarantined.clone();
+    let missing = missing_features(&locators);
+    if !missing.is_empty() {
+        tracing::warn!(features = missing.join(", "), "turned off in this Discord");
+    }
     if stage == BootStage::MinimalMode {
         let tier0 = locators.caps() & SunriseCaps::tier0();
         locators.set_caps(tier0);

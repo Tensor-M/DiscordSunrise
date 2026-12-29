@@ -106,6 +106,9 @@ pub fn run(cli: Cli) -> Result<(), LauncherError> {
         } => {
             let report = verify_binary(&exe_path, cache.as_deref())?;
             print_json(&report, pretty)?;
+            if let Some(problems) = report.find_problems() {
+                return Err(LauncherError::NotEverythingFound(problems));
+            }
         }
         Command::SandboxPrepare {
             source,

@@ -28,6 +28,8 @@ pub enum LauncherError {
     SandboxViolation(String),
     #[error("hook solver error: {0}")]
     HookSolver(String),
+    #[error("{0}")]
+    NotEverythingFound(String),
     #[error("win32 api failed ({api}): code {code}")]
     Win32 { api: &'static str, code: u32 },
     #[error("short write in {api}: wrote {written} of {expected} bytes")]

@@ -13,6 +13,8 @@ pub mod gateway;
 pub mod gateway_login;
 pub mod cached_servers;
 pub mod iat;
+mod hook_check;
+pub mod hook_list;
 mod icon_table;
 mod kept_messages;
 mod loaded_messages;
@@ -33,6 +35,7 @@ pub mod solver;
 pub mod style_recovery;
 pub mod telemetry_guard;
 mod timeline;
+mod unwind;
 pub mod veh;
 mod voice_volume;
 mod zoom;
@@ -63,6 +66,7 @@ pub use gateway::{
     register_gw_thunk_slot, reset_gw_thunk_slots, set_gateway_interceptor,
     validate_hashbrown_header,
 };
+pub use hook_list::{HOOKS, Hook, find_hook, missing_features};
 pub use iat::{
     IatHook, IatHookTable, current_exe_module_base, find_iat_slot, find_iat_slots_any_dll,
 };

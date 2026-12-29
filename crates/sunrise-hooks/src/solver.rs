@@ -78,6 +78,7 @@ use crate::chat_reply::solve_chat_reply;
 use crate::image_element::solve_image_element;
 use crate::loaded_messages::insert_messages;
 use crate::error::HooksError;
+use crate::hook_check::{check_function, find_hook_problems};
 use crate::node_render::{insert_node_render, resolves_node_render};
 use crate::pe::{PeImage, RdataRelocIndex, RuntimeFunction};
 use crate::style_recovery::{
@@ -288,6 +289,32 @@ impl TelemetryChokePoints {
         }
         out
     }
+
+    pub fn missing(&self) -> Vec<&'static str> {
+        [
+            ("sentry_hook_minidump", self.sentry_hook_minidump.is_some()),
+            ("live_minidump_writer", self.live_minidump_writer.is_some()),
+            ("science", self.science.is_some()),
+            ("client_telemetry", self.client_telemetry.is_some()),
+            ("metrics", self.metrics.is_some()),
+        ]
+        .into_iter()
+        .filter_map(|(name, is_found)| (!is_found).then_some(name))
+        .collect()
+    }
+
+    fn leave_out_unsafe(&mut self, pe: &PeImage) {
+        let is_safe = |name: &str, rva: u64, args| {
+            check_function(pe, rva as u32, args)
+                .inspect_err(|problem| tracing::warn!(name, %problem, "cannot hook telemetry"))
+                .is_ok()
+        };
+        self.sentry_hook_minidump.take_if(|rva| !is_safe("sentry_hook_minidump", *rva, None));
+        self.live_minidump_writer.take_if(|rva| !is_safe("live_minidump_writer", *rva, None));
+        self.science.take_if(|send| !is_safe("science", send.poll, Some(3)));
+        self.client_telemetry.take_if(|send| !is_safe("client_telemetry", send.poll, Some(3)));
+        self.metrics.take_if(|send| !is_safe("metrics", send.poll, Some(2)));
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -380,6 +407,7 @@ pub fn resolve_binary_with_report(
         fingerprint: Some(fingerprint.clone()),
         resolved_caps: 0,
         quarantined_hooks: Vec::new(),
+        hook_problems: BTreeMap::new(),
         rvas: BTreeMap::new(),
         globals: BTreeMap::new(),
         struct_offsets: BTreeMap::new(),
@@ -590,7 +618,7 @@ pub fn resolve_binary_with_report(
         let functions = funcs_for_whole_text(&pe, &xrefs_by_tag, tag);
         solve_send(&pe, &functions, answer, &text_ptr_relocs)
     };
-    let telemetry_choke_points = TelemetryChokePoints {
+    let mut telemetry_choke_points = TelemetryChokePoints {
         sentry_hook_minidump: funcs_for_tag(&pe, &xrefs_by_tag, STR_HOOK_MINIDUMP_KEPT)
             .into_iter()
             .next()
@@ -603,6 +631,7 @@ pub fn resolve_binary_with_report(
         client_telemetry: analytics_send(STR_CLIENT_TELEMETRY, Answer::Words(1)),
         metrics: analytics_send(STR_METRICS_V2, Answer::Flag),
     };
+    telemetry_choke_points.leave_out_unsafe(&pe);
 
     let div_new_candidates = find_div_new_candidates(&pe, &xrefs_by_tag, tracking_alloc);
     let div_into_any_candidates =
@@ -1237,6 +1266,7 @@ pub fn resolve_binary_with_report(
     let style_recovery_ms = stage5_start.elapsed().as_secs_f64() * 1000.0;
 
     table.set_caps(compute_resolved_caps(&table));
+    table.hook_problems = find_hook_problems(&pe, &table);
 
     if let Some(cpath) = cache_path {
         let _ = save_cache_atomic(cpath, &table);

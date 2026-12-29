@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 
 use crate::caps::SunriseCaps;
 
-pub const LOCATOR_SCHEMA_VERSION: u32 = 36;
+pub const LOCATOR_SCHEMA_VERSION: u32 = 37;
 
 pub const RVA_TRACKING_ALLOC: &str = "tracking_alloc";
 pub const RVA_TRACKING_DEALLOC: &str = "tracking_dealloc";
@@ -693,6 +693,8 @@ pub struct LocatorTable {
     pub fingerprint: Option<BuildFingerprint>,
     pub resolved_caps: u64,
     pub quarantined_hooks: Vec<String>,
+    #[serde(default)]
+    pub hook_problems: BTreeMap<String, String>,
     pub rvas: BTreeMap<String, u64>,
     pub globals: BTreeMap<String, u64>,
     pub struct_offsets: BTreeMap<String, usize>,

@@ -99,12 +99,18 @@ fn report(session: &SunriseCoreSession, log: Option<&str>) -> String {
     let locators = gpui.locators.read().clone();
     let missing_caps = (SunriseCaps::all_verified() - locators.caps()).names();
     let mut names = PluginNames::new(session.marketplace());
+    let crashed: Vec<&String> = locators
+        .quarantined_hooks
+        .iter()
+        .filter(|hook| !locators.hook_problems.contains_key(*hook))
+        .collect();
 
     section("Versions", vec![
         format!("Sunrise {VERSION}"),
         format!("Discord {}", session.build_version()),
         format!("start: {:?}", session.boot_stage()),
-        format!("turned off after a crash: {:?}", locators.quarantined_hooks),
+        format!("turned off after a crash: {crashed:?}"),
+        format!("changed in this Discord: {:?}", locators.hook_problems),
         format!("not found in this Discord: {missing_caps:?}"),
         format!(
             "missing places: {:?} {:?} {:?}",

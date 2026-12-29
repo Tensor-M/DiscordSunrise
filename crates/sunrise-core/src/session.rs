@@ -47,7 +47,9 @@ use sunrise_gpui::slash_commands::{
 use sunrise_gpui::slots::BoundsTreeSnapshot;
 use sunrise_gpui::splicer::PhoenixHostOps;
 use sunrise_gpui::wndproc::register_before_exit_callback;
-use sunrise_hooks::{report_dropped_request, set_dropped_request_callback, should_drop_endpoint};
+use sunrise_hooks::{
+    missing_features, report_dropped_request, set_dropped_request_callback, should_drop_endpoint,
+};
 use sunrise_hooks::telemetry_guard::{
     blocked_analytics_count, blocked_telemetry_count, is_telemetry_guard_enabled,
 };
@@ -1818,7 +1820,11 @@ impl SunriseCoreSession {
         self.snapshot_sync_count.fetch_add(1, Ordering::Relaxed);
         let tel_stats = self.bridge.telemetry_blocker().stats();
         let guard_blocks = blocked_telemetry_count();
-        let quarantined_count = self.bridge.gpui().locators.read().quarantined_hooks.len();
+        let quarantined_count = {
+            let locators = self.bridge.gpui().locators.read();
+            let is_real = locators.fingerprint.is_some();
+            if is_real { missing_features(&locators).len() } else { 0 }
+        };
         let categories = self.plugin_categories.read().clone();
         let catalog_index = self.marketplace.cached_index_arc();
         let (plugins, themes, installed_ids) = {

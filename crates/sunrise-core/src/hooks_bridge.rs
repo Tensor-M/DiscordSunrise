@@ -128,7 +128,7 @@ use sunrise_hooks::{
     GatewaySingleHook, HttpPollHooks, HttpTypingPollHook, IatHook, IatHookTable, InlineDetour,
     ProcessLaunchHook, SandboxShield, SharedNumber, TelemetryChokePoints, TelemetryGuard,
     TrackingAllocatorBridge, VehGuard, find_iat_slots_any_dll, is_telemetry_guard_enabled,
-    make_cfg_call_thunk, register_global_allocator, register_patched_prologue,
+    find_hook, make_cfg_call_thunk, register_global_allocator, register_patched_prologue,
     set_gateway_interceptor, set_http_poll_observer,
 };
 
@@ -407,7 +407,7 @@ impl BootStateHandle {
     }
 }
 
-const TELEMETRY_CHOKES_VERSION: u32 = 2;
+const TELEMETRY_CHOKES_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CachedTelemetryChokes {
@@ -1952,7 +1952,13 @@ fn install_tracked_detour(
     }
     set_active(boot_state, hook_id, hook_name);
     let target_va = module_base.wrapping_add(rva as usize);
-    let detour = unsafe { InlineDetour::new(target_va, detour_va).ok()? };
+    if find_hook(hook_name).is_none() {
+        tracing::error!(hook = hook_name, "not in HOOKS, so nothing has checked it");
+        return None;
+    }
+    let detour = unsafe { InlineDetour::new(target_va, detour_va) }
+        .inspect_err(|error| tracing::warn!(hook = hook_name, %error, "cannot hook"))
+        .ok()?;
     let trampoline_va = detour.trampoline_va();
     let _ = register_patched_prologue(detour.target_va(), detour.stolen_len(), hook_id, hook_name);
     install_detour_with_rollback(detour, trampoline_va, InlineDetour::install, on_trampoline)
@@ -2221,7 +2227,9 @@ fn install_volume_hooks(
 }
 
 pub fn is_hook_quarantined(quarantined: &[String], name: &str) -> bool {
-    quarantined.iter().any(|q| q.eq_ignore_ascii_case(name))
+    quarantined.iter().any(|off| {
+        off.eq_ignore_ascii_case(name) || find_hook(off).is_some_and(|hook| hook.group == name)
+    })
 }
 
 fn set_active(boot_state: Option<&Arc<BootStateHandle>>, hook_id: u32, name: &str) {

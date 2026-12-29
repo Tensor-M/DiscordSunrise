@@ -1,6 +1,7 @@
 use clap::Parser;
 use sunrise_launcher::cli::Cli;
 use sunrise_launcher::commands::run;
+use sunrise_launcher::error::LauncherError;
 
 fn main() {
     tracing_subscriber::fmt()
@@ -10,6 +11,6 @@ fn main() {
 
     if let Err(err) = run(Cli::parse()) {
         eprintln!("error: {err}");
-        std::process::exit(1);
+        std::process::exit(if matches!(err, LauncherError::NotEverythingFound(_)) { 2 } else { 1 });
     }
 }

@@ -67,7 +67,7 @@ fn locator_table_and_style_map_validation() {
         ("visibility", 1),
     ]));
 
-    assert_eq!(LOCATOR_SCHEMA_VERSION, 36);
+    assert_eq!(LOCATOR_SCHEMA_VERSION, 37);
     assert_eq!(CANONICAL_RVA_KEYS.len(), 204);
     assert_eq!(CANONICAL_OFFSET_KEYS.len(), 75);
 
@@ -81,6 +81,7 @@ fn locator_table_and_style_map_validation() {
         }),
         resolved_caps: 0,
         quarantined_hooks: Vec::new(),
+        hook_problems: BTreeMap::from([("chat_plan".to_owned(), "moved".to_owned())]),
         rvas: BTreeMap::new(),
         globals: BTreeMap::new(),
         struct_offsets: BTreeMap::new(),
