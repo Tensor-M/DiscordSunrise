@@ -1,0 +1,41 @@
+/**
+ * @name Midnight
+ * @description Dark blue with light blue buttons
+ */
+
+:root {
+  --background-primary: #0e1322;
+  --background-secondary: #0b101c;
+  --background-secondary-alt: #0a0e19;
+  --background-tertiary: #070a12;
+  --background-floating: #161c30;
+  --background-accent: #1f2946;
+  --background-modifier-hover: rgba(136, 172, 255, 0.1);
+  --background-modifier-active: rgba(136, 172, 255, 0.18);
+  --background-modifier-selected: rgba(110, 150, 255, 0.24);
+  --background-modifier-accent: rgba(160, 190, 255, 0.14);
+  --input-background: #0f1423;
+  --channeltextarea-background: #141a2c;
+  --modal-background: #10162a;
+  --text-normal: #eef2ff;
+  --text-muted: #98a8cc;
+  --text-link: #7cc4ff;
+  --header-primary: #f8faff;
+  --header-secondary: #b4c2e0;
+  --channels-default: #a2b2d4;
+  --text-positive: #5ce6a0;
+  --text-warning: #ffd166;
+  --text-danger: #ff6b81;
+  --brand-500: #7aa2f7;
+  --brand-560: #8fb4ff;
+  --brand-600: #5f89e6;
+  --interactive-normal: #bac8e8;
+  --interactive-hover: #f0f4ff;
+  --interactive-active: #ffffff;
+  --interactive-muted: #5b6a8c;
+  --status-positive: #41d18a;
+  --status-warning: #ffd166;
+  --status-danger: #f7768e;
+  --scrollbar-thin-thumb: #2c3a5c;
+  --scrollbar-auto-thumb: #2c3a5c;
+}
