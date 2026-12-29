@@ -1,14 +1,15 @@
 use parking_lot::{Condvar, Mutex, RwLock};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::net::SocketAddr;
+use std::os::windows::process::CommandExt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use sunrise_abi::{
-    BootPhase, BootStage, CommandDef, CommandResult, GatewayEvent, GatewayEventRef,
+    BootPhase, BootStage, CommandDef, CommandResult, EARLY_CRASH_WINDOW_MS, GatewayEvent, GatewayEventRef,
     GatewayInterceptOutcome,
     HandlerId, HostBridge, LayerOrder, LocatorTable, NoticeLevel, NoticeRequest, OwnedUiEvent,
     PluginManifest, PluginNotifier, PluginPermission, PluginSettingDef, RestRequest, RestResponse, SettingOptionType, SettingSelectChoice, SlotCommitSink, Snowflake,
@@ -19,10 +20,10 @@ use sunrise_css::{
     import_legacy_theme,
 };
 use sunrise_data::{
-    DEFAULT_PLUGIN_QUOTA_BYTES, DataError, EphemeralCa, EventPredicate, HttpRestTransport,
-    InstalledPluginRecord, LoopbackProxy, LoopbackProxyConfig, MarketplaceClient,
+    DEFAULT_PLUGIN_QUOTA_BYTES, DataError, EventPredicate, HttpRestTransport,
+    InstalledPluginRecord, MarketplaceClient,
     MarketplaceConfig, MarketplaceEntry, MarketplaceIndex, MarketplacePackage, MarketplaceSource, RestHookOutcome,
-    RestResponseHookOutcome, RestTransport, SunriseStorageBundle, UpstreamOverride,
+    RestResponseHookOutcome, RestTransport, SunriseStorageBundle,
     validate_plugin_id, version_satisfies,
 };
 use sunrise_gpui::FrameStepOutput;
@@ -58,10 +59,12 @@ use sunrise_runtime::{
     ExternalFetchHandler, IpcRpcClient, JsHostConfig, PermissionBroker, RuntimeConfig,
     RuntimeError, SlotEvalResult, SunriseRuntime, WasmHostConfig,
 };
+use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 
 mod outgoing;
 mod web_requests;
 
+use crate::bootstrap::resolve_launcher_exe;
 use crate::bridge::{SunriseBridgeConfig, SunriseHostBridge};
 use crate::error::CoreError;
 use crate::plugin_settings;
@@ -159,11 +162,8 @@ pub struct SunriseSessionConfig {
     pub external_fetch: Option<Arc<dyn ExternalFetchHandler>>,
     pub web_requests: bool,
     pub rpc: Option<Arc<IpcRpcClient>>,
-    pub enable_loopback_proxy: bool,
-    pub upstream_override: Option<UpstreamOverride>,
     pub sandbox_mode: bool,
     pub telemetry_blocker_enabled: bool,
-    pub live_gateway_replay: bool,
     pub boot_stage: BootStage,
     pub build_version: String,
     pub js: JsHostConfig,
@@ -186,11 +186,8 @@ impl SunriseSessionConfig {
             external_fetch: None,
             web_requests: false,
             rpc: Some(Arc::new(IpcRpcClient::mock().0)),
-            enable_loopback_proxy: false,
-            upstream_override: None,
             sandbox_mode: true,
             telemetry_blocker_enabled: true,
-            live_gateway_replay: false,
             boot_stage: BootStage::NormalBoot,
             build_version: "2.0.101989".to_owned(),
             js: JsHostConfig { watchdog_timeout_ms: 1_000, ..JsHostConfig::default() },
@@ -211,6 +208,7 @@ const PLUGIN_UPDATE_CONCURRENCY: usize = 4;
 const LOADED_MESSAGES_PER_CALL: usize = 50;
 const TELL_REMOVED_TIMEOUT: Duration = Duration::from_millis(100);
 const EXIT_FLUSH_TIMEOUT: Duration = Duration::from_millis(1500);
+const LAUNCHER_SAVES_WITHIN: Duration = Duration::from_millis(EARLY_CRASH_WINDOW_MS + 1000);
 
 #[derive(Default)]
 struct CatalogRefreshState {
@@ -271,13 +269,12 @@ pub struct SunriseCoreSession {
     plugin_categories: RwLock<BTreeMap<String, String>>,
     tokio_rt: Arc<tokio::runtime::Runtime>,
     http_rt: Arc<tokio::runtime::Runtime>,
-    proxy: Mutex<Option<LoopbackProxy>>,
-    ephemeral_ca: Option<Arc<EphemeralCa>>,
     stylesheet_watcher: Mutex<Option<StylesheetWatcher>>,
     loaded_manifests: RwLock<Vec<PluginManifest>>,
     loaded_themes: RwLock<Vec<LoadedThemeInfo>>,
     plugin_sources: RwLock<BTreeMap<String, LoadedPluginSource>>,
     boot_stage: BootStage,
+    started_at: Instant,
     build_version: String,
     ui_worker: OnceLock<UiWorker>,
     typed_servers: TypedServers,
@@ -328,7 +325,6 @@ impl SunriseCoreSession {
             rest_transport,
             rpc: Some(rpc.clone()),
             http_runtime: Some(http_rt.handle().clone()),
-            live_gateway_replay: config.live_gateway_replay,
             telemetry_blocker_enabled: config.telemetry_blocker_enabled,
         };
         let bridge = Arc::new(SunriseHostBridge::new(bridge_cfg)?);
@@ -428,24 +424,6 @@ impl SunriseCoreSession {
                 }
             });
 
-        let (ephemeral_ca, proxy) = if config.enable_loopback_proxy {
-            let ca = Arc::new(EphemeralCa::generate()?);
-            let mut proxy_cfg = LoopbackProxyConfig::new(
-                ca.clone(),
-                bridge.gateway_pipeline().clone(),
-                bridge.rest_pipeline().clone(),
-                bridge.rate_limits().clone(),
-            )?
-            .with_shadow_store(bridge.shadow_store().clone());
-            if let Some(upstream) = config.upstream_override {
-                proxy_cfg = proxy_cfg.with_upstream_override(upstream);
-            }
-            let started = tokio_rt.block_on(LoopbackProxy::start(proxy_cfg))?;
-            (Some(ca), Some(started))
-        } else {
-            (None, None)
-        };
-
         let mut mp_cfg = MarketplaceConfig::new(&config.data_dir);
         if let Some(mp_dir) = config.marketplace_dir.clone() {
             mp_cfg.local_catalog_dir = Some(mp_dir);
@@ -472,13 +450,12 @@ impl SunriseCoreSession {
             plugin_categories: RwLock::new(BTreeMap::new()),
             tokio_rt,
             http_rt,
-            proxy: Mutex::new(proxy),
-            ephemeral_ca,
             stylesheet_watcher: Mutex::new(None),
             loaded_manifests: RwLock::new(Vec::new()),
             loaded_themes: RwLock::new(Vec::new()),
             plugin_sources: RwLock::new(BTreeMap::new()),
             boot_stage: config.boot_stage,
+            started_at: Instant::now(),
             build_version: config.build_version,
             ui_worker: OnceLock::new(),
             typed_servers,
@@ -1034,24 +1011,6 @@ impl SunriseCoreSession {
 
     pub fn http_tokio_handle(&self) -> tokio::runtime::Handle {
         self.http_rt.handle().clone()
-    }
-
-    pub fn loopback_proxy_addr(&self) -> Option<SocketAddr> {
-        self.proxy.lock().as_ref().map(LoopbackProxy::local_addr)
-    }
-
-    pub fn loopback_proxy_url(&self) -> Option<String> {
-        self.proxy.lock().as_ref().map(LoopbackProxy::proxy_url)
-    }
-
-    pub fn ca_thumbprint_sha256(&self) -> Option<[u8; 32]> {
-        self.ephemeral_ca
-            .as_ref()
-            .map(|ca| ca.ca_thumbprint_sha256())
-    }
-
-    pub fn ephemeral_ca(&self) -> Option<&Arc<EphemeralCa>> {
-        self.ephemeral_ca.as_ref()
     }
 
     pub fn loaded_manifests(&self) -> Vec<PluginManifest> {
@@ -1795,7 +1754,7 @@ impl SunriseCoreSession {
     pub fn refresh_drawer_diagnostics(&self, boot_phase: BootPhase, live_bytes: i64) {
         let (caps, quarantined_hooks) = {
             let locators = self.bridge.gpui().locators.read();
-            (locators.caps(), locators.quarantined_hooks.clone())
+            (locators.caps(), locators.crashed_hooks())
         };
         let tel_stats = self.bridge.telemetry_blocker().stats();
         let crash_reports = tel_stats.crash_reports + tel_stats.sentry;
@@ -2161,7 +2120,6 @@ impl SunriseCoreSession {
                     enabled: *next_enabled,
                 });
             }
-            NativeSettingsAction::ToggleTelemetryShield { .. } => {}
             NativeSettingsAction::SetPluginAutoUpdate { is_on } => {
                 let value = if *is_on { "true" } else { "false" };
                 if let Err(err) = self.bridge.storage().configs.set(CONFIG_UPDATE_PLUGINS, value) {
@@ -2200,7 +2158,7 @@ impl SunriseCoreSession {
                     self.run_plugin_handler(plugin_id, *handler_id, UiEvent::Dismiss);
                 }
             }
-            NativeSettingsAction::OpenSafeModeDrawer | NativeSettingsAction::OpenRuntimeConsole => {
+            NativeSettingsAction::OpenSafeModeDrawer => {
                 self.bridge.gpui().open_drawer_live();
                 return;
             }
@@ -2241,6 +2199,35 @@ impl SunriseCoreSession {
             level,
             message,
             duration_ms: 0,
+        });
+    }
+
+    fn reset_quarantine(&self) {
+        let wait = LAUNCHER_SAVES_WITHIN.saturating_sub(self.started_at.elapsed());
+        let data_dir = self.data_dir.clone();
+        let bridge = self.bridge.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(wait);
+            let is_reset = resolve_launcher_exe().is_some_and(|launcher| {
+                Command::new(launcher)
+                    .arg("reset-quarantine")
+                    .arg("--data-dir")
+                    .arg(data_dir)
+                    .creation_flags(CREATE_NO_WINDOW.0)
+                    .status()
+                    .is_ok_and(|status| status.success())
+            });
+            let (level, message) = if is_reset {
+                (NoticeLevel::Info, "The features that were turned off come back at the next start")
+            } else {
+                (NoticeLevel::Error, "Could not turn the features on again")
+            };
+            bridge.show_notice(NoticeRequest {
+                plugin_id: "sunrise".to_owned(),
+                level,
+                message: message.to_owned(),
+                duration_ms: 0,
+            });
         });
     }
 
@@ -2346,7 +2333,6 @@ impl SunriseCoreSession {
     fn queue_settings_action(&self, action: NativeSettingsAction) {
         match action {
             NativeSettingsAction::OpenSafeModeDrawer
-            | NativeSettingsAction::OpenRuntimeConsole
             | NativeSettingsAction::StartElementPicker => {
                 self.handle_native_settings_action(&action);
             }
@@ -3003,7 +2989,7 @@ impl SunriseCoreSession {
             DrawerCommand::ReloadPlugin { plugin_id } => {
                 let _ = self.reload_plugin_from_source(plugin_id);
             }
-            DrawerCommand::OpenWebViewStudio | DrawerCommand::UnquarantineHook { .. } => {}
+            DrawerCommand::ResetQuarantine => self.reset_quarantine(),
         }
         self.sync_input_router_flags();
         self.sync_native_settings_snapshot();
@@ -3011,9 +2997,6 @@ impl SunriseCoreSession {
 
     pub fn shutdown(&self) {
         *self.stylesheet_watcher.lock() = None;
-        if let Some(proxy) = self.proxy.lock().take() {
-            self.tokio_rt.block_on(proxy.shutdown());
-        }
     }
 }
 
@@ -3130,6 +3113,7 @@ fn describe_catalog(marketplace: &MarketplaceClient, was_asked: bool) -> String 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::SocketAddr;
 
     #[test]
     fn a_plugin_that_was_removed_while_it_was_fetched_stays_removed() {

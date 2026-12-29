@@ -61,11 +61,8 @@ pub enum DrawerCommand {
     ApplyQuickCss {
         css: String,
     },
-    OpenWebViewStudio,
     StartElementPicker,
-    UnquarantineHook {
-        hook_id: String,
-    },
+    ResetQuarantine,
     CloseDrawer,
 }
 
@@ -111,7 +108,6 @@ pub struct SafeModeDrawer {
     pub themes: Vec<DrawerThemeEntry>,
     pub quick_css: String,
     pub quick_css_auto_apply: bool,
-    pub quick_css_error: Option<String>,
     pub wallpaper_opacity: f32,
     pub wallpaper_blur_px: f32,
     pub diagnostics: DiagnosticsSnapshot,
@@ -136,7 +132,6 @@ impl SafeModeDrawer {
             themes: Vec::new(),
             quick_css: String::new(),
             quick_css_auto_apply: true,
-            quick_css_error: None,
             wallpaper_opacity: 0.35,
             wallpaper_blur_px: 0.0,
             diagnostics: DiagnosticsSnapshot::default(),
@@ -228,9 +223,7 @@ impl SafeModeDrawer {
                 match self.active_tab {
                     DrawerTab::Plugins => self.render_plugins_tab(ui, muted, warning, &mut commands),
                     DrawerTab::Themes => self.render_themes_tab(ui, muted, danger, &mut commands),
-                    DrawerTab::QuickCss => {
-                        self.render_quickcss_tab(ui, muted, danger, &mut commands)
-                    }
+                    DrawerTab::QuickCss => self.render_quickcss_tab(ui, muted, &mut commands),
                     DrawerTab::Diagnostics => {
                         self.render_diagnostics_tab(ui, muted, positive, warning, danger, &mut commands)
                     }
@@ -390,7 +383,6 @@ impl SafeModeDrawer {
         &mut self,
         ui: &mut egui::Ui,
         muted: Color32,
-        danger: Color32,
         commands: &mut Vec<DrawerCommand>,
     ) {
         ui.horizontal(|ui| {
@@ -400,22 +392,13 @@ impl SafeModeDrawer {
                 });
             }
             ui.checkbox(&mut self.quick_css_auto_apply, "Live reload");
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Open WebView2 Studio").clicked() {
-                    commands.push(DrawerCommand::OpenWebViewStudio);
-                }
-            });
         });
 
-        if let Some(err) = &self.quick_css_error {
-            ui.label(RichText::new(err).small().color(danger));
-        } else {
-            ui.label(
-                RichText::new("Write SunriseSS rules (#id, [id^=\"message-row-\"], view(...), leyline(...))")
-                    .small()
-                    .color(muted),
-            );
-        }
+        ui.label(
+            RichText::new("Write SunriseSS rules (#id, [id^=\"message-row-\"], view(...), leyline(...))")
+                .small()
+                .color(muted),
+        );
 
         let edit = TextEdit::multiline(&mut self.quick_css)
             .code_editor()
@@ -483,14 +466,10 @@ impl SafeModeDrawer {
                     ui.label(RichText::new("None").small().color(positive));
                 } else {
                     for hook in &self.diagnostics.quarantined_hooks {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(hook).color(danger));
-                            if ui.small_button("Unquarantine").clicked() {
-                                commands.push(DrawerCommand::UnquarantineHook {
-                                    hook_id: hook.clone(),
-                                });
-                            }
-                        });
+                        ui.label(RichText::new(hook).color(danger));
+                    }
+                    if ui.small_button("Turn on at next start").clicked() {
+                        commands.push(DrawerCommand::ResetQuarantine);
                     }
                 }
             });

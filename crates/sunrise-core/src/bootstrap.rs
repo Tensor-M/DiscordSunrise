@@ -11,8 +11,8 @@ use sunrise_abi::{
     BootPhase, BootStage, LayerOrder, LocatorTable, NoticeLevel, NoticeRequest, OFF_MANA_CHECKBOX_DESC_SIZE,
     OFF_MANA_RADIO_DESC_SIZE, OFF_MANA_SWITCH_DESC_SIZE, OFF_STYLE_SIZE, RVA_ANY_ELEMENT_DROP,
     RVA_DIV_SET_ID_STR, RVA_DIV_SET_TEXT, RVA_GPUI_SVG_INTO_ANY, RVA_GPUI_IMAGE_INTO_ANY, RVA_MANA_SCALE_FADE,
-    RVA_GPUI_IMAGE_NEW, RVA_GPUI_SVG_NEW, RVA_LEY_PROGRESS_BAR, RVA_LEY_SPINNER, RVA_LEY_TOOLTIP,
-    RVA_MANA_CHECKBOX, RVA_MANA_ICON, RVA_MANA_ICON_INTO_ANY, RVA_MANA_RADIO, RVA_MANA_SWITCH,
+    RVA_GPUI_IMAGE_NEW, RVA_GPUI_SVG_NEW,
+    RVA_MANA_CHECKBOX, RVA_MANA_ICON_INTO_ANY, RVA_MANA_RADIO, RVA_MANA_SWITCH,
     RVA_MANA_TEXT, RVA_SHARED_STRING_INTO_ANY, SunriseCaps, is_sandbox_isolated,
     OFF_INTERACTIVITY_HITBOX, PluginNotifier, RVA_DIV_SET_LABEL, RVA_DIV_SET_TOOLTIP,
 };
@@ -56,12 +56,6 @@ pub struct LiveCoreRuntime {
     pub hooks: ActiveHooksBundle,
     pub session: Option<Arc<SunriseCoreSession>>,
     pub qa_pipe: Option<QaPipeServer>,
-}
-
-pub fn active_session() -> Option<Arc<SunriseCoreSession>> {
-    ACTIVE_STATE
-        .get()
-        .and_then(|cell| cell.lock().as_ref().and_then(|st| st.session.clone()))
 }
 
 #[unsafe(no_mangle)]
@@ -368,10 +362,6 @@ fn run_entrypoint_bootstrap() {
         );
     }
 
-    let enable_proxy = std::env::var("SUNRISE_ENABLE_LOOPBACK_PROXY")
-        .map(|v| v == "1")
-        .unwrap_or(false);
-
     // For trying out plugins that are not on GitHub yet.
     let local_catalog = std::env::var_os("SUNRISE_MARKETPLACE_DIR")
         .filter(|dir| !dir.is_empty())
@@ -392,11 +382,8 @@ fn run_entrypoint_bootstrap() {
         external_fetch: None,
         web_requests: true,
         rpc: None,
-        enable_loopback_proxy: enable_proxy,
-        upstream_override: None,
         sandbox_mode: isolated,
         telemetry_blocker_enabled: telemetry_enabled,
-        live_gateway_replay: true,
         boot_stage: stage,
         build_version,
         js: JsHostConfig::default(),
@@ -486,9 +473,7 @@ fn run_entrypoint_bootstrap() {
         gateway_fallback = hooks.gateway_fallback.is_some(),
         gateway_login = hooks.gateway_login_detours.len(),
         cached_servers = hooks.cached_server_detours.len(),
-        http_polls = hooks.http_polls.is_some(),
         http_typing_poll = hooks.http_typing_poll.is_some(),
-        action_registrar = hooks.action_registrar.is_some(),
         telemetry_hooks = hooks
             .telemetry_guard
             .as_ref()
@@ -739,7 +724,7 @@ pub fn resolve_sunrise_data_dir() -> PathBuf {
     std::env::temp_dir().join("DiscordSunrise")
 }
 
-fn resolve_launcher_exe() -> Option<PathBuf> {
+pub(crate) fn resolve_launcher_exe() -> Option<PathBuf> {
     if let Some(env_path) = std::env::var_os("SUNRISE_LAUNCHER_EXE").filter(|s| !s.is_empty()) {
         let p = PathBuf::from(env_path);
         if p.is_file() {
@@ -901,14 +886,6 @@ fn resolve_tier_a_component_fns(
         switch_desc_size: locators.offset(OFF_MANA_SWITCH_DESC_SIZE).unwrap_or(0x30),
         checkbox_desc_size: locators.offset(OFF_MANA_CHECKBOX_DESC_SIZE).unwrap_or(0x30),
         radio_desc_size: locators.offset(OFF_MANA_RADIO_DESC_SIZE).unwrap_or(0x58),
-        progress_bar_present: component_caps.contains(SunriseCaps::LEY_PROGRESS_BAR)
-            && locators.rva(RVA_LEY_PROGRESS_BAR).is_some(),
-        spinner_present: component_caps.contains(SunriseCaps::LEY_SPINNER)
-            && locators.rva(RVA_LEY_SPINNER).is_some(),
-        tooltip_present: component_caps.contains(SunriseCaps::LEY_TOOLTIP)
-            && locators.rva(RVA_LEY_TOOLTIP).is_some(),
-        mana_icon_present: component_caps.contains(SunriseCaps::MANA_ICON)
-            && locators.rva(RVA_MANA_ICON).is_some(),
     }
 }
 

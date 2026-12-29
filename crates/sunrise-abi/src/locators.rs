@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 
 use crate::caps::SunriseCaps;
 
-pub const LOCATOR_SCHEMA_VERSION: u32 = 37;
+pub const LOCATOR_SCHEMA_VERSION: u32 = 39;
 
 pub const RVA_TRACKING_ALLOC: &str = "tracking_alloc";
 pub const RVA_TRACKING_DEALLOC: &str = "tracking_dealloc";
@@ -17,26 +17,16 @@ pub const RVA_CACHED_STICKERS: &str = "cached_stickers";
 pub const RVA_CACHED_CHANNEL: &str = "cached_channel";
 pub const RVA_GATEWAY_LOOKUP: &str = "gateway_lookup";
 pub const RVA_GATEWAY_REGISTRY_BUILDER: &str = "gateway_registry_builder";
-pub const GLOBAL_GATEWAY_HASHMAP: &str = "gateway_hashmap";
 
-pub const RVA_HTTP_CLIENT_POLL: &str = "http_client_poll";
-pub const RVA_HTTP_RESPONSE_POLL: &str = "http_response_poll";
 
 pub const RVA_TAFFY_NODE_STYLE: &str = "taffy_node_style";
 pub const RVA_TAFFY_COMPUTE_CHILD_LAYOUT: &str = "taffy_compute_child_layout";
-pub const RVA_TAFFY_MARK_DIRTY: &str = "taffy_mark_dirty";
-pub const RVA_TAFFY_CACHE_STORE: &str = "taffy_cache_store";
 
 pub const RVA_ELEM_ID_PUSH: &str = "elem_id_push";
-pub const RVA_ELEM_ID_AS_SLICE: &str = "elem_id_as_slice";
 pub const RVA_ELEM_ID_GUARD_DROP: &str = "elem_id_guard_drop";
-pub const OFF_WINDOW_ELEM_ID_STACK: &str = "window_elem_id_stack";
-pub const OFF_WINDOW_ELEM_HASH_STACK: &str = "window_elem_hash_stack";
-pub const OFF_WINDOW_LAYOUT_FRAME_STACK: &str = "window_layout_frame_stack";
 
 pub const RVA_GPUI_DIV_NEW: &str = "gpui_div_new";
 pub const RVA_GPUI_DIV_INTO_ANY: &str = "gpui_div_into_any";
-pub const RVA_GPUI_DIV_REQUEST_LAYOUT: &str = "gpui_div_request_layout";
 pub const RVA_GPUI_STYLE_DEFAULT: &str = "gpui_style_default";
 pub const RVA_GPUI_STYLE_DEBUG_FMT: &str = "gpui_style_debug_fmt";
 pub const RVA_GPUI_APP_REFRESH_WINDOWS: &str = "gpui_app_refresh_windows";
@@ -51,26 +41,17 @@ pub const RVA_MANA_PALETTE_POOL_80: &str = "mana_palette_pool_80";
 pub const RVA_MANA_PALETTE_POOL_64: &str = "mana_palette_pool_64";
 pub const RVA_MANA_THEME_UPDATE: &str = "mana_theme_update";
 
-pub const RVA_DISCORD_CACHED_VIEWS_A: &str = "discord_cached_views_a";
-pub const RVA_DISCORD_CACHED_VIEWS_B: &str = "discord_cached_views_b";
-pub const RVA_DISCORD_DAMAGE_DIFF: &str = "discord_damage_diff";
-pub const RVA_DISCORD_BOUNDS_TREE: &str = "discord_bounds_tree";
-pub const RVA_A11Y_TREE_SNAPSHOT: &str = "a11y_tree_snapshot";
 
 pub const RVA_LEYLINE_MENU_COPY: &str = "leyline_menu_copy";
 pub const RVA_LEYLINE_TEXT_INPUT_COPY: &str = "leyline_text_input_copy";
 pub const RVA_SETTINGS_SIDEBAR: &str = "settings_sidebar";
 pub const RVA_SETTINGS_SIDEBAR_COMMIT: &str = "settings_sidebar_commit";
 pub const RVA_SETTINGS_SIDEBAR_GROW: &str = "settings_sidebar_grow";
-pub const GLOBAL_ACTION_LIST_HEAD: &str = "action_list_head";
 pub const GLOBAL_VOLUME_SLIDERS: &str = "volume_sliders_slot";
 pub const GLOBAL_NAME_LINE: &str = "name_line";
 pub const GLOBAL_NAME_LINE_OTHER: &str = "name_line_other";
 pub const GLOBAL_PERSON_PICTURE: &str = "person_picture";
 
-pub const RVA_DCOMP_SDR_SWAPCHAIN: &str = "dcomp_sdr_swapchain";
-pub const RVA_DCOMP_HDR_SWAPCHAIN: &str = "dcomp_hdr_swapchain";
-pub const RVA_DWRITE_INIT: &str = "dwrite_init";
 
 pub const RVA_ASSET_SOURCE_LOAD: &str = "asset_source_load";
 pub const RVA_US_RENDER_NAV_ITEM: &str = "us_render_nav_item";
@@ -81,20 +62,10 @@ pub const RVA_US_PANE_DISPATCH: &str = "us_pane_dispatch";
 pub const RVA_US_CONTENT: &str = "us_content";
 pub const RVA_US_CONTENT_HDR: &str = "us_content_hdr";
 pub const RVA_US_FRAME: &str = "us_frame";
-pub const RVA_SETTINGS_ROW_BUILD: &str = "settings_row_build";
 pub const RVA_SETTINGS_ROW_WRAP: &str = "settings_row_wrap";
-pub const RVA_SETTINGS_PAGE_TITLE: &str = "settings_page_title";
-pub const RVA_SETTINGS_PAGE_DESC: &str = "settings_page_desc";
-pub const RVA_SETTINGS_PAGE_SECTION: &str = "settings_page_section";
 pub const RVA_SETTINGS_SECTION_APPEND: &str = "settings_section_append";
-pub const RVA_SETTINGS_BTN_A: &str = "settings_btn_a";
-pub const RVA_SETTINGS_BTN_B: &str = "settings_btn_b";
-pub const RVA_NATIVE_BADGE_A: &str = "native_badge_a";
-pub const RVA_NATIVE_BADGE_B: &str = "native_badge_b";
 pub const RVA_NODE_V_FLEX: &str = "node_v_flex";
-pub const RVA_NODE_H_FLEX: &str = "node_h_flex";
 pub const RVA_NODE_SET_ID: &str = "node_set_id";
-pub const RVA_NODE_PUSH_ANY: &str = "node_push_any";
 pub const RVA_ANY_DIV_REQUEST_LAYOUT: &str = "any_div_request_layout";
 pub const RVA_ANY_DIV_PREPAINT: &str = "any_div_prepaint";
 pub const RVA_ANY_STATEFUL_DIV_PAINT: &str = "any_stateful_div_paint";
@@ -106,7 +77,6 @@ pub const RVA_MANA_SWITCH: &str = "mana_switch";
 pub const RVA_MANA_TEXT: &str = "mana_text";
 pub const RVA_MANA_ICON_INTO_ANY: &str = "mana_icon_into_any";
 pub const RVA_COMPOSER_APPS: &str = "composer_apps";
-pub const RVA_COMPOSER_STICKER: &str = "composer_sticker";
 pub const RVA_COMPOSER_GIFT_MOUNT_RENDER: &str = "composer_gift_mount_render";
 pub const RVA_HTTP_TYPING_POLL: &str = "http_typing_poll";
 pub const RVA_TEXT_STYLE_DEBUG_FMT: &str = "text_style_debug_fmt";
@@ -118,10 +88,6 @@ pub const RVA_DIV_SET_LABEL: &str = "div_set_label";
 pub const RVA_DIV_SET_TOOLTIP: &str = "div_set_tooltip";
 pub const RVA_MANA_CHECKBOX: &str = "mana_checkbox";
 pub const RVA_MANA_RADIO: &str = "mana_radio";
-pub const RVA_LEY_PROGRESS_BAR: &str = "ley_progress_bar";
-pub const RVA_LEY_SPINNER: &str = "ley_spinner";
-pub const RVA_LEY_TOOLTIP: &str = "ley_tooltip";
-pub const RVA_MANA_ICON: &str = "mana_icon";
 pub const RVA_TOAST_NEW: &str = "toast_new";
 pub const RVA_TOAST_SHOW_FOR: &str = "toast_show_for";
 pub const RVA_TITLE_BAR: &str = "title_bar";
@@ -234,13 +200,9 @@ pub const RVA_VOLUME_MAX_FILL: &str = "volume_max_fill";
 pub const RVA_ZOOMED_SIZE: &str = "zoomed_size";
 
 pub const OFF_STYLE_SIZE: &str = "style_size";
-pub const OFF_INTERACTIVITY_STYLE_PTR: &str = "interactivity_style_ptr";
-pub const OFF_INTERACTIVITY_ELEMENT_ID: &str = "interactivity_element_id";
 pub const OFF_INTERACTIVITY_HITBOX: &str = "interactivity_hitbox";
 pub const OFF_INTERACTIVITY_SCROLL_OFFSET: &str = "interactivity_scroll_offset";
 pub const OFF_INTERACTIVITY_CONTENT_SIZE: &str = "interactivity_content_size";
-pub const OFF_DRAWABLE_DIV_INNER: &str = "drawable_div_inner";
-pub const OFF_DRAWABLE_DIV_INTERACTIVITY: &str = "drawable_div_interactivity";
 pub const OFF_WINDOW_INVALIDATOR: &str = "window_invalidator";
 pub const OFF_INVALIDATOR_DIRTY: &str = "invalidator_dirty";
 pub const OFF_APP_WINDOWS: &str = "app_windows";
@@ -300,8 +262,6 @@ pub const OFF_MANA_PALETTE_SIZE: &str = "mana_palette_size";
 pub const OFF_MANA_SWITCH_DESC_SIZE: &str = "mana_switch_desc_size";
 pub const OFF_MANA_CHECKBOX_DESC_SIZE: &str = "mana_checkbox_desc_size";
 pub const OFF_MANA_RADIO_DESC_SIZE: &str = "mana_radio_desc_size";
-pub const OFF_LEY_PROGRESS_BAR_DESC_SIZE: &str = "ley_progress_bar_desc_size";
-pub const OFF_LEY_SPINNER_DESC_SIZE: &str = "ley_spinner_desc_size";
 
 pub const CANONICAL_RVA_KEYS: &[&str] = &[
     RVA_TRACKING_ALLOC,
@@ -314,18 +274,12 @@ pub const CANONICAL_RVA_KEYS: &[&str] = &[
     RVA_CACHED_CHANNEL,
     RVA_GATEWAY_LOOKUP,
     RVA_GATEWAY_REGISTRY_BUILDER,
-    RVA_HTTP_CLIENT_POLL,
-    RVA_HTTP_RESPONSE_POLL,
     RVA_TAFFY_NODE_STYLE,
     RVA_TAFFY_COMPUTE_CHILD_LAYOUT,
-    RVA_TAFFY_MARK_DIRTY,
-    RVA_TAFFY_CACHE_STORE,
     RVA_ELEM_ID_PUSH,
-    RVA_ELEM_ID_AS_SLICE,
     RVA_ELEM_ID_GUARD_DROP,
     RVA_GPUI_DIV_NEW,
     RVA_GPUI_DIV_INTO_ANY,
-    RVA_GPUI_DIV_REQUEST_LAYOUT,
     RVA_GPUI_STYLE_DEFAULT,
     RVA_GPUI_STYLE_DEBUG_FMT,
     RVA_GPUI_APP_REFRESH_WINDOWS,
@@ -335,19 +289,11 @@ pub const CANONICAL_RVA_KEYS: &[&str] = &[
     RVA_MANA_PALETTE_POOL_80,
     RVA_MANA_PALETTE_POOL_64,
     RVA_MANA_THEME_UPDATE,
-    RVA_DISCORD_CACHED_VIEWS_A,
-    RVA_DISCORD_CACHED_VIEWS_B,
-    RVA_DISCORD_DAMAGE_DIFF,
-    RVA_DISCORD_BOUNDS_TREE,
-    RVA_A11Y_TREE_SNAPSHOT,
     RVA_LEYLINE_MENU_COPY,
     RVA_LEYLINE_TEXT_INPUT_COPY,
     RVA_SETTINGS_SIDEBAR,
     RVA_SETTINGS_SIDEBAR_COMMIT,
     RVA_SETTINGS_SIDEBAR_GROW,
-    RVA_DCOMP_SDR_SWAPCHAIN,
-    RVA_DCOMP_HDR_SWAPCHAIN,
-    RVA_DWRITE_INIT,
     RVA_ASSET_SOURCE_LOAD,
     RVA_US_RENDER_NAV_ITEM,
     RVA_US_SIDEBAR_ROW_WRAP,
@@ -357,20 +303,10 @@ pub const CANONICAL_RVA_KEYS: &[&str] = &[
     RVA_US_CONTENT,
     RVA_US_CONTENT_HDR,
     RVA_US_FRAME,
-    RVA_SETTINGS_ROW_BUILD,
     RVA_SETTINGS_ROW_WRAP,
-    RVA_SETTINGS_PAGE_TITLE,
-    RVA_SETTINGS_PAGE_DESC,
-    RVA_SETTINGS_PAGE_SECTION,
     RVA_SETTINGS_SECTION_APPEND,
-    RVA_SETTINGS_BTN_A,
-    RVA_SETTINGS_BTN_B,
-    RVA_NATIVE_BADGE_A,
-    RVA_NATIVE_BADGE_B,
     RVA_NODE_V_FLEX,
-    RVA_NODE_H_FLEX,
     RVA_NODE_SET_ID,
-    RVA_NODE_PUSH_ANY,
     RVA_ANY_DIV_REQUEST_LAYOUT,
     RVA_ANY_DIV_PREPAINT,
     RVA_ANY_STATEFUL_DIV_PAINT,
@@ -382,7 +318,6 @@ pub const CANONICAL_RVA_KEYS: &[&str] = &[
     RVA_MANA_TEXT,
     RVA_MANA_ICON_INTO_ANY,
     RVA_COMPOSER_APPS,
-    RVA_COMPOSER_STICKER,
     RVA_COMPOSER_GIFT_MOUNT_RENDER,
     RVA_HTTP_TYPING_POLL,
     RVA_TEXT_STYLE_DEBUG_FMT,
@@ -394,10 +329,6 @@ pub const CANONICAL_RVA_KEYS: &[&str] = &[
     RVA_DIV_SET_TOOLTIP,
     RVA_MANA_CHECKBOX,
     RVA_MANA_RADIO,
-    RVA_LEY_PROGRESS_BAR,
-    RVA_LEY_SPINNER,
-    RVA_LEY_TOOLTIP,
-    RVA_MANA_ICON,
     RVA_TOAST_NEW,
     RVA_TOAST_SHOW_FOR,
     RVA_TITLE_BAR,
@@ -512,8 +443,6 @@ pub const CANONICAL_RVA_KEYS: &[&str] = &[
 
 pub const CANONICAL_GLOBAL_KEYS: &[&str] = &[
     GLOBAL_TRACKING_LIVE_BYTES,
-    GLOBAL_GATEWAY_HASHMAP,
-    GLOBAL_ACTION_LIST_HEAD,
     GLOBAL_VOLUME_SLIDERS,
     GLOBAL_NAME_LINE,
     GLOBAL_NAME_LINE_OTHER,
@@ -521,20 +450,13 @@ pub const CANONICAL_GLOBAL_KEYS: &[&str] = &[
 ];
 
 pub const CANONICAL_OFFSET_KEYS: &[&str] = &[
-    OFF_WINDOW_ELEM_ID_STACK,
-    OFF_WINDOW_ELEM_HASH_STACK,
-    OFF_WINDOW_LAYOUT_FRAME_STACK,
     OFF_DIV_SIZE,
     OFF_INTERACTIVITY_SIZE,
     OFF_DIV_CHILDREN,
     OFF_STYLE_SIZE,
-    OFF_INTERACTIVITY_STYLE_PTR,
-    OFF_INTERACTIVITY_ELEMENT_ID,
     OFF_INTERACTIVITY_HITBOX,
     OFF_INTERACTIVITY_SCROLL_OFFSET,
     OFF_INTERACTIVITY_CONTENT_SIZE,
-    OFF_DRAWABLE_DIV_INNER,
-    OFF_DRAWABLE_DIV_INTERACTIVITY,
     OFF_WINDOW_INVALIDATOR,
     OFF_INVALIDATOR_DIRTY,
     OFF_APP_WINDOWS,
@@ -594,8 +516,6 @@ pub const CANONICAL_OFFSET_KEYS: &[&str] = &[
     OFF_MANA_SWITCH_DESC_SIZE,
     OFF_MANA_CHECKBOX_DESC_SIZE,
     OFF_MANA_RADIO_DESC_SIZE,
-    OFF_LEY_PROGRESS_BAR_DESC_SIZE,
-    OFF_LEY_SPINNER_DESC_SIZE,
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -745,8 +665,9 @@ impl LocatorTable {
         }
     }
 
-    pub fn unquarantine(&mut self, hook_id: &str) {
-        self.quarantined_hooks.retain(|h| h != hook_id);
+    pub fn crashed_hooks(&self) -> Vec<String> {
+        let crashed = self.quarantined_hooks.iter();
+        crashed.filter(|hook| !self.hook_problems.contains_key(*hook)).cloned().collect()
     }
 
     pub fn missing_rvas(&self) -> Vec<&'static str> {

@@ -45,7 +45,7 @@ bytemuck = { version = "1", features = ["derive"] }
 
 memmap2 = "0.9"
 memchr = "2"
-iced-x86 = { version = "1.21", features = ["std", "decoder", "encoder", "block_encoder", "instr_info", "intel", "fast_fmt", "op_code_info"] }
+iced-x86 = { version = "1.21", features = ["std", "decoder", "encoder", "block_encoder", "instr_info"] }
 blake3 = "1"
 ed25519-dalek = { version = "2.2", default-features = false, features = ["std", "alloc", "fast"] }
 sha2 = "0.10"
@@ -59,6 +59,7 @@ clap = { version = "4", features = ["derive"] }
 tempfile = "3"
 
 windows = { version = "0.58", features = [
+    "implement",
     "Foundation_Collections",
     "Media_Control",
     "Storage_Streams",
@@ -71,34 +72,26 @@ windows = { version = "0.58", features = [
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
-    "Win32_Graphics_Imaging",
     "Win32_Media_Audio",
     "Win32_Security",
     "Win32_Security_Cryptography",
-    "Win32_Security_Credentials",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_Diagnostics_Debug",
     "Win32_System_Diagnostics_ToolHelp",
-    "Win32_System_Environment",
     "Win32_System_IO",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
-    "Win32_System_Ole",
     "Win32_System_Pipes",
-    "Win32_System_ProcessStatus",
     "Win32_System_Registry",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
-    "Win32_System_WindowsProgramming",
-    "Win32_UI_Accessibility",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
 windows-core = "0.58"
-webview2-com = "0.33"
 winresource = "0.1"
 
 gpui = { version = "0.3", default-features = false, features = ["windows-manifest"] }
@@ -126,9 +119,7 @@ rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 rustls-pki-types = "1"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
-tokio-tungstenite = { version = "0.26", default-features = false, features = ["connect", "handshake", "stream"] }
 webpki-roots = "0.26"
-flate2 = "1"
 zstd = "0.14"
 redb = "2.6"
 

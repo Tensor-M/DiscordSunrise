@@ -1,6 +1,6 @@
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use parking_lot::Mutex;
 use windows::Win32::Foundation::{BOOL, ERROR_ACCESS_DENIED, FALSE, SetLastError};
@@ -494,165 +494,12 @@ impl ProcessLaunchHook {
         }
         Ok(Self { hooks })
     }
-
-    pub fn installed_count(&self) -> usize {
-        self.hooks.len()
-    }
 }
 
 impl Drop for ProcessLaunchHook {
     fn drop(&mut self) {
         self.hooks.rollback();
         ORIG_CREATE_PROCESS_W.store(0, Ordering::Release);
-    }
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-pub struct ActionDescriptor {
-    pub name_ptr: *const u8,
-    pub name_len: usize,
-    pub builder_ptr: usize,
-    pub type_id_or_vtable: usize,
-    pub aliases_ptr: *const u8,
-    pub aliases_len: usize,
-}
-
-const _: () = assert!(std::mem::size_of::<ActionDescriptor>() == 48);
-
-pub type ActionCtorFn = unsafe extern "C" fn() -> ActionDescriptor;
-
-#[repr(C)]
-pub struct ActionListNode {
-    pub ctor_slot: *const ActionCtorFn,
-    pub reserved: usize,
-    pub next: AtomicPtr<ActionListNode>,
-}
-
-const _: () = assert!(std::mem::offset_of!(ActionListNode, ctor_slot) == 0);
-const _: () = assert!(std::mem::offset_of!(ActionListNode, next) == 16);
-
-impl ActionListNode {
-    pub const fn new(ctor_slot: *const ActionCtorFn) -> Self {
-        Self {
-            ctor_slot,
-            reserved: 0,
-            next: AtomicPtr::new(std::ptr::null_mut()),
-        }
-    }
-}
-
-pub unsafe fn prepend_action_node(
-    head_slot: *mut *mut ActionListNode,
-    node: *mut ActionListNode,
-) -> Result<(), HooksError> {
-    if head_slot.is_null() || node.is_null() {
-        return Err(HooksError::Gateway(
-            "action list head or node is null".to_owned(),
-        ));
-    }
-    if !head_slot.is_aligned() || !node.is_aligned() {
-        return Err(HooksError::Gateway(
-            "action list head or node is misaligned".to_owned(),
-        ));
-    }
-    let head_atomic = unsafe { &*(head_slot as *const AtomicPtr<ActionListNode>) };
-    loop {
-        let current = head_atomic.load(Ordering::Acquire);
-        unsafe {
-            (*node).next.store(current, Ordering::Release);
-        }
-        if head_atomic
-            .compare_exchange_weak(current, node, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            return Ok(());
-        }
-    }
-}
-
-pub unsafe fn walk_action_list(head_slot: *const *mut ActionListNode) -> Vec<ActionDescriptor> {
-    let mut out = Vec::new();
-    if head_slot.is_null() || !head_slot.is_aligned() {
-        return out;
-    }
-    let mut cur = unsafe { (&*(head_slot as *const AtomicPtr<ActionListNode>)).load(Ordering::Acquire) };
-    let mut guard = 0usize;
-    while !cur.is_null() && cur.is_aligned() && guard < 16_384 {
-        let ctor_slot = unsafe { (*cur).ctor_slot };
-        if !ctor_slot.is_null() && ctor_slot.is_aligned() {
-            let ctor = unsafe { *(ctor_slot as *const Option<ActionCtorFn>) };
-            if let Some(ctor) = ctor {
-                let desc = unsafe { ctor() };
-                out.push(desc);
-            }
-        }
-        cur = unsafe { (*cur).next.load(Ordering::Acquire) };
-        guard += 1;
-    }
-    out
-}
-
-pub struct ActionListRegistrar {
-    head_slot: *mut *mut ActionListNode,
-    pinned_nodes: Mutex<Vec<(*mut ActionListNode, *mut ActionCtorFn)>>,
-}
-
-unsafe impl Send for ActionListRegistrar {}
-unsafe impl Sync for ActionListRegistrar {}
-
-impl ActionListRegistrar {
-    pub unsafe fn from_resolved(module_base: usize, action_list_head_rva: u64) -> Result<Self, HooksError> {
-        if module_base == 0 || action_list_head_rva == 0 {
-            return Err(HooksError::Gateway(
-                "invalid action_list_head address".to_owned(),
-            ));
-        }
-        let head_addr = usize::try_from(action_list_head_rva)
-            .ok()
-            .and_then(|rva| module_base.checked_add(rva))
-            .ok_or_else(|| {
-                HooksError::Gateway("action_list_head_rva address overflow".to_owned())
-            })?;
-        let head_slot = head_addr as *mut *mut ActionListNode;
-        unsafe { Self::from_raw_head(head_slot) }
-    }
-
-    pub unsafe fn from_raw_head(head_slot: *mut *mut ActionListNode) -> Result<Self, HooksError> {
-        if head_slot.is_null() {
-            return Err(HooksError::Gateway("head_slot is null".to_owned()));
-        }
-        if !head_slot.is_aligned() {
-            return Err(HooksError::Gateway(format!(
-                "head_slot is not aligned to {} bytes: {:p}",
-                std::mem::align_of::<*mut ActionListNode>(),
-                head_slot
-            )));
-        }
-        Ok(Self {
-            head_slot,
-            pinned_nodes: Mutex::new(Vec::new()),
-        })
-    }
-
-    pub fn register_action(&self, ctor: ActionCtorFn) -> Result<(), HooksError> {
-        let probe = unsafe { ctor() };
-        if probe.name_ptr.is_null() || probe.name_len == 0 || probe.builder_ptr == 0 {
-            return Err(HooksError::Gateway(
-                "refusing to prepend action node without valid name and builder".to_owned(),
-            ));
-        }
-        let ctor_box = Box::into_raw(Box::new(ctor));
-        let node_box = Box::into_raw(Box::new(ActionListNode::new(ctor_box)));
-        unsafe {
-            prepend_action_node(self.head_slot, node_box)?;
-        }
-        self.pinned_nodes.lock().push((node_box, ctor_box));
-        Ok(())
-    }
-
-    pub fn registered_count(&self) -> usize {
-        self.pinned_nodes.lock().len()
     }
 }
 

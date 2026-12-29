@@ -12,7 +12,6 @@ use parking_lot::{Mutex, RwLock};
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use sunrise_abi::{
     ActionKeybindRegistry, BridgeError, ChannelRecord, ChatbarButtonSpec, CommandDef,
     CompiledStylesheet, ContextMenuItemSpec, EndpointRuleSpec, ExprValue, GatewayEvent,
@@ -53,7 +52,7 @@ use sunrise_gpui::splicer::{ContextMenuItem as GpuiContextMenuItem, PhoenixHostO
 use sunrise_gpui::title_bar_buttons;
 use sunrise_hooks::cached_servers::CachedRow;
 use sunrise_hooks::{
-    ActionCtorFn, ActionListRegistrar, SyntheticReplayQueue, clear_plugin_endpoint_rules,
+    SyntheticReplayQueue, clear_plugin_endpoint_rules,
     remove_endpoint_rule, upsert_endpoint_rule,
 };
 use sunrise_runtime::{FastMetaLookup, FastMetaStore, IpcRpcClient, parse_expr_value_json};
@@ -184,7 +183,6 @@ pub struct SunriseBridgeConfig {
     pub rest_transport: Option<Arc<dyn RestTransport>>,
     pub rpc: Option<Arc<IpcRpcClient>>,
     pub http_runtime: Option<tokio::runtime::Handle>,
-    pub live_gateway_replay: bool,
     pub telemetry_blocker_enabled: bool,
 }
 
@@ -200,7 +198,6 @@ impl SunriseBridgeConfig {
             rest_transport: None,
             rpc: None,
             http_runtime: None,
-            live_gateway_replay: false,
             telemetry_blocker_enabled: true,
         }
     }
@@ -224,8 +221,6 @@ pub struct SunriseHostBridge {
     rest_client: Arc<TokenBlindRestClient>,
     gateway_pipeline: Arc<GatewayPipeline>,
     synthetic_replay_queue: SyntheticReplayQueue,
-    live_gateway_replay: AtomicBool,
-    action_registrar: RwLock<Option<Arc<ActionListRegistrar>>>,
     keybinds: RwLock<Vec<KeybindDef>>,
     commands: RwLock<BTreeMap<String, CommandDef>>,
     rpc: Arc<IpcRpcClient>,
@@ -282,8 +277,6 @@ impl SunriseHostBridge {
             rest_client,
             gateway_pipeline,
             synthetic_replay_queue,
-            live_gateway_replay: AtomicBool::new(config.live_gateway_replay),
-            action_registrar: RwLock::new(None),
             keybinds: RwLock::new(Vec::new()),
             commands: RwLock::new(BTreeMap::new()),
             rpc,
@@ -332,10 +325,6 @@ impl SunriseHostBridge {
         &self.gateway_pipeline
     }
 
-    pub fn synthetic_replay_queue(&self) -> &SyntheticReplayQueue {
-        &self.synthetic_replay_queue
-    }
-
     pub fn rpc(&self) -> &Arc<IpcRpcClient> {
         &self.rpc
     }
@@ -353,23 +342,6 @@ impl SunriseHostBridge {
             }
         }
         *self.runtime_meta.write() = Some(meta);
-    }
-
-    pub fn attach_action_registrar(&self, registrar: Arc<ActionListRegistrar>) {
-        *self.action_registrar.write() = Some(registrar);
-    }
-
-    pub fn register_native_action(&self, ctor: ActionCtorFn) -> Result<(), CoreError> {
-        let guard = self.action_registrar.read();
-        let Some(registrar) = guard.as_ref() else {
-            return Err(CoreError::NotInitialized);
-        };
-        registrar.register_action(ctor)?;
-        Ok(())
-    }
-
-    pub fn set_live_gateway_replay(&self, enabled: bool) {
-        self.live_gateway_replay.store(enabled, Ordering::Release);
     }
 
     pub fn sync_plugin_setting(&self, plugin_id: &str, key: &str, value: serde_json::Value) {
@@ -1446,17 +1418,9 @@ impl MessageBox for SunriseHostBridge {
 
 impl SyntheticGatewayInjector for SunriseHostBridge {
     fn enqueue_synthetic_dispatch(&self, request: SyntheticReplayRequest) -> Result<(), BridgeError> {
-        let live_res = if self.live_gateway_replay.load(Ordering::Acquire) {
-            Some(self.synthetic_replay_queue.enqueue_synthetic_dispatch(request.clone()))
-        } else {
-            let _ = self.synthetic_replay_queue.enqueue_synthetic_dispatch(request.clone());
-            None
-        };
-        self.gateway_pipeline.enqueue_synthetic_dispatch(request)?;
-        if let Some(res) = live_res {
-            res?;
-        }
-        Ok(())
+        serde_json::from_str::<serde_json::Value>(&request.payload_json)
+            .map_err(|err| BridgeError::InvalidArgument(err.to_string()))?;
+        self.synthetic_replay_queue.enqueue_synthetic_dispatch(request)
     }
 }
 

@@ -432,34 +432,6 @@ impl PeImage {
         self.guard_cf.map(|g| g.count).unwrap_or(0)
     }
 
-    pub fn is_guard_cf_target(&self, rva: u32) -> bool {
-        let Some(cfg) = self.guard_cf else {
-            return false;
-        };
-        let Some(table_raw) = self.rva_to_raw(cfg.table_rva) else {
-            return false;
-        };
-        let total = cfg.count.saturating_mul(cfg.entry_stride);
-        let Some(table) = self.mmap.get(table_raw..table_raw.saturating_add(total)) else {
-            return false;
-        };
-        let mut lo = 0usize;
-        let mut hi = cfg.count;
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            let off = mid * cfg.entry_stride;
-            let val = u32::from_le_bytes([table[off], table[off + 1], table[off + 2], table[off + 3]]);
-            if rva < val {
-                hi = mid;
-            } else if rva > val {
-                lo = mid + 1;
-            } else {
-                return true;
-            }
-        }
-        false
-    }
-
     pub fn enumerate_imports(&self) -> Vec<ImportEntry> {
         let mut out = Vec::new();
         let dir = self.data_dirs[1];
@@ -511,14 +483,6 @@ impl PeImage {
             pos += 20;
         }
         out
-    }
-
-    pub fn find_import_iat_rva(&self, dll_name: &str, fn_name: &str) -> Option<u32> {
-        let dll_lower = dll_name.to_ascii_lowercase();
-        self.enumerate_imports()
-            .into_iter()
-            .find(|e| e.dll.eq_ignore_ascii_case(&dll_lower) && e.name == fn_name)
-            .map(|e| e.iat_rva)
     }
 
     pub fn read_cstr_rva(&self, rva: u32) -> Option<String> {

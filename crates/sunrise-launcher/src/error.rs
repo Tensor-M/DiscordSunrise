@@ -44,8 +44,6 @@ pub enum LauncherError {
     InvalidArg(String),
     #[error("update error: {0}")]
     Update(#[from] sunrise_hooks::HooksError),
-    #[error("timed out: {0}")]
-    Timeout(String),
     #[error("failed to close Discord: {0}")]
     CloseDiscord(String),
 }

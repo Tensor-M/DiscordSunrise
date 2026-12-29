@@ -20,8 +20,6 @@ pub enum GpuiError {
     InvalidStyleMap(String),
     #[error("allocator unavailable: {0}")]
     AllocatorUnavailable(String),
-    #[error("webview2 error: {0}")]
-    WebView2(String),
     #[error("clipboard error: {0}")]
     Clipboard(String),
     #[error("slot error: {0}")]

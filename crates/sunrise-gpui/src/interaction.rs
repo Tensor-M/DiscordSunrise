@@ -109,16 +109,6 @@ impl TextInputBuffer {
         true
     }
 
-    pub fn insert_str(&mut self, s: &str) -> bool {
-        let mut changed = false;
-        for ch in s.chars() {
-            if self.insert_char(ch) {
-                changed = true;
-            }
-        }
-        changed
-    }
-
     pub fn backspace(&mut self) -> bool {
         self.clamp_cursor();
         if self.cursor_byte == 0 {
@@ -189,14 +179,6 @@ impl Default for ScrollContainerState {
 }
 
 impl ScrollContainerState {
-    pub fn apply_wheel(&mut self, delta_px: f32) -> bool {
-        let max_scroll = (self.content_h - self.viewport_h).max(0.0);
-        let prev = self.offset_y;
-        self.offset_y = (self.offset_y - delta_px).clamp(0.0, max_scroll);
-        self.velocity_y = -delta_px * 4.0;
-        (self.offset_y - prev).abs() > 0.1
-    }
-
     pub fn step(&mut self, dt_secs: f32) -> bool {
         if self.velocity_y.abs() < 0.5 {
             self.velocity_y = 0.0;
@@ -759,10 +741,6 @@ pub fn set_focused_input_key(key: Option<&str>) {
     crate::animations::request_animation_frame_pace();
 }
 
-pub fn text_input_value(key: &str) -> Option<String> {
-    store().read().inputs.get(key).map(|b| b.value.clone())
-}
-
 /// The text being edited in `key` and the byte offset of the caret, while it has the focus.
 pub fn text_input_caret(key: &str) -> Option<(String, usize)> {
     let guard = store().read();
@@ -776,15 +754,6 @@ pub fn text_input_caret(key: &str) -> Option<(String, usize)> {
         }
         (buf.value.clone(), caret)
     })
-}
-
-pub fn set_text_input_value(key: &str, value: impl Into<String>) {
-    let mut guard = store().write();
-    let val = value.into();
-    let len = val.len();
-    let entry = guard.inputs.entry(key.to_owned()).or_default();
-    entry.value = val;
-    entry.cursor_byte = len;
 }
 
 pub fn handle_focused_input_char(codepoint: u32) -> bool {
@@ -1127,22 +1096,4 @@ pub fn dispatch_registered_click_at(
         return true;
     }
     dispatch_registered_target(element_id, Some(measured_rect))
-}
-
-pub fn update_scroll_container(key: &str, viewport_h: f32, content_h: f32) -> f32 {
-    let mut guard = store().write();
-    let entry = guard.scrolls.entry(key.to_owned()).or_default();
-    entry.viewport_h = viewport_h;
-    entry.content_h = content_h;
-    let max_scroll = (content_h - viewport_h).max(0.0);
-    entry.offset_y = entry.offset_y.clamp(0.0, max_scroll);
-    entry.offset_y
-}
-
-pub fn scroll_container_wheel(key: &str, delta_px: f32) -> bool {
-    let mut guard = store().write();
-    if let Some(entry) = guard.scrolls.get_mut(key) {
-        return entry.apply_wheel(delta_px);
-    }
-    false
 }

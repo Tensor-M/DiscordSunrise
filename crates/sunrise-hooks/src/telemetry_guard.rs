@@ -94,12 +94,6 @@ pub fn blocked_telemetry_records() -> Vec<TelemetryBlockRecord> {
     TELEMETRY_BLOCK_LOG.lock().clone()
 }
 
-pub fn clear_telemetry_block_records() {
-    TELEMETRY_BLOCK_LOG.lock().clear();
-    TELEMETRY_BLOCKED_COUNT.store(0, Ordering::Release);
-    ANALYTICS_BLOCKED_COUNT.store(0, Ordering::Release);
-}
-
 pub fn record_telemetry_block(source: &str, target: &str) {
     TELEMETRY_BLOCKED_COUNT.fetch_add(1, Ordering::Relaxed);
     let mut log = TELEMETRY_BLOCK_LOG.lock();

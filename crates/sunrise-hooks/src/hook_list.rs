@@ -121,8 +121,6 @@ pub const HOOKS: &[Hook] = &[
     hook(EVENTS, "cached_servers", RVA_CACHED_SERVER, 6),
     hook(EVENTS, "cached_servers", RVA_CACHED_CHANNEL, 3),
     hook(EVENTS, "cached_servers", RVA_CACHED_STICKERS, 6),
-    hook(REQUESTS, "http_poll_hooks", RVA_HTTP_CLIENT_POLL, 2).runs_everything(),
-    hook(REQUESTS, "http_poll_hooks", RVA_HTTP_RESPONSE_POLL, 3).runs_everything(),
     hook(REQUESTS, "http_typing_poll", RVA_HTTP_TYPING_POLL, 2),
 ];
 

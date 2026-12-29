@@ -474,9 +474,6 @@ impl EntryPointDetour {
         &self.original_bytes
     }
 
-    pub fn restore_now(&self) -> Result<(), HooksError> {
-        restore_entrypoint_prologue()
-    }
 }
 
 pub fn restore_entrypoint_prologue() -> Result<(), HooksError> {
@@ -514,7 +511,6 @@ const CFG_THUNK_STRIDE: usize = 16;
 
 pub struct CfgCallThunkTable {
     base: *mut u8,
-    size: usize,
     entries: BTreeMap<usize, usize>,
 }
 
@@ -529,7 +525,6 @@ impl CfgCallThunkTable {
         if unique.is_empty() {
             return Ok(Self {
                 base: std::ptr::null_mut(),
-                size: 0,
                 entries: BTreeMap::new(),
             });
         }
@@ -593,7 +588,6 @@ impl CfgCallThunkTable {
         }
         Ok(Self {
             base: ptr as *mut u8,
-            size: alloc_size,
             entries,
         })
     }
@@ -610,9 +604,6 @@ impl CfgCallThunkTable {
         self.entries.is_empty()
     }
 
-    pub fn size_bytes(&self) -> usize {
-        self.size
-    }
 }
 
 impl Drop for CfgCallThunkTable {

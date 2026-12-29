@@ -8,14 +8,10 @@ pub enum HooksError {
     InvalidPe(String),
     #[error("section not found: {0}")]
     SectionNotFound(String),
-    #[error("rva out of range: 0x{0:x}")]
-    RvaOutOfRange(u32),
     #[error("cache error: {0}")]
     Cache(String),
     #[error("update failed: {0}")]
     Update(String),
-    #[error("anchor resolution failed: {0}")]
-    Resolver(String),
     #[error("style recovery failed: {0}")]
     StyleRecovery(String),
     #[error("detour error: {0}")]
@@ -30,8 +26,4 @@ pub enum HooksError {
     Gateway(String),
     #[error("veh error: {0}")]
     Veh(String),
-    #[error("sandbox shield error: {0}")]
-    Sandbox(String),
-    #[error("windows api error: {0}")]
-    WindowsApi(String),
 }
