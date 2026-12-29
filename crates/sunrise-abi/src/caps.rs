@@ -14,8 +14,6 @@ bitflags! {
         const GATEWAY_DISPATCH   = 1 << 11;
         const HTTP_TRANSPORT     = 1 << 12;
         const THEME_TOKENS       = 1 << 13;
-        const TAFFY_LAYOUT       = 1 << 15;
-        const ELEMENT_ID_STACK   = 1 << 16;
 
         const GPUI_STYLE_PATCH   = 1 << 20;
         const NATIVE_DIV_SPLICE  = 1 << 21;
@@ -62,8 +60,6 @@ impl SunriseCaps {
             | Self::GATEWAY_DISPATCH
             | Self::HTTP_TRANSPORT
             | Self::THEME_TOKENS
-            | Self::TAFFY_LAYOUT
-            | Self::ELEMENT_ID_STACK
     }
 
     pub fn tier2() -> Self {

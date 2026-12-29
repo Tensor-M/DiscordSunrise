@@ -9,13 +9,12 @@ use sunrise_abi::{
 use sunrise_css::{MatchNode, SelectorIndex, merge_stylesheets, state_flags};
 
 use crate::dcomp::ClipRectF;
-use crate::ffi_guard::{checked_read_at, is_valid_user_addr, read_phoenix_shared_string};
+use crate::ffi_guard::{checked_read_at, read_phoenix_shared_string};
 
 pub const PHOENIX_ELEMENT_ID_SIZE: usize = 40;
 pub const PHOENIX_ELEMENT_ID_TAG_NAME: u8 = 2;
 pub const PHOENIX_SHARED_STRING_STATIC_FLAG: u8 = 24;
 pub const PHOENIX_SHARED_STRING_ARC_FLAG: u8 = 25;
-pub const PHOENIX_INLINE_STACK_CAP: usize = 32;
 pub const PHOENIX_TAFFY_DISPLAY_NONE_BYTE: u8 = 4;
 const MAX_FRAME_NODES: usize = 16_384;
 
@@ -137,55 +136,6 @@ pub unsafe fn read_phoenix_element_id(elem_ptr: *const u8) -> Option<String> {
     }
     let str_addr = base.checked_add(8)?;
     unsafe { read_phoenix_shared_string(str_addr as *const u8) }.map(str::to_owned)
-}
-
-pub unsafe fn read_window_element_id_stack(
-    window_ptr: *const u8,
-    elem_stack_offset: usize,
-) -> Vec<String> {
-    let window_addr = window_ptr as usize;
-    if !is_valid_user_addr(window_addr) || elem_stack_offset == 0 {
-        return Vec::new();
-    }
-    let Some(stack_base) = window_addr.checked_add(elem_stack_offset) else {
-        return Vec::new();
-    };
-    let Some(len_tag) = (unsafe { checked_read_at::<usize>(stack_base, 0x500) }) else {
-        return Vec::new();
-    };
-    let (data_addr, count) = if len_tag <= PHOENIX_INLINE_STACK_CAP {
-        (stack_base, len_tag)
-    } else {
-        let Some(spilled_ptr) = (unsafe { checked_read_at::<usize>(stack_base, 0) }) else {
-            return Vec::new();
-        };
-        let Some(spilled_len) = (unsafe { checked_read_at::<usize>(stack_base, 8) }) else {
-            return Vec::new();
-        };
-        (spilled_ptr, spilled_len.min(256))
-    };
-    if count == 0 || !is_valid_user_addr(data_addr) {
-        return Vec::new();
-    }
-    let Some(total_bytes) = count.checked_mul(PHOENIX_ELEMENT_ID_SIZE) else {
-        return Vec::new();
-    };
-    let Some(end_addr) = data_addr.checked_add(total_bytes - 1) else {
-        return Vec::new();
-    };
-    if !is_valid_user_addr(end_addr) {
-        return Vec::new();
-    }
-    let mut out = Vec::with_capacity(count);
-    for i in 0..count {
-        let Some(entry_addr) = data_addr.checked_add(i * PHOENIX_ELEMENT_ID_SIZE) else {
-            break;
-        };
-        if let Some(id) = unsafe { read_phoenix_element_id(entry_addr as *const u8) } {
-            out.push(id);
-        }
-    }
-    out
 }
 
 pub struct ScopeTree {
@@ -415,12 +365,6 @@ impl ScopeTree {
         Some(owner_node_id)
     }
 
-    pub fn on_scope_drop_to_depth(&mut self, saved_depth: usize) {
-        while self.scope_stack.len() > saved_depth {
-            self.on_scope_drop();
-        }
-    }
-
     pub fn cache_a11y_meta(&mut self, global_element_id: impl Into<String>, meta: A11yMeta) {
         let key = global_element_id.into();
         self.a11y_cache.insert(key.clone(), meta.clone());
@@ -437,10 +381,6 @@ impl ScopeTree {
                 }
             }
         }
-    }
-
-    pub fn get_cached_a11y(&self, global_element_id: &str) -> Option<A11yMeta> {
-        self.a11y_cache.get(global_element_id).map(|v| v.clone())
     }
 
     pub fn set_node_metadata(
@@ -483,21 +423,12 @@ impl ScopeTree {
         }
     }
 
-    pub fn clear_overlay_gutters(&mut self) {
-        self.gutter_reservations.clear();
-        self.static_gutter_reservations.clear();
-    }
-
     pub fn node(&self, node_id: u64) -> Option<&ShadowLayoutNode> {
         self.nodes.get(&node_id)
     }
 
     pub fn nodes(&self) -> &FxHashMap<u64, ShadowLayoutNode> {
         &self.nodes
-    }
-
-    pub fn last_resolved_patch(&self, node_id: u64) -> Option<&ResolvedNodePatch> {
-        self.last_resolved.get(&node_id)
     }
 
     pub fn roots(&self) -> Vec<u64> {
@@ -936,30 +867,5 @@ mod tests {
         bad_tag[16..24].copy_from_slice(&(b"abc".as_ptr() as usize).to_le_bytes());
         bad_tag[24..32].copy_from_slice(&(MAX_PHOENIX_SHARED_STRING_LEN + 1).to_le_bytes());
         assert_eq!(unsafe { read_phoenix_element_id(bad_tag.as_ptr()) }, None);
-
-        // Valid inline window element ID stack.
-        let mut window_buf = vec![0u8; 0x600];
-        let stack_off = 0x40;
-        let e0 = make_inline_elem_id("root");
-        let e1 = make_inline_elem_id("panel");
-        window_buf[stack_off..stack_off + PHOENIX_ELEMENT_ID_SIZE].copy_from_slice(&e0);
-        window_buf[stack_off + PHOENIX_ELEMENT_ID_SIZE..stack_off + 2 * PHOENIX_ELEMENT_ID_SIZE]
-            .copy_from_slice(&e1);
-        window_buf[stack_off + 0x500..stack_off + 0x508].copy_from_slice(&2usize.to_le_bytes());
-        assert_eq!(
-            unsafe { read_window_element_id_stack(window_buf.as_ptr(), stack_off) },
-            vec!["root".to_owned(), "panel".to_owned()]
-        );
-
-        // Invalid window pointer, zero offset, and overflowing offset return empty.
-        assert!(unsafe { read_window_element_id_stack(std::ptr::null(), stack_off) }.is_empty());
-        assert!(unsafe { read_window_element_id_stack(window_buf.as_ptr(), 0) }.is_empty());
-        assert!(unsafe { read_window_element_id_stack(window_buf.as_ptr(), usize::MAX) }.is_empty());
-
-        // Corrupted spilled stack pointer below MIN_VALID_USER_PTR returns empty safely.
-        window_buf[stack_off + 0x500..stack_off + 0x508].copy_from_slice(&64usize.to_le_bytes());
-        window_buf[stack_off..stack_off + 8].copy_from_slice(&0x100usize.to_le_bytes());
-        window_buf[stack_off + 8..stack_off + 16].copy_from_slice(&4usize.to_le_bytes());
-        assert!(unsafe { read_window_element_id_stack(window_buf.as_ptr(), stack_off) }.is_empty());
     }
 }

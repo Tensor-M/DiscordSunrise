@@ -314,11 +314,6 @@ pub fn palette_builds() -> usize {
     BUILDS.load(Ordering::Relaxed)
 }
 
-pub fn place_of_color(name: &str) -> Option<usize> {
-    let bindings = (*BINDINGS.lock())?;
-    bindings.place_of(name).map(|slot| slot * COLOR_SIZE)
-}
-
 pub fn palette_build_hook_target() -> *const c_void {
     sunrise_palette_build_detour as *const c_void
 }

@@ -558,26 +558,8 @@ pub fn install_mana_palette_resolver_from_locators(
     }
 }
 
-pub fn install_mana_palette_token_fn(fn_ptr: *mut c_void, palette_size: Option<usize>) {
-    if !fn_ptr.is_null() {
-        MANA_PALETTE_GET_TOKEN_FN.store(fn_ptr, Ordering::Release);
-    }
-    if let Some(sz) = palette_size {
-        if sz >= 256 && sz <= 65536 {
-            MANA_PALETTE_RESOLVED_SIZE.store(sz, Ordering::Release);
-        }
-    }
-}
-
 pub fn is_mana_palette_token_resolver_installed() -> bool {
     !MANA_PALETTE_GET_TOKEN_FN.load(Ordering::Acquire).is_null()
-}
-
-pub fn set_reduced_motion_offset(offset: usize) {
-    if offset > 0 && offset <= 1024 {
-        THEME_REDUCED_MOTION_OFFSET.store(offset, Ordering::Release);
-        *KNOWN_REDUCED_MOTION.lock() = None;
-    }
 }
 
 pub fn set_reduced_motion_override_for_tests(enabled: Option<bool>) {
@@ -634,10 +616,6 @@ fn look_up_reduced_motion() -> bool {
 
 pub fn latest_mana_palette_ptr() -> *const c_void {
     LIVE_PALETTE_PTR.load(Ordering::Acquire) as *const c_void
-}
-
-pub fn latest_mana_theme_ptr() -> *const c_void {
-    LIVE_THEME_PTR.load(Ordering::Acquire) as *const c_void
 }
 
 pub fn current_live_tokens() -> ManaThemeTokens {

@@ -4,8 +4,8 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use sunrise_abi::{
-    A11yMeta, AlignValue, ColorValue, DisplayValue, FlexDir, JustifyValue, LengthValue,
-    LocatorTable, OverflowValue, PositionValue, StyleOffsetMap, SunriseCaps, TaffyPatch,
+    AlignValue, ColorValue, DisplayValue, FlexDir, JustifyValue, LengthValue,
+    LocatorTable, OverflowValue, PositionValue, StyleOffsetMap, TaffyPatch,
     VisualStylePatch,
 };
 use windows::Win32::Foundation::HWND;
@@ -14,7 +14,6 @@ use windows::Win32::Graphics::Gdi::InvalidateRect;
 use crate::dcomp::ClipRectF;
 use crate::error::GpuiError;
 use crate::redraw::is_plausible_ptr;
-use crate::scope_tree::ScopeTree;
 use crate::zoom::{zoom, zoomed_line_with, zoomed_with};
 pub use crate::theme_tokens::{ColorToken, ManaThemeTokens, parse_css_rgba_token};
 
@@ -23,23 +22,8 @@ static LATEST_GPUI_APP_PTR: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mu
 pub const STYLE_REFINEMENT_SIZE: usize = 640;
 pub const MAX_STYLE_REFINEMENT_SIZE: usize = 2048;
 pub const INTERACTIVITY_STYLE_PTR_OFFSET: usize = 0x448;
-pub const A11Y_NODE_STRIDE: usize = 192;
-pub const A11Y_NODE_INTERACTION_OFFSET: usize = 128;
-pub const A11Y_NODE_STATE_OFFSET: usize = 136;
-pub const A11Y_NODE_ROLE_OFFSET: usize = 140;
-pub const A11Y_STATE_MODAL_BIT: u32 = 1 << 0;
-pub const A11Y_STATE_READONLY_BIT: u32 = 1 << 1;
-pub const A11Y_STATE_DISABLED_BIT: u32 = 1 << 4;
-pub const A11Y_STATE_CHECKED_BIT: u32 = 1 << 5;
 
 pub type FnTaffyMarkDirty = unsafe extern "C" fn(*mut u8, *mut u8, u64) -> i64;
-pub type FnInvalidateViews = unsafe extern "C" fn(*mut u8);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BoxModelOwner {
-    Seam2StyleRefinement,
-    Seam3TaffyEngine,
-}
 
 pub fn srgba_to_hsla(rgba: [u8; 4]) -> [f32; 4] {
     let r = rgba[0] as f32 / 255.0;
@@ -372,21 +356,6 @@ impl StyleRefinementPatcher {
 
     pub fn text_field_abs(&self, name: &str) -> Option<usize> {
         resolve_text_field_abs(&self.map, name)
-    }
-
-    pub fn resolve_box_model_owner(&self, caps: SunriseCaps) -> BoxModelOwner {
-        if self.valid && caps.contains(SunriseCaps::GPUI_STYLE_PATCH) {
-            BoxModelOwner::Seam2StyleRefinement
-        } else {
-            BoxModelOwner::Seam3TaffyEngine
-        }
-    }
-
-    pub unsafe fn style_ptr_from_interactivity(&self, interactivity_ptr: *mut u8) -> *mut u8 {
-        if interactivity_ptr.is_null() {
-            return std::ptr::null_mut();
-        }
-        unsafe { *(interactivity_ptr.add(self.map.interactivity_style_ptr_offset) as *const *mut u8) }
     }
 
     pub fn patch_buffer(
@@ -948,86 +917,6 @@ fn write_f32_le(buf: &mut [u8], off: usize, val: f32) {
     buf[off..off + 4].copy_from_slice(&val.to_le_bytes());
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct ParsedA11yNode {
-    pub role_byte: u8,
-    pub role_name: &'static str,
-    pub state_bits: u32,
-    pub interaction_flags: u32,
-    pub is_modal: bool,
-    pub meta: A11yMeta,
-}
-
-pub fn role_byte_to_name(role_byte: u8) -> &'static str {
-    match role_byte {
-        1 => "window",
-        2 => "button",
-        3 => "textbox",
-        4 => "checkbox",
-        5 => "radio",
-        6 => "slider",
-        7 => "dialog",
-        8 => "menu",
-        9 => "menuitem",
-        10 => "tab",
-        11 => "tabpanel",
-        12 => "list",
-        13 => "listitem",
-        14 => "navigation",
-        15 => "link",
-        16 => "region",
-        17 => "heading",
-        18 => "img",
-        19 => "combobox",
-        20 => "tooltip",
-        _ => "generic",
-    }
-}
-
-pub fn parse_a11y_tree_node(node_bytes: &[u8], label: Option<String>) -> Option<ParsedA11yNode> {
-    if node_bytes.len() < A11Y_NODE_STRIDE {
-        return None;
-    }
-    let interaction_flags = u32::from_le_bytes([
-        node_bytes[A11Y_NODE_INTERACTION_OFFSET],
-        node_bytes[A11Y_NODE_INTERACTION_OFFSET + 1],
-        node_bytes[A11Y_NODE_INTERACTION_OFFSET + 2],
-        node_bytes[A11Y_NODE_INTERACTION_OFFSET + 3],
-    ]);
-    let state_bits = u32::from_le_bytes([
-        node_bytes[A11Y_NODE_STATE_OFFSET],
-        node_bytes[A11Y_NODE_STATE_OFFSET + 1],
-        node_bytes[A11Y_NODE_STATE_OFFSET + 2],
-        node_bytes[A11Y_NODE_STATE_OFFSET + 3],
-    ]);
-    let role_byte = node_bytes[A11Y_NODE_ROLE_OFFSET];
-    let role_name = role_byte_to_name(role_byte);
-    let is_modal = (state_bits & A11Y_STATE_MODAL_BIT) != 0 || role_name == "dialog";
-    let disabled = if (state_bits & A11Y_STATE_DISABLED_BIT) != 0 {
-        Some(true)
-    } else {
-        None
-    };
-    let checked = if (state_bits & A11Y_STATE_CHECKED_BIT) != 0 {
-        Some(true)
-    } else {
-        None
-    };
-    Some(ParsedA11yNode {
-        role_byte,
-        role_name,
-        state_bits,
-        interaction_flags,
-        is_modal,
-        meta: A11yMeta {
-            role: Some(role_name.to_owned()),
-            label,
-            checked,
-            disabled,
-        },
-    })
-}
-
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct InvalidationCounts {
     pub mana_pool_flushes: u64,
@@ -1127,27 +1016,10 @@ impl InvalidationCoordinator {
         }
     }
 
-    pub fn take_pending_damage(&self) -> (bool, Vec<ClipRectF>) {
-        let mut full = self.force_full_damage.write();
-        let was_full = *full;
-        *full = false;
-        let mut rects = self.pending_damage_rects.write();
-        let drained = std::mem::take(&mut *rects);
-        (was_full, drained)
-    }
-
     pub fn counts(&self) -> InvalidationCounts {
         self.counts.read().clone()
     }
 
-    pub fn generations(&self) -> (u64, u64, u64, u64) {
-        (
-            self.theme_generation.load(Ordering::Acquire),
-            self.taffy_generation.load(Ordering::Acquire),
-            self.view_cache_generation.load(Ordering::Acquire),
-            self.damage_generation.load(Ordering::Acquire),
-        )
-    }
 }
 
 pub struct SeamCoordinator {
@@ -1188,27 +1060,6 @@ impl SeamCoordinator {
         *self.theme_tokens.write() = next;
     }
 
-    pub fn ingest_a11y_snapshot(
-        &self,
-        scope_tree: &mut ScopeTree,
-        entries: &[(String, Vec<u8>, Option<String>, Option<ClipRectF>)],
-    ) -> usize {
-        let mut modal_rects = Vec::new();
-        let mut ingested = 0usize;
-        for (elem_id, raw_node, label, bounds) in entries {
-            if let Some(parsed) = parse_a11y_tree_node(raw_node, label.clone()) {
-                if parsed.is_modal {
-                    if let Some(rect) = bounds {
-                        modal_rects.push(*rect);
-                    }
-                }
-                scope_tree.cache_a11y_meta(elem_id.clone(), parsed.meta);
-                ingested += 1;
-            }
-        }
-        *self.active_modal_rects.write() = modal_rects;
-        ingested
-    }
 }
 
 pub fn register_global_seam_coordinator(seams: Arc<SeamCoordinator>) {

@@ -12,8 +12,6 @@ use sunrise_abi::{
 use sunrise_core::{SunriseCoreSession, SunriseSessionConfig};
 use sunrise_css::WatchSource;
 use sunrise_data::{DataError, RestHookOutcome, RestTransport};
-use sunrise_gpui::dcomp::ClipRectF;
-use sunrise_gpui::scope_tree::TaffyGeometrySnapshot;
 use sunrise_gpui::theme_colors::ThemeColors;
 use sunrise_gpui::slots::BoundsTreeSnapshot;
 use sunrise_runtime::SlotEvalResult;

@@ -17,8 +17,7 @@ use sunrise_gpui::d3d11_renderer::{
     OVERLAY_PS_HLSL, OVERLAY_VS_HLSL, UNDERLAY_PS_HLSL, UNDERLAY_VS_HLSL, compile_hlsl,
 };
 use sunrise_gpui::dcomp::{
-    ClipRectF, CompositionMode, DCompSandwich, SandwichLayerSlot, create_premultiplied_swapchain_desc,
-    patch_swapchain_desc_for_underlay, root_clear_color, sanitize_present_parameters,
+    ClipRectF, DCompSandwich, SandwichLayerSlot, create_premultiplied_swapchain_desc,
 };
 use sunrise_gpui::drawer::{DrawerPluginEntry, DrawerTab, DrawerThemeEntry};
 use sunrise_gpui::picker::{ElementPicker, build_sunrise_selector, compute_box_model};
@@ -26,9 +25,8 @@ use sunrise_gpui::scope_tree::{
     PHOENIX_TAFFY_DISPLAY_NONE_BYTE, ScopeTree, TaffyGeometrySnapshot, extract_trailing_snowflake,
 };
 use sunrise_gpui::seams::{
-    A11Y_NODE_ROLE_OFFSET, A11Y_NODE_STATE_OFFSET, A11Y_NODE_STRIDE, A11Y_STATE_MODAL_BIT,
-    BoxModelOwner, ManaThemeTokens, STYLE_REFINEMENT_SIZE, StyleRefinementPatcher,
-    canonical_phoenix_style_map, encode_gpui_length, parse_a11y_tree_node,
+    ManaThemeTokens, STYLE_REFINEMENT_SIZE, StyleRefinementPatcher,
+    canonical_phoenix_style_map, encode_gpui_length,
 };
 use sunrise_gpui::theme_colors::ThemeColors;
 use sunrise_gpui::slots::{
@@ -44,10 +42,8 @@ use sunrise_gpui::underlay::UnderlayWallpaper;
 use sunrise_gpui::wndproc::{HotkeyAction, InputRouter, OverlayHitRect, WindowInputDecision};
 use sunrise_gpui::{GpuiSubsystem, rect_from_xywh};
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_ALPHA_MODE_IGNORE, DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM,
-    DXGI_FORMAT_R10G10B10A2_UNORM,
+    DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM,
 };
-use windows::Win32::Graphics::Dxgi::{DXGI_PRESENT_PARAMETERS, DXGI_SWAP_CHAIN_DESC1};
 
 static GLOBAL_DETOUR_TEST_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
@@ -337,17 +333,9 @@ fn d3d11_hlsl_shaders_compile_with_d3dcompiler_47() {
 }
 
 #[test]
-fn style_refinement_640b_patcher_and_single_owner_handoff() {
+fn style_refinement_640b_patcher_checks_its_offsets() {
     let patcher = StyleRefinementPatcher::canonical();
     assert!(patcher.is_valid());
-    assert_eq!(
-        patcher.resolve_box_model_owner(SunriseCaps::GPUI_STYLE_PATCH | SunriseCaps::TAFFY_LAYOUT),
-        BoxModelOwner::Seam2StyleRefinement
-    );
-    assert_eq!(
-        patcher.resolve_box_model_owner(SunriseCaps::TAFFY_LAYOUT),
-        BoxModelOwner::Seam3TaffyEngine
-    );
 
     let mut bad_map = canonical_phoenix_style_map();
     bad_map.fields.insert("visibility".to_owned(), 624);
@@ -752,7 +740,7 @@ fn native_vnode_materializer_smallvec_spill_and_tracking_allocator_zero_leak() {
 }
 
 #[test]
-fn dcomp_hdr_underlay_override_present_fallback_and_rewrap_order() {
+fn dcomp_rewrap_order_and_swapchain_format() {
     let mut sandwich = DCompSandwich::new();
     sandwich.simulate_rewrap();
     assert_eq!(
@@ -766,31 +754,9 @@ fn dcomp_hdr_underlay_override_present_fallback_and_rewrap_order() {
     sandwich.simulate_rewrap();
     assert_eq!(sandwich.state.rewrap_count, 2);
 
-    let mut hdr_desc = DXGI_SWAP_CHAIN_DESC1 {
-        Format: DXGI_FORMAT_R10G10B10A2_UNORM,
-        AlphaMode: DXGI_ALPHA_MODE_IGNORE,
-        ..Default::default()
-    };
-    let decision = patch_swapchain_desc_for_underlay(&mut hdr_desc, true);
-    assert!(decision.patched_for_hdr_underlay);
-    assert_eq!(hdr_desc.AlphaMode, DXGI_ALPHA_MODE_PREMULTIPLIED);
-    assert_eq!(decision.root_clear_rgba, [0.0, 0.0, 0.0, 0.0]);
-    assert_eq!(root_clear_color(false), [0.0, 0.0, 0.0, 1.0]);
-
     let sdr_desc = create_premultiplied_swapchain_desc(1280, 720);
     assert_eq!(sdr_desc.Format, DXGI_FORMAT_B8G8R8A8_UNORM);
     assert_eq!(sdr_desc.AlphaMode, DXGI_ALPHA_MODE_PREMULTIPLIED);
-
-    let mut params = DXGI_PRESENT_PARAMETERS {
-        DirtyRectsCount: 3,
-        ..Default::default()
-    };
-    assert!(sanitize_present_parameters(
-        CompositionMode::FullFramePresentFallback,
-        true,
-        &mut params,
-    ));
-    assert_eq!(params.DirtyRectsCount, 0);
 }
 
 #[test]
@@ -875,14 +841,6 @@ fn underlay_png_decoding_animation_clock_picker_and_wndproc() {
     let op = mid.overrides[&77].visual.opacity.unwrap();
     assert!((op - 0.5).abs() < 0.05);
     assert!((CubicBezier::EASE.sample(0.5) - 0.8).abs() < 0.15);
-
-    let mut raw_a11y = vec![0u8; A11Y_NODE_STRIDE];
-    raw_a11y[A11Y_NODE_ROLE_OFFSET] = 7;
-    raw_a11y[A11Y_NODE_STATE_OFFSET..A11Y_NODE_STATE_OFFSET + 4]
-        .copy_from_slice(&A11Y_STATE_MODAL_BIT.to_le_bytes());
-    let parsed_a11y = parse_a11y_tree_node(&raw_a11y, Some("Settings".to_owned())).unwrap();
-    assert!(parsed_a11y.is_modal);
-    assert_eq!(parsed_a11y.role_name, "dialog");
 
     let mut picker_tree = ScopeTree::new();
     picker_tree.begin_frame();

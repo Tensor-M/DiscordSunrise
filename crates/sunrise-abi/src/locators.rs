@@ -19,11 +19,7 @@ pub const RVA_GATEWAY_LOOKUP: &str = "gateway_lookup";
 pub const RVA_GATEWAY_REGISTRY_BUILDER: &str = "gateway_registry_builder";
 
 
-pub const RVA_TAFFY_NODE_STYLE: &str = "taffy_node_style";
-pub const RVA_TAFFY_COMPUTE_CHILD_LAYOUT: &str = "taffy_compute_child_layout";
 
-pub const RVA_ELEM_ID_PUSH: &str = "elem_id_push";
-pub const RVA_ELEM_ID_GUARD_DROP: &str = "elem_id_guard_drop";
 
 pub const RVA_GPUI_DIV_NEW: &str = "gpui_div_new";
 pub const RVA_GPUI_DIV_INTO_ANY: &str = "gpui_div_into_any";
@@ -38,8 +34,6 @@ pub const OFF_DIV_CHILDREN: &str = "div_children";
 
 pub const RVA_MANA_CX_THEME: &str = "mana_cx_theme";
 pub const RVA_MANA_PALETTE_POOL_80: &str = "mana_palette_pool_80";
-pub const RVA_MANA_PALETTE_POOL_64: &str = "mana_palette_pool_64";
-pub const RVA_MANA_THEME_UPDATE: &str = "mana_theme_update";
 pub const RVA_MANA_PALETTE_BUILD: &str = "mana_palette_build";
 pub const RVA_SET_THEME_SATURATION: &str = "set_theme_saturation";
 pub const RVA_BUILT_IN_THEMES: &str = "built_in_themes";
@@ -285,10 +279,6 @@ pub const CANONICAL_RVA_KEYS: &[&str] = &[
     RVA_CACHED_CHANNEL,
     RVA_GATEWAY_LOOKUP,
     RVA_GATEWAY_REGISTRY_BUILDER,
-    RVA_TAFFY_NODE_STYLE,
-    RVA_TAFFY_COMPUTE_CHILD_LAYOUT,
-    RVA_ELEM_ID_PUSH,
-    RVA_ELEM_ID_GUARD_DROP,
     RVA_GPUI_DIV_NEW,
     RVA_GPUI_DIV_INTO_ANY,
     RVA_GPUI_STYLE_DEFAULT,
@@ -298,8 +288,6 @@ pub const CANONICAL_RVA_KEYS: &[&str] = &[
     RVA_GPUI_SVG_INTO_ANY,
     RVA_MANA_CX_THEME,
     RVA_MANA_PALETTE_POOL_80,
-    RVA_MANA_PALETTE_POOL_64,
-    RVA_MANA_THEME_UPDATE,
     RVA_MANA_PALETTE_BUILD,
     RVA_SET_THEME_SATURATION,
     RVA_BUILT_IN_THEMES,

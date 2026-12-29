@@ -27,7 +27,7 @@ pub use matcher::{MatchNode, SelectorIndex, state_flags};
 pub use parser::{
     AstItem, CompoundAst, DeclarationAst, FontFaceAst, KeyframeStopAst, KeyframesAst, ParseOptions,
     PredicateAst, RuleAst, SelectorAst, StylesheetAst, WallpaperAst, parse_nth_child,
-    parse_selector_list, parse_single_selector, parse_stylesheet, parse_stylesheet_with_options,
+    parse_single_selector, parse_stylesheet, parse_stylesheet_with_options,
 };
 pub use unused::{is_variable_used, page_variables, what_does_nothing};
 pub use watcher::{FolderWatcher, ReloadEvent, StylesheetWatcher, WatchSource, watch_folder};
