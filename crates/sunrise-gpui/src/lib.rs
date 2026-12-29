@@ -40,6 +40,7 @@ mod smooth_scroll;
 pub mod splicer;
 pub mod theme_colors;
 pub mod theme_paint;
+mod theme_rules;
 pub mod theme_tokens;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
@@ -83,6 +84,7 @@ use crate::seams::{SeamCoordinator, StyleRefinementPatcher};
 use crate::slots::{BoundsTreeSnapshot, SlotRegistry, TemplateContextProvider};
 use crate::splicer::{PhoenixHostOps, SimulatedPhoenixHostOps, VNodeMaterializer};
 use crate::theme_colors::{ThemeColors, set_theme_colors, show_theme_soon};
+use crate::theme_rules::{THEME_RULES, theme_rules};
 use crate::underlay::UnderlayWallpaper;
 use crate::webview_studio::{StudioInboundMessage, WebViewStudioHost, resolve_studio_user_data_dir};
 use crate::wndproc::{
@@ -548,7 +550,9 @@ impl GpuiSubsystem {
         let merged = self.scope_tree.read().merged_stylesheet().clone();
         let colors = ThemeColors::of(&merged);
         self.seams.set_own_colors(colors.own_colors());
-        if set_theme_fonts(ThemeFonts::of(&merged)) | set_theme_colors(colors) {
+        let has_new_rules =
+            self.mutations.replace_plugin_rules(THEME_RULES, theme_rules(&merged));
+        if has_new_rules | set_theme_fonts(ThemeFonts::of(&merged)) | set_theme_colors(colors) {
             show_theme_soon();
         }
         self.animations

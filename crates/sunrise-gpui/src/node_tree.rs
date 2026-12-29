@@ -351,6 +351,10 @@ impl StylePatch {
         Self { taffy, visual }
     }
 
+    pub fn of(taffy: &TaffyPatch, visual: &VisualStylePatch) -> Self {
+        Self { taffy: taffy.clone(), visual: visual.clone() }
+    }
+
     pub fn apply_to_div(
         &self,
         host: &dyn PhoenixHostOps,

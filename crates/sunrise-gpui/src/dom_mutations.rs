@@ -163,7 +163,7 @@ impl ElementSelector {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum GuiMutationOp {
     Prepend {
         root: NodeId,
@@ -198,6 +198,10 @@ pub enum GuiMutationOp {
     PatchStyle {
         style: StyleProps,
     },
+    Restyle {
+        taffy: TaffyPatch,
+        visual: VisualStylePatch,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -228,16 +232,18 @@ impl GuiMutationOp {
             Self::InsertBeforeName { name, root, nodes } => {
                 Some((*root, nodes, Place::Before(name.clone())))
             }
-            Self::ReplaceChildren { .. } | Self::Remove | Self::Hide | Self::PatchStyle { .. } => {
-                None
-            }
+            Self::ReplaceChildren { .. }
+            | Self::Remove
+            | Self::Hide
+            | Self::PatchStyle { .. }
+            | Self::Restyle { .. } => None,
         }
     }
 
     fn works_on_nodes(&self) -> bool {
         match self {
             Self::Hide => true,
-            Self::PatchStyle { .. } => can_style_nodes(),
+            Self::PatchStyle { .. } | Self::Restyle { .. } => can_style_nodes(),
             _ => self.addition().is_some(),
         }
     }
@@ -332,6 +338,9 @@ impl Drawing {
             }
             let style = match &rule.op {
                 GuiMutationOp::PatchStyle { style } => Some(Arc::new(StylePatch::new(style))),
+                GuiMutationOp::Restyle { taffy, visual } => {
+                    Some(Arc::new(StylePatch::of(taffy, visual)))
+                }
                 _ => None,
             };
             index.rules.push(IndexedRule {
@@ -440,6 +449,35 @@ impl GuiMutationEngine {
         self.draws.lock().retain(|(pid, _), _| pid != plugin_id);
         removed.iter().for_each(|rule| crate::sidebar::rule_changed(rule));
         removed.len()
+    }
+
+    pub(crate) fn replace_plugin_rules(&self, plugin_id: &str, new: Vec<GuiMutationRule>) -> bool {
+        let old = self.rules.read();
+        let is_same = |rule: &GuiMutationRule| {
+            old.get(&(rule.plugin_id.clone(), rule.rule_id.clone())).is_some_and(|old| {
+                (old.priority, &old.op, old.selector.canonical_text())
+                    == (rule.priority, &rule.op, rule.selector.canonical_text())
+            })
+        };
+        let count = old.values().filter(|rule| rule.plugin_id == plugin_id).count();
+        if count == new.len() && new.iter().all(is_same) {
+            return false;
+        }
+        drop(old);
+        let new: Vec<Arc<GuiMutationRule>> = new.into_iter().map(Arc::new).collect();
+        let mut changed = self.change(|rules| {
+            let is_old = |rule: &Arc<GuiMutationRule>| rule.plugin_id == plugin_id;
+            let old: Vec<_> = rules.values().filter(|rule| is_old(rule)).cloned().collect();
+            rules.retain(|_, rule| !is_old(rule));
+            rules.extend(new.iter().map(|rule| {
+                ((rule.plugin_id.clone(), rule.rule_id.clone()), rule.clone())
+            }));
+            old
+        });
+        self.draws.lock().retain(|(pid, _), _| pid != plugin_id);
+        changed.extend(new);
+        changed.iter().for_each(|rule| crate::sidebar::rule_changed(rule));
+        true
     }
 
     pub fn set_rule_enabled(&self, plugin_id: &str, rule_id: &str, enabled: bool) -> bool {
@@ -571,7 +609,14 @@ impl GuiMutationEngine {
         // Discord also draws without a new frame, at addresses it used before. What is added must
         // not be there twice, but a look has to be there every time.
         if !rules.is_empty() && !drawing.mutated_divs.insert(div_addr) {
-            rules.retain(|rule| matches!(rule.op, GuiMutationOp::Hide | GuiMutationOp::PatchStyle { .. }));
+            rules.retain(|rule| {
+                matches!(
+                    rule.op,
+                    GuiMutationOp::Hide
+                        | GuiMutationOp::PatchStyle { .. }
+                        | GuiMutationOp::Restyle { .. }
+                )
+            });
         }
         rules
     }
@@ -807,6 +852,11 @@ fn apply_rules(
             }
             GuiMutationOp::PatchStyle { style } => {
                 if apply_style_props_to_div(host, div_buf, style, patcher, tokens) {
+                    applied += 1;
+                }
+            }
+            GuiMutationOp::Restyle { taffy, visual } => {
+                if patch_div_style_refinement(host, div_buf, taffy, visual, patcher, tokens) {
                     applied += 1;
                 }
             }
