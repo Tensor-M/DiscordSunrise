@@ -1523,6 +1523,15 @@ impl SunriseCoreSession {
         enabled: bool,
     ) -> Result<LoadedThemeInfo, CoreError> {
         let source = theme_files::read_css(path)?;
+        self.load_theme(path, &source, enabled)
+    }
+
+    fn load_theme(
+        &self,
+        path: &Path,
+        source: &str,
+        enabled: bool,
+    ) -> Result<LoadedThemeInfo, CoreError> {
         let file_name = path
             .file_name()
             .and_then(|s| s.to_str())
@@ -1531,7 +1540,7 @@ impl SunriseCoreSession {
         let id = theme_files::theme_id(path);
 
         let (sheet, name, author, description) = if is_legacy {
-            let compiled = import_legacy_theme(&source, &id, None, path.parent());
+            let compiled = import_legacy_theme(source, &id, None, path.parent());
             let name = compiled
                 .metadata
                 .name
@@ -1541,7 +1550,7 @@ impl SunriseCoreSession {
             let desc = compiled.metadata.description.clone();
             (compiled, name, author, desc)
         } else {
-            let about = extract_theme_metadata(&source);
+            let about = extract_theme_metadata(source);
             let name = about.name.clone().unwrap_or_else(|| id.clone());
             let author = about.author.clone().or_else(|| Some("Sunrise".to_owned()));
             let desc = about.description.clone();
@@ -1552,7 +1561,7 @@ impl SunriseCoreSession {
                 metadata: Some(about),
                 ..CompileOptions::default()
             };
-            (compile_stylesheet_with_options(&source, &opts), name, author, desc)
+            (compile_stylesheet_with_options(source, &opts), name, author, desc)
         };
         let info = LoadedThemeInfo {
             id: id.clone(),
@@ -1562,7 +1571,7 @@ impl SunriseCoreSession {
             is_legacy,
             rule_count: sheet.rules.len(),
             has_wallpaper: sheet.wallpaper.is_some(),
-            diagnostics: theme_files::notes_on(&source, &sheet),
+            diagnostics: theme_files::notes_on(source, &sheet),
         };
 
         self.bridge.upsert_stylesheet_with_enabled(sheet, enabled)?;
