@@ -1007,7 +1007,6 @@ impl JsHost {
         })
     }
 
-    /// Calls into a plugin and keeps what went wrong for its status.
     fn call_listener(
         &self,
         plugin_id: &str,

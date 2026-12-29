@@ -27,7 +27,6 @@ impl Hears {
 }
 
 impl PluginSlot {
-    /// None while the plugin waits for an answer, and after it crashed.
     fn tell<T>(
         &self,
         call: impl FnOnce(&mut LoadedWasmPlugin) -> Result<T, RuntimeError>,
