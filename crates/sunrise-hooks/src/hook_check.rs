@@ -15,6 +15,7 @@ const MAX_LEAF_LEN: u32 = 0x1000;
 const FIRST_STACK_ARG: i32 = 0x28;
 const CALL_DEPTH: usize = 3;
 const PADDING: u8 = 0xCC;
+const NO_TIME: u32 = u32::MAX;
 const ALL_REGISTERS: u8 = 0xFF;
 
 struct Function {
@@ -144,7 +145,7 @@ impl Function {
                         }
                         new => *new = Some(state),
                     }
-                    reader.step(instr, &mut state);
+                    reader.step(&self.code[..at], instr, &mut state);
                     let target = branch_target(instr).and_then(|to| self.index_of(to));
                     match instr.flow_control() {
                         FlowControl::UnconditionalBranch => match target {
@@ -171,6 +172,13 @@ impl Function {
             todo.push((first_unseen, State { sp: Some(-self.frame.size), incoming: 0 }));
         }
         reader.found
+    }
+
+    fn compares_with_no_time(&self, register: Register) -> bool {
+        self.code
+            .iter()
+            .take_while(|instr| !sets(instr, register))
+            .any(|instr| instr.mnemonic() == Mnemonic::Cmp && has_no_time(instr, register))
     }
 
     fn switch_targets(&self, pe: &PeImage, jump: usize) -> impl Iterator<Item = usize> {
@@ -210,16 +218,17 @@ struct ArgReader<'a> {
 }
 
 impl ArgReader<'_> {
-    fn step(&mut self, instr: &Instruction, state: &mut State) {
+    fn step(&mut self, before: &[Instruction], instr: &Instruction, state: &mut State) {
         self.read_stack(instr, state);
         self.read_registers(instr, state);
         self.move_stack(instr, state);
         let is_call = matches!(instr.flow_control(), FlowControl::Call | FlowControl::IndirectCall);
         if is_call && instr.ip32() >= self.prologue_end {
             if instr.is_call_near() && state.incoming != 0 && self.depth > 0 {
-                let callee = Function::read(self.pe, instr.near_branch_target() as u32);
-                let needs = callee.map(|callee| callee.read_args(self.pe, self.depth - 1).registers);
-                self.found.registers |= needs.unwrap_or(0) & state.incoming;
+                if let Ok(callee) = Function::read(self.pe, instr.near_branch_target() as u32) {
+                    let needs = callee.read_args(self.pe, self.depth - 1).registers;
+                    self.found.registers |= needs & state.incoming & !unset_time(before, &callee);
+                }
             }
             state.incoming = 0;
         }
@@ -310,6 +319,32 @@ fn arg_bit(register: Register) -> Option<u8> {
         Register::R9 => Some(8),
         _ => None,
     }
+}
+
+fn sets(instr: &Instruction, register: Register) -> bool {
+    let is_target = instr.op0_kind() == OpKind::Register
+        && instr.op0_register().full_register() == register.full_register();
+    is_target && !matches!(instr.mnemonic(), Mnemonic::Cmp | Mnemonic::Test)
+}
+
+fn has_no_time(instr: &Instruction, register: Register) -> bool {
+    let is_number = matches!(instr.op1_kind(), OpKind::Immediate32 | OpKind::Immediate8to32);
+    is_number && instr.op0_register() == register && instr.immediate(1) as u32 == NO_TIME
+}
+
+fn unset_time(before: &[Instruction], callee: &Function) -> u8 {
+    let has_none = |nanos: Register| {
+        let block = before.iter().rev().take_while(|instr| instr.flow_control() == FlowControl::Next);
+        let last = block.into_iter().find(|instr| sets(instr, nanos));
+        last.is_some_and(|instr| instr.mnemonic() == Mnemonic::Mov && has_no_time(instr, nanos))
+            && callee.compares_with_no_time(nanos)
+    };
+    let pairs = [(Register::RDX, Register::R8D), (Register::R8, Register::R9D)];
+    pairs
+        .into_iter()
+        .filter(|&(_, nanos)| has_none(nanos))
+        .filter_map(|(seconds, _)| arg_bit(seconds))
+        .sum()
 }
 
 fn clears_register(instr: &Instruction) -> bool {
@@ -434,6 +469,27 @@ mod tests {
         code[0x20..].copy_from_slice(&reads_the_third);
         let pe = pe_with(&code, &[(0, 20, &[1, 4, 1, 0, 4, 0x42])]);
         assert_eq!(check_function(&pe, TEXT, Some(3)), Ok(()));
+    }
+
+    #[test]
+    fn a_time_that_is_not_there_is_no_argument() {
+        let mut code = [PADDING; 0x28];
+        code[..20].copy_from_slice(&[
+            0x48, 0x83, 0xEC, 0x28, 0x41, 0xB9, 0xFF, 0xFF, 0xFF, 0xFF, 0xE8, 0x11, 0x00, 0x00, 0x00,
+            0x48, 0x83, 0xC4, 0x28, 0xC3,
+        ]);
+        code[0x20..].copy_from_slice(&[0x4C, 0x89, 0xC0, 0x41, 0x83, 0xF9, 0xFF, 0xC3]);
+        let count = |code: &[u8]| {
+            let pe = pe_with(code, &[(0, 20, &[1, 4, 1, 0, 4, 0x42])]);
+            (0..5).find(|&args| check_function(&pe, TEXT, Some(args)).is_ok())
+        };
+        assert_eq!(count(&code), Some(0));
+        let mut has_other_number = code;
+        has_other_number[6] = 5;
+        assert_eq!(count(&has_other_number), Some(3));
+        let mut does_not_check = code;
+        does_not_check[0x26] = 5;
+        assert_eq!(count(&does_not_check), Some(3));
     }
 
     #[test]
