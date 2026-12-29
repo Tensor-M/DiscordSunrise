@@ -6,6 +6,7 @@ import {
   type CommandOption,
   type CommandOptionType,
   type CommandResult,
+  type ContextMenuItemOptions,
   type IntrinsicSize,
   type MarkdownProps,
   type NoticeLevel,
@@ -149,7 +150,7 @@ export const Gui = {
     active?: boolean;
     onClick?: () => void;
   }) => getCompatClient().gui.addChatbarButton(opts),
-  addContextMenuItem: (opts: { id: string; label: string; danger?: boolean; onClick?: () => void }) =>
+  addContextMenuItem: (opts: ContextMenuItemOptions) =>
     getCompatClient().gui.addContextMenuItem(opts),
   registerSettingsSection: (opts: { id: string; title: string; description?: string; tree: VNode | null }) =>
     getCompatClient().gui.registerSettingsSection(opts),

@@ -3,10 +3,10 @@ use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::cell::Cell;
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use sunrise_abi::{
-    AlignValue, ColorValue, DisplayValue, Edges, FlexDir, GLOBAL_TRACKING_LIVE_BYTES, HandlerId,
+    AlignValue, ColorValue, DisplayValue, Edges, FlexDir, GLOBAL_TRACKING_LIVE_BYTES,
     JustifyValue, LengthValue, LocatorTable, NodeId, OFF_DIV_CHILDREN, OFF_DIV_SIZE,
     OFF_INTERACTIVITY_SIZE, OFF_MANA_CHECKBOX_DESC_SIZE, OFF_MANA_RADIO_DESC_SIZE,
     OFF_MANA_SWITCH_DESC_SIZE, OFF_STYLE_SIZE, OverflowValue, RVA_ANY_ELEMENT_DROP,
@@ -18,8 +18,6 @@ use sunrise_abi::{
 };
 
 static GLOBAL_MATERIALIZER: OnceLock<Arc<VNodeMaterializer>> = OnceLock::new();
-static ORIG_LEYLINE_MENU_COPY: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
-static LEYLINE_MENU_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 use crate::error::GpuiError;
 use crate::seams::{
@@ -42,7 +40,6 @@ pub const PHOENIX_ANY_ELEMENT_SIZE: usize = 32;
 pub const PHOENIX_DIV_CHILDREN_DEFAULT_OFFSET: usize = 64;
 pub const PHOENIX_DIV_CHILDREN_TAG_OFFSET: usize = 128;
 pub const PHOENIX_DIV_CHILDREN_INLINE_CAP: usize = 2;
-pub const LEYLINE_MENU_DESCRIPTOR_SIZE: usize = 176;
 pub const VALID_DIV_CHILDREN_OFFSETS: &[usize] = &[16, 32, 48, 64, 128];
 pub const PHOENIX_GPUI_SVG_NEW_RVA: u32 = 0x0CFD_52A0;
 pub const PHOENIX_GPUI_SVG_INTO_ANY_RVA: u32 = 0x0B52_6590;
@@ -504,7 +501,6 @@ pub const PHOENIX_SHARED_STRING_INTO_ANY_RVA: u32 = 0x0CE9_DFE0;
 
 pub type FnTrackingAlloc = unsafe extern "C" fn(usize, usize) -> *mut u8;
 pub type FnTrackingDealloc = unsafe extern "C" fn(*mut u8, usize, usize);
-pub type FnLeylineMenuCopy = unsafe extern "C" fn(*mut u8, *const u8) -> *mut u8;
 pub type FnDivSetIdStr = unsafe extern "C" fn(*mut u8, *mut u8, *const u8, usize) -> *mut u8;
 pub type FnDivSetText =
     unsafe extern "C" fn(*mut u8, *mut u8, *const PhoenixSharedString24) -> *mut u8;
@@ -2082,15 +2078,6 @@ pub fn style_props_to_patches(props: &StyleProps, widget_type: &WidgetType) -> (
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ContextMenuItem {
-    pub id: String,
-    pub plugin_id: String,
-    pub label: String,
-    pub danger: bool,
-    pub handler_id: HandlerId,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NativeSettingsSection {
     pub id: String,
     pub label: String,
@@ -2100,7 +2087,6 @@ pub struct NativeSettingsSection {
 pub struct VNodeMaterializer {
     host: Arc<dyn PhoenixHostOps>,
     style_patcher: RwLock<StyleRefinementPatcher>,
-    menu_items: RwLock<Vec<ContextMenuItem>>,
     settings_section: RwLock<NativeSettingsSection>,
     materialized_count: AtomicUsize,
 }
@@ -2110,7 +2096,6 @@ impl VNodeMaterializer {
         Self {
             host,
             style_patcher: RwLock::new(style_patcher),
-            menu_items: RwLock::new(Vec::new()),
             settings_section: RwLock::new(NativeSettingsSection {
                 id: "sunrise-settings".to_owned(),
                 label: "Sunrise".to_owned(),
@@ -2130,40 +2115,6 @@ impl VNodeMaterializer {
 
     pub fn update_style_patcher(&self, patcher: StyleRefinementPatcher) {
         *self.style_patcher.write() = patcher;
-    }
-
-    pub fn register_context_menu_item(&self, item: ContextMenuItem) {
-        let mut guard = self.menu_items.write();
-        guard.retain(|existing| !(existing.plugin_id == item.plugin_id && existing.id == item.id));
-        guard.push(item);
-        LEYLINE_MENU_ACTIVE.store(!guard.is_empty(), Ordering::Release);
-    }
-
-    pub fn unregister_plugin_menu_items(&self, plugin_id: &str) {
-        let mut guard = self.menu_items.write();
-        guard.retain(|item| item.plugin_id != plugin_id);
-        LEYLINE_MENU_ACTIVE.store(!guard.is_empty(), Ordering::Release);
-    }
-
-    pub fn context_menu_items(&self) -> Vec<ContextMenuItem> {
-        self.menu_items.read().clone()
-    }
-
-    pub fn splice_leyline_menu_descriptor(
-        &self,
-        descriptor_buf: &mut [u8],
-        caps: SunriseCaps,
-    ) -> Result<usize, GpuiError> {
-        if !caps.contains(SunriseCaps::LEYLINE_MENUS) {
-            return Err(GpuiError::CapabilityDisabled("LEYLINE_MENUS".to_owned()));
-        }
-        if descriptor_buf.len() < LEYLINE_MENU_DESCRIPTOR_SIZE {
-            return Err(GpuiError::Slot(
-                "leyline menu descriptor shorter than 176 bytes".to_owned(),
-            ));
-        }
-        let items = self.menu_items.read();
-        Ok(items.len())
     }
 
     pub fn configure_native_settings_page(&self, caps: SunriseCaps) -> NativeSettingsSection {
@@ -2230,58 +2181,6 @@ pub fn register_global_materializer(materializer: Arc<VNodeMaterializer>) {
 
 pub fn global_materializer() -> Option<Arc<VNodeMaterializer>> {
     GLOBAL_MATERIALIZER.get().cloned()
-}
-
-pub fn install_leyline_menu_orig_ptr(orig: *mut c_void) {
-    if !orig.is_null() {
-        ORIG_LEYLINE_MENU_COPY.store(orig, Ordering::Release);
-    }
-}
-
-pub fn leyline_menu_hook_target() -> *const c_void {
-    sunrise_leyline_menu_copy_detour as *const c_void
-}
-
-pub unsafe extern "C" fn sunrise_leyline_menu_copy_detour(
-    out_any: *mut u8,
-    desc_ptr: *const u8,
-) -> *mut u8 {
-    sunrise_abi::ffi_guard!(
-        "sunrise_leyline_menu_copy_detour",
-        {
-            if LEYLINE_MENU_ACTIVE.load(Ordering::Relaxed) {
-                if let Some(mat) = GLOBAL_MATERIALIZER.get() {
-                    if !desc_ptr.is_null() {
-                        let mut copy = [0u8; LEYLINE_MENU_DESCRIPTOR_SIZE];
-                        unsafe {
-                            std::ptr::copy_nonoverlapping(
-                                desc_ptr,
-                                copy.as_mut_ptr(),
-                                LEYLINE_MENU_DESCRIPTOR_SIZE,
-                            );
-                        }
-                        let _ = mat
-                            .splice_leyline_menu_descriptor(&mut copy, SunriseCaps::LEYLINE_MENUS);
-                    }
-                }
-            }
-            let orig_raw = ORIG_LEYLINE_MENU_COPY.load(Ordering::Acquire);
-            if !orig_raw.is_null() {
-                let orig: FnLeylineMenuCopy = unsafe { std::mem::transmute(orig_raw) };
-                return unsafe { orig(out_any, desc_ptr) };
-            }
-            out_any
-        },
-        fallback => {
-            let orig_raw = ORIG_LEYLINE_MENU_COPY.load(Ordering::Acquire);
-            if !orig_raw.is_null() {
-                let orig: FnLeylineMenuCopy = unsafe { std::mem::transmute(orig_raw) };
-                unsafe { orig(out_any, desc_ptr) }
-            } else {
-                out_any
-            }
-        },
-    )
 }
 
 #[cfg(test)]

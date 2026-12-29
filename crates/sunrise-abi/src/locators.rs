@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 
 use crate::caps::SunriseCaps;
 
-pub const LOCATOR_SCHEMA_VERSION: u32 = 36;
+pub const LOCATOR_SCHEMA_VERSION: u32 = 37;
 
 pub const RVA_TRACKING_ALLOC: &str = "tracking_alloc";
 pub const RVA_TRACKING_DEALLOC: &str = "tracking_dealloc";
@@ -57,8 +57,6 @@ pub const RVA_DISCORD_DAMAGE_DIFF: &str = "discord_damage_diff";
 pub const RVA_DISCORD_BOUNDS_TREE: &str = "discord_bounds_tree";
 pub const RVA_A11Y_TREE_SNAPSHOT: &str = "a11y_tree_snapshot";
 
-pub const RVA_LEYLINE_MENU_COPY: &str = "leyline_menu_copy";
-pub const RVA_LEYLINE_TEXT_INPUT_COPY: &str = "leyline_text_input_copy";
 pub const RVA_SETTINGS_SIDEBAR: &str = "settings_sidebar";
 pub const RVA_SETTINGS_SIDEBAR_COMMIT: &str = "settings_sidebar_commit";
 pub const RVA_SETTINGS_SIDEBAR_GROW: &str = "settings_sidebar_grow";
@@ -188,6 +186,8 @@ pub const RVA_MESSAGE_MENU_ITEMS: &str = "message_menu_items";
 pub const RVA_MENU_ITEM_NEW: &str = "menu_item_new";
 pub const RVA_MENU_ITEM_WITH_ID: &str = "menu_item_with_id";
 pub const RVA_MENU_ITEM_WITH_ICON: &str = "menu_item_with_icon";
+pub const RVA_MENU_OPEN: &str = "menu_open";
+pub const RVA_MENU_BUILD: &str = "menu_build";
 pub const RVA_CREATE_EMOJI: &str = "create_emoji";
 pub const RVA_CREATE_STICKER: &str = "create_sticker";
 pub const RVA_RUNTIME_ENTER: &str = "runtime_enter";
@@ -277,6 +277,8 @@ pub const OFF_MENU_TRANSLATE_MESSAGE: &str = "menu_translate_message";
 pub const OFF_MESSAGE_TEXT_LEN: &str = "message_text_len";
 pub const OFF_MENU_EXPRESSION: &str = "menu_expression";
 pub const OFF_MENU_MESSAGE: &str = "menu_message";
+pub const OFF_MENU_ITEM_COLOR: &str = "menu_item_color";
+pub const OFF_MENU_ITEM_DISABLED: &str = "menu_item_disabled";
 pub const OFF_HTTP_CLIENT: &str = "http_client";
 pub const OFF_NODE_CHILDREN: &str = "node_children";
 pub const OFF_NODE_LABELS: &str = "node_labels";
@@ -340,8 +342,6 @@ pub const CANONICAL_RVA_KEYS: &[&str] = &[
     RVA_DISCORD_DAMAGE_DIFF,
     RVA_DISCORD_BOUNDS_TREE,
     RVA_A11Y_TREE_SNAPSHOT,
-    RVA_LEYLINE_MENU_COPY,
-    RVA_LEYLINE_TEXT_INPUT_COPY,
     RVA_SETTINGS_SIDEBAR,
     RVA_SETTINGS_SIDEBAR_COMMIT,
     RVA_SETTINGS_SIDEBAR_GROW,
@@ -464,6 +464,8 @@ pub const CANONICAL_RVA_KEYS: &[&str] = &[
     RVA_MENU_ITEM_NEW,
     RVA_MENU_ITEM_WITH_ID,
     RVA_MENU_ITEM_WITH_ICON,
+    RVA_MENU_OPEN,
+    RVA_MENU_BUILD,
     RVA_CREATE_EMOJI,
     RVA_CREATE_STICKER,
     RVA_RUNTIME_ENTER,
@@ -571,6 +573,8 @@ pub const CANONICAL_OFFSET_KEYS: &[&str] = &[
     OFF_MESSAGE_TEXT_LEN,
     OFF_MENU_EXPRESSION,
     OFF_MENU_MESSAGE,
+    OFF_MENU_ITEM_COLOR,
+    OFF_MENU_ITEM_DISABLED,
     OFF_HTTP_CLIENT,
     OFF_NODE_CHILDREN,
     OFF_NODE_LABELS,

@@ -4,7 +4,7 @@ use std::sync::Arc;
 use sunrise_abi::{
     A11yMeta, ColorValue, DisplayValue, Edges, EffectPatch, ExprValue, FlexDir, FontFaceSpec,
     IntrinsicSize, KeyframeDef, KeyframeStop, LayerOrder, LengthValue, LocatorTable, OverflowValue,
-    PluginManifest, PluginPermission, PluginSettingDef, PositionValue, SLOT_CONTEXT_MENU,
+    PluginManifest, PluginPermission, PluginSettingDef, PositionValue,
     SLOT_MESSAGE_ACCESSORY, SLOT_MESSAGE_TIME, SLOT_SETTINGS_PAGE, SLOT_USER_AREA_BUTTON,
     ScrollPolicy, SettingOptionType, SettingSelectChoice, SlotCommitBatch, SlotCommitSink,
     SlotStatus, StyleProps, StylesheetRegistry, SunriseCaps, TaffyPatch, TemplateChildSpec,
@@ -8026,8 +8026,7 @@ fn slot_diagnostics_preserves_exact_reason_strings_and_status_classification() {
         | SunriseCaps::NATIVE_DIV_SPLICE
         | SunriseCaps::MESSAGE_SLOTS
         | SunriseCaps::SHELL_SLOTS
-        | SunriseCaps::SETTINGS_PAGE
-        | SunriseCaps::LEYLINE_MENUS;
+        | SunriseCaps::SETTINGS_PAGE;
     let registry = SlotRegistry::new(caps_full, vec!["message_slots".to_owned()]);
     assert_eq!(
         registry.slot_status(SLOT_MESSAGE_TIME),
@@ -8062,10 +8061,6 @@ fn slot_diagnostics_preserves_exact_reason_strings_and_status_classification() {
         registry.slot_status(SLOT_USER_AREA_BUTTON),
         SlotStatus::DegradedOverlay
     );
-    assert_eq!(
-        registry.slot_status(SLOT_CONTEXT_MENU),
-        SlotStatus::DegradedOverlay
-    );
     let diags = registry.slot_diagnostics();
     let shell_diag = diags
         .iter()
@@ -8082,22 +8077,6 @@ fn slot_diagnostics_preserves_exact_reason_strings_and_status_classification() {
             .as_str()
         )
     );
-    let ctx_diag = diags
-        .iter()
-        .find(|d| d.slot_id == SLOT_CONTEXT_MENU)
-        .expect("context_menu diag");
-    assert_eq!(ctx_diag.status, SlotStatus::DegradedOverlay);
-    assert_eq!(
-        ctx_diag.fallback_reason.as_deref(),
-        Some(
-            format!(
-                "missing native cap {:?}; degraded to OverlayLayer",
-                SunriseCaps::LEYLINE_MENUS
-            )
-            .as_str()
-        )
-    );
-
     // 3. No native cap and no OVERLAY_DCOMP -> Unavailable with exact reason.
     registry.set_caps(SunriseCaps::empty());
     assert_eq!(
@@ -8389,7 +8368,6 @@ fn ui_registries_and_handler_owners_are_scoped_by_plugin_id() {
         is_handler_owned_by, lookup_handler_owner, register_handler_owner,
         unregister_handler_owner, unregister_handler_owners_for_plugin,
     };
-    use sunrise_gpui::splicer::{ContextMenuItem, SimulatedPhoenixHostOps, VNodeMaterializer};
 
     // 1. ChatbarButtonRegistry scoped by (plugin_id, button_id)
     let chatbar = global_chatbar_registry().unwrap_or_else(|| {
@@ -8485,31 +8463,7 @@ fn ui_registries_and_handler_owners_are_scoped_by_plugin_id() {
     assert_eq!(engine.unregister_plugin_rules("plugin-a"), 1);
     assert_eq!(engine.rule_count(), 0);
 
-    // 3. VNodeMaterializer context menu items scoped by (plugin_id, item_id)
-    let host = Arc::new(SimulatedPhoenixHostOps::default());
-    let materializer = VNodeMaterializer::new(host, StyleRefinementPatcher::canonical());
-    materializer.register_context_menu_item(ContextMenuItem {
-        id: "shared-item".to_owned(),
-        plugin_id: "plugin-a".to_owned(),
-        label: "A Action".to_owned(),
-        danger: false,
-        handler_id: 1,
-    });
-    materializer.register_context_menu_item(ContextMenuItem {
-        id: "shared-item".to_owned(),
-        plugin_id: "plugin-b".to_owned(),
-        label: "B Action".to_owned(),
-        danger: true,
-        handler_id: 1,
-    });
-    assert_eq!(materializer.context_menu_items().len(), 2);
-    materializer.unregister_plugin_menu_items("plugin-b");
-    let remaining_items = materializer.context_menu_items();
-    assert_eq!(remaining_items.len(), 1);
-    assert_eq!(remaining_items[0].plugin_id, "plugin-a");
-    assert_eq!(remaining_items[0].label, "A Action");
-
-    // 4. Interaction handler ownership scoped by (plugin_id, handler_id)
+    // 3. Interaction handler ownership scoped by (plugin_id, handler_id)
     let shared_hid = 77_701;
     unregister_handler_owners_for_plugin("plugin-a");
     unregister_handler_owners_for_plugin("plugin-b");

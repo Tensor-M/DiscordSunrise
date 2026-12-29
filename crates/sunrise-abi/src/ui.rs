@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::bridge::BridgeError;
+use crate::store::Snowflake;
 
 pub type NodeId = u32;
 pub type HandlerId = u32;
@@ -21,7 +22,6 @@ pub const SLOT_USER_AREA_PANEL: &str = "user_area.panel";
 pub const SLOT_USER_AREA_BUTTON: &str = "user_area.button";
 pub const SLOT_SERVER_LIST_ITEM: &str = "server_list.item";
 pub const SLOT_PROFILE_BADGE: &str = "profile.badge";
-pub const SLOT_CONTEXT_MENU: &str = "context_menu";
 pub const SLOT_SETTINGS_PAGE: &str = "settings.page";
 
 pub const CANONICAL_SLOTS: &[&str] = &[
@@ -40,7 +40,6 @@ pub const CANONICAL_SLOTS: &[&str] = &[
     SLOT_USER_AREA_BUTTON,
     SLOT_SERVER_LIST_ITEM,
     SLOT_PROFILE_BADGE,
-    SLOT_CONTEXT_MENU,
     SLOT_SETTINGS_PAGE,
 ];
 
@@ -331,6 +330,7 @@ pub enum UiEvent {
     Submit(String),
     TabChange(String),
     Radio(String),
+    MenuClick(MenuTarget),
     Dismiss,
 }
 
@@ -829,12 +829,63 @@ impl PluginTitleBarButtonQuotaTracker {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MenuType {
+    Message,
+    User,
+    Channel,
+    Guild,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MenuTarget {
+    pub menu: MenuType,
+    #[serde(with = "id_text")]
+    pub message_id: Option<Snowflake>,
+    #[serde(with = "id_text")]
+    pub channel_id: Option<Snowflake>,
+    #[serde(with = "id_text")]
+    pub user_id: Option<Snowflake>,
+    #[serde(with = "id_text")]
+    pub guild_id: Option<Snowflake>,
+}
+
+impl MenuTarget {
+    pub fn new(menu: MenuType) -> Self {
+        Self { menu, message_id: None, channel_id: None, user_id: None, guild_id: None }
+    }
+}
+
+mod id_text {
+    use super::Snowflake;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
+
+    pub fn serialize<S: Serializer>(id: &Option<Snowflake>, to: S) -> Result<S::Ok, S::Error> {
+        id.map(|id| id.to_string()).serialize(to)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<Option<Snowflake>, D::Error> {
+        let id = Option::<String>::deserialize(from)?;
+        id.map(|id| id.parse().map_err(D::Error::custom)).transpose()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContextMenuItemSpec {
     pub item_id: String,
     pub plugin_id: String,
+    pub menus: Vec<MenuType>,
     pub label: String,
+    #[serde(default)]
+    pub icon: Option<String>,
+    #[serde(default)]
     pub danger: bool,
+    #[serde(default)]
+    pub disabled: bool,
+    #[serde(default)]
+    pub has_filter: bool,
     pub handler_id: HandlerId,
 }
 

@@ -45,8 +45,7 @@ use sunrise_abi::{
     RVA_GPUI_DIV_NEW, RVA_GPUI_DIV_REQUEST_LAYOUT, RVA_GPUI_STYLE_DEBUG_FMT,
     RVA_GPUI_IMAGE_INTO_ANY, RVA_GPUI_IMAGE_NEW,
     RVA_GPUI_STYLE_DEFAULT, RVA_GPUI_SVG_INTO_ANY, RVA_GPUI_SVG_NEW, RVA_HTTP_CLIENT_POLL,
-    RVA_HTTP_RESPONSE_POLL, RVA_HTTP_TYPING_POLL, RVA_LEYLINE_MENU_COPY,
-    RVA_LEYLINE_TEXT_INPUT_COPY, RVA_LEY_PROGRESS_BAR, RVA_LEY_SPINNER, RVA_LEY_TOOLTIP,
+    RVA_HTTP_RESPONSE_POLL, RVA_HTTP_TYPING_POLL, RVA_LEY_PROGRESS_BAR, RVA_LEY_SPINNER, RVA_LEY_TOOLTIP,
     RVA_MANA_CHECKBOX, RVA_MANA_CX_THEME, RVA_MANA_ICON, RVA_MANA_ICON_INTO_ANY,
     RVA_MANA_PALETTE_GET_TOKEN, RVA_MANA_PALETTE_POOL_64, RVA_MANA_PALETTE_POOL_80,
     RVA_MANA_RADIO, RVA_MANA_SWITCH, RVA_MANA_TEXT, RVA_MANA_THEME_UPDATE, RVA_NATIVE_BADGE_A,
@@ -204,8 +203,6 @@ const STR_STYLE_REFINEMENT: u16 = TAG_STR_BASE + 7;
 const STR_ALLOW_CONCURRENT_SCROLL: u16 = TAG_STR_BASE + 8;
 const STR_BODY_RAN: u16 = TAG_STR_BASE + 9;
 const STR_NO_ENTRY: u16 = TAG_STR_BASE + 10;
-const STR_LEYLINE_MENU: u16 = TAG_STR_BASE + 11;
-const STR_LEYLINE_TEXT_INPUT: u16 = TAG_STR_BASE + 12;
 const STR_LOGOUT_SIDEBAR: u16 = TAG_STR_BASE + 13;
 const STR_US_SIDEBAR_FIXED: u16 = TAG_STR_BASE + 14;
 const STR_FRAME_LATENCY: u16 = TAG_STR_BASE + 15;
@@ -614,9 +611,6 @@ pub fn resolve_binary_with_report(
     let div_new_candidates = find_div_new_candidates(&pe, &xrefs_by_tag, tracking_alloc);
     let div_into_any_candidates =
         find_gpui_div_into_any_candidates(&pe, &xrefs_by_tag, &div_new_candidates, tracking_alloc, tracking_dealloc);
-    let leyline_menu_candidates = find_leyline_copy_candidates(&pe, &xrefs_by_tag, STR_LEYLINE_MENU);
-    let leyline_input_candidates =
-        find_leyline_copy_candidates(&pe, &xrefs_by_tag, STR_LEYLINE_TEXT_INPUT);
     let mana_cx_candidates: Vec<u32> = mana_theme_candidates
         .iter()
         .copied()
@@ -656,8 +650,6 @@ pub fn resolve_binary_with_report(
     let mut caller_query_targets: Vec<u32> = Vec::new();
     caller_query_targets.extend_from_slice(&div_new_candidates);
     caller_query_targets.extend_from_slice(&div_into_any_candidates);
-    caller_query_targets.extend_from_slice(&leyline_menu_candidates);
-    caller_query_targets.extend_from_slice(&leyline_input_candidates);
     caller_query_targets.extend_from_slice(&mana_cx_candidates);
     caller_query_targets.extend_from_slice(&cat_illocon_candidates);
     caller_query_targets.extend_from_slice(&us_frame_candidates);
@@ -688,16 +680,6 @@ pub fn resolve_binary_with_report(
     let mana_cx_theme = pick_highest_caller(&mana_cx_candidates, &batch_callers);
     if let Some(rva) = mana_cx_theme {
         table.rvas.insert(RVA_MANA_CX_THEME.to_owned(), rva as u64);
-    }
-    if let Some(rva) = pick_highest_caller(&leyline_menu_candidates, &batch_callers) {
-        table
-            .rvas
-            .insert(RVA_LEYLINE_MENU_COPY.to_owned(), rva as u64);
-    }
-    if let Some(rva) = pick_highest_caller(&leyline_input_candidates, &batch_callers) {
-        table
-            .rvas
-            .insert(RVA_LEYLINE_TEXT_INPUT_COPY.to_owned(), rva as u64);
     }
 
     if let Some(rva) = solve_asset_source_load(
@@ -1090,6 +1072,7 @@ pub fn resolve_binary_with_report(
     read_all::add_read_all_locators(&pe, &section_index, &mut table);
     add_menu_translate_locators(&pe, &section_index, &mut table);
     crate::expressions::add_expression_locators(&pe, &section_index, &mut table);
+    crate::context_menus::add_locators(&pe, &section_index, &mut table);
     crate::scale_fade::add_locators(&pe, &section_index, &mut table);
     voice_volume::add_volume_locators(&pe, &section_index, &mut table);
     crate::zoom::add_locators(&pe, &section_index, &mut table);
@@ -1384,12 +1367,6 @@ fn compute_resolved_caps(table: &LocatorTable) -> SunriseCaps {
     {
         caps |= SunriseCaps::NATIVE_DIV_SPLICE;
     }
-    if table.rva(RVA_LEYLINE_MENU_COPY).is_some() {
-        caps |= SunriseCaps::LEYLINE_MENUS;
-    }
-    if table.rva(RVA_LEYLINE_TEXT_INPUT_COPY).is_some() {
-        caps |= SunriseCaps::LEYLINE_MODALS;
-    }
     if caps.contains(SunriseCaps::NATIVE_DIV_SPLICE)
         && table.rva(RVA_SETTINGS_SIDEBAR).is_some()
         && table.rva(RVA_US_RENDER_NAV_ITEM).is_some()
@@ -1656,6 +1633,9 @@ fn all_static_rdata_anchors() -> Vec<&'static [u8]> {
         push(s);
     }
     for &s in crate::chat_reply::RDATA_ANCHORS {
+        push(s);
+    }
+    for &s in crate::context_menus::RDATA_ANCHORS {
         push(s);
     }
     for &s in crate::expressions::RDATA_ANCHORS {
@@ -3556,33 +3536,6 @@ fn solve_a11y_tree_snapshot(pe: &PeImage, xrefs: &FxHashMap<u16, Vec<RdataXref>>
         })
         .max_by_key(|&(rva, cnt)| (cnt, pe.find_function(rva).map(|f| f.len()).unwrap_or(0)))
         .map(|(rva, _)| rva)
-}
-
-fn find_leyline_copy_candidates(
-    pe: &PeImage,
-    xrefs: &FxHashMap<u16, Vec<RdataXref>>,
-    str_tag: u16,
-) -> Vec<u32> {
-    let expected_len = STR_ANCHORS[(str_tag - TAG_STR_BASE) as usize].len() as u32;
-    let Some(list) = xrefs.get(&str_tag) else {
-        return Vec::new();
-    };
-    let mut exact = FxHashSet::default();
-    let mut all = FxHashSet::default();
-    for x in list {
-        if let Some(f) = pe.find_function(x.site_rva) {
-            if (80..=300).contains(&f.len()) && (1..=4).contains(&direct_callees(pe, f).len()) {
-                all.insert(f.begin_rva);
-                if x.fat_len == Some(expected_len) {
-                    exact.insert(f.begin_rva);
-                }
-            }
-        }
-    }
-    let chosen = if !exact.is_empty() { exact } else { all };
-    let mut v: Vec<u32> = chosen.into_iter().collect();
-    v.sort_unstable();
-    v
 }
 
 fn solve_settings_sidebar(pe: &PeImage, xrefs: &FxHashMap<u16, Vec<RdataXref>>) -> Option<u32> {

@@ -25,7 +25,7 @@ function snapshotResources(host: ReturnType<typeof createMockHost>) {
     voiceLimit: host.voice.limit === null ? 0 : 1,
     restRespHandlers: host.state.restRespHandlers.length,
     accountListeners: host.account.listeners.size,
-    contextMenuItems: host.state.contextMenuItems.length,
+    contextMenuItems: host.contextMenu.state.items.length,
     templates: host.state.templates.length,
     keptMessages: host.loaded.kept.size,
   };

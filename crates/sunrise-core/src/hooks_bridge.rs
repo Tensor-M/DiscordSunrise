@@ -20,11 +20,11 @@ use sunrise_abi::{
     RVA_COMPOSER_APPS, RVA_COMPOSER_GIFT_MOUNT_RENDER, RVA_DIV_LAYOUT_CORE, RVA_ELEM_ID_GUARD_DROP,
     RVA_ELEM_ID_PUSH, RVA_GATEWAY_DISPATCH_SINGLE, RVA_GATEWAY_LOOKUP, RVA_GATEWAY_REGISTRY_BUILDER,
     RVA_GPUI_APP_REFRESH_WINDOWS, RVA_HTTP_CLIENT_POLL, RVA_HTTP_RESPONSE_POLL,
-    RVA_HTTP_TYPING_POLL, RVA_LEYLINE_MENU_COPY,
+    RVA_HTTP_TYPING_POLL,
     RVA_MANA_CX_THEME, RVA_MANA_PALETTE_POOL_64, RVA_MANA_PALETTE_POOL_80, RVA_NODE_V_FLEX,
     RVA_SETTINGS_ROW_WRAP, RVA_SETTINGS_SIDEBAR_COMMIT, RVA_SETTINGS_SIDEBAR_GROW,
     RVA_TITLE_BAR, RVA_TITLE_BAR_BUTTON, RVA_NODE_RENDER, RVA_NODE_RENDER_PLAIN,
-    GLOBAL_PERSON_PICTURE, RVA_AVATAR_AS_NODE, RVA_AVATAR_GPUI, RVA_CAN_TRANSLATE, RVA_MENU_TRANSLATE_CLICK, RVA_MESSAGE_MENU_ITEMS, RVA_PICKER_EMOJI_CHOSEN, RVA_PICKER_MENU, RVA_PICKER_STICKER_CHOSEN, RVA_AVATAR_IN_PANEL, RVA_SIDEBAR_WIDTH, RVA_PROFILE_WIDTH, RVA_AVATAR_NATIVE, RVA_PROFILE_AVATAR, RVA_PROFILE_AVATAR_OTHER, RVA_PROFILE_NAME,
+    GLOBAL_PERSON_PICTURE, RVA_AVATAR_AS_NODE, RVA_AVATAR_GPUI, RVA_CAN_TRANSLATE, RVA_MENU_BUILD, RVA_MENU_OPEN, RVA_MENU_TRANSLATE_CLICK, RVA_MESSAGE_MENU_ITEMS, RVA_PICKER_EMOJI_CHOSEN, RVA_PICKER_MENU, RVA_PICKER_STICKER_CHOSEN, RVA_AVATAR_IN_PANEL, RVA_SIDEBAR_WIDTH, RVA_PROFILE_WIDTH, RVA_AVATAR_NATIVE, RVA_PROFILE_AVATAR, RVA_PROFILE_AVATAR_OTHER, RVA_PROFILE_NAME,
     RVA_PROFILE_NAME_OTHER,
     RVA_EDIT_PLAN, RVA_EDIT_SAVE,
     RVA_TAFFY_COMPUTE_CHILD_LAYOUT, RVA_TAFFY_NODE_STYLE, RVA_TRACKING_ALLOC,
@@ -82,6 +82,10 @@ use sunrise_gpui::chat_edits::{
     install_plan_edit_orig_ptr, install_save_edit_orig_ptr, plan_edit_hook_target,
     save_edit_hook_target, set_chat_edits_hooked,
 };
+use sunrise_gpui::context_menu::{
+    install_menu_build_orig_ptr, install_menu_open_orig_ptr, menu_build_hook_target,
+    menu_open_hook_target,
+};
 use sunrise_gpui::expression_menu::{
     install_message_menu_items_orig_ptr, install_picker_emoji_chosen_orig_ptr,
     install_picker_menu_orig_ptr, install_picker_sticker_chosen_orig_ptr,
@@ -114,7 +118,6 @@ use sunrise_gpui::slash_commands::{
     install_command_list_orig_ptr, install_command_selected_orig_ptr, install_typed_command_orig_ptr, typed_command_hook_target,
 };
 use sunrise_gpui::slots::BoundsTreeSnapshot;
-use sunrise_gpui::splicer::{install_leyline_menu_orig_ptr, leyline_menu_hook_target};
 use sunrise_gpui::title_bar::{
     install_title_bar_button_orig_ptr, install_title_bar_orig_ptr, title_bar_button_hook_target,
     title_bar_hook_target,
@@ -473,7 +476,6 @@ pub struct ActiveHooksBundle {
     pub gateway_login_detours: Vec<InlineDetour>,
     pub cached_server_detours: Vec<InlineDetour>,
     pub gateway_fallback: Option<GatewayFallbackRegistryHook>,
-    pub leyline_menu_detour: Option<InlineDetour>,
     pub asset_source_detour: Option<InlineDetour>,
     pub settings_sidebar_detour: Option<InlineDetour>,
     pub native_settings_detours: Vec<InlineDetour>,
@@ -523,7 +525,6 @@ impl Default for ActiveHooksBundle {
             gateway_login_detours: Vec::new(),
             cached_server_detours: Vec::new(),
             gateway_fallback: None,
-            leyline_menu_detour: None,
             asset_source_detour: None,
             settings_sidebar_detour: None,
             native_settings_detours: Vec::new(),
@@ -1018,22 +1019,6 @@ impl ActiveHooksBundle {
                 ) {
                     self.seam3_detours.push(d);
                 }
-            }
-        }
-
-        if caps.contains(SunriseCaps::LEYLINE_MENUS)
-            && !is_hook_quarantined(quarantined, "leyline_menu_copy")
-        {
-            if let Some(rva) = locators.rva(RVA_LEYLINE_MENU_COPY) {
-                self.leyline_menu_detour = install_tracked_detour(
-                    module_base,
-                    rva,
-                    leyline_menu_hook_target() as usize,
-                    30,
-                    "leyline_menu_copy",
-                    boot_state,
-                    |tramp| install_leyline_menu_orig_ptr(tramp as *mut c_void),
-                );
             }
         }
 
@@ -2009,7 +1994,7 @@ fn install_expression_menu_hooks(
     quarantined: &[String],
     boot_state: Option<&Arc<BootStateHandle>>,
 ) -> Vec<InlineDetour> {
-    let hooks: [(&str, u32, *const c_void, fn(*mut c_void)); 4] = [
+    let hooks: [(&str, u32, *const c_void, fn(*mut c_void)); 6] = [
         (
             RVA_MESSAGE_MENU_ITEMS,
             110,
@@ -2029,6 +2014,8 @@ fn install_expression_menu_hooks(
             install_picker_sticker_chosen_orig_ptr,
         ),
         (RVA_PICKER_MENU, 111, picker_menu_hook_target(), install_picker_menu_orig_ptr),
+        (RVA_MENU_BUILD, 131, menu_build_hook_target(), install_menu_build_orig_ptr),
+        (RVA_MENU_OPEN, 130, menu_open_hook_target(), install_menu_open_orig_ptr),
     ];
     let install = |(key, id, target, set_orig): (&str, u32, *const c_void, fn(*mut c_void))| {
         install_tracked_detour(

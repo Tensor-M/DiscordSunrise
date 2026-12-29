@@ -1006,7 +1006,7 @@ describe("@sunrise/sdk", () => {
     expect(host.titleBar.buttons.has("f-tb1")).toBe(false);
 
     ui.gui.addContextMenuItem({ id: "f-ctx", label: "Inspect", danger: true, onClick: () => {} });
-    expect(host.state.contextMenuItems).toHaveLength(1);
+    expect(host.contextMenu.state.items).toHaveLength(1);
 
     ui.gui.registerSettingsSection({ id: "f-sec", title: "Sec", description: "Desc", tree: ui.text("body") });
     expect(host.state.settingsSections).toHaveLength(1);
@@ -1018,7 +1018,7 @@ describe("@sunrise/sdk", () => {
 
     ui.gui.clearAll();
     expect(host.state.guiRules.size).toBe(0);
-    expect(host.state.contextMenuItems).toHaveLength(0);
+    expect(host.contextMenu.state.items).toHaveLength(0);
     expect(host.state.settingsSections).toHaveLength(0);
     host.cleanup();
   });

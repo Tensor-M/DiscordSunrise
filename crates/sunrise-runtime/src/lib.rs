@@ -1,5 +1,6 @@
 pub mod commands;
 pub mod error;
+mod events;
 pub mod ipc_rpc;
 pub mod js_host;
 pub mod permissions;
@@ -9,6 +10,7 @@ pub mod slot_evaluator;
 pub mod template_eval;
 pub mod ts_strip;
 pub mod wasm_host;
+mod wasm_info;
 
 pub use commands::{CommandHandler, CommandRegistry, tokenize_slash_command};
 pub use error::RuntimeError;
@@ -48,6 +50,7 @@ pub use wasm_host::{
     DEFAULT_WASM_TABLE_ELEMENT_LIMIT, MAX_CORE_PACKED_STRING_BYTES, WasmArtifactFormat, WasmHost,
     WasmHostConfig, compute_aot_cache_key, detect_wasm_format,
 };
+pub use wasm_info::WasmPluginInfo;
 
 pub fn crate_name() -> &'static str {
     "sunrise-runtime"

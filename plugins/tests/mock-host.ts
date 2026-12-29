@@ -1,5 +1,6 @@
 import { createMockAccount } from "./mock-api/account.ts";
 import { createMockExpressions } from "./mock-api/expressions.ts";
+import { createMockContextMenu } from "./mock-api/context-menu.ts";
 import { createMockDecorate } from "./mock-api/decorate.ts";
 import { createMockLoaded } from "./mock-api/loaded.ts";
 import { createMockMedia } from "./mock-api/media.ts";
@@ -87,7 +88,6 @@ export interface MockHostState {
   guiRules: Map<string, { ruleId: string; selector: string; mode: string; name?: string; payload: any }>;
   svgAssets: Map<string, string>;
   chatbarButtons: Map<string, any>;
-  contextMenuItems: any[];
   settingsSections: any[];
   settingsSchemas: any[];
   modals: Map<string, any>;
@@ -188,6 +188,7 @@ export function createMockHost(pluginId = "test-plugin", permissions = ALL_PERMI
   const loaded = createMockLoaded();
   const media = createMockMedia();
   const outgoing = createMockOutgoing();
+  const contextMenu = createMockContextMenu((handlerId, eventJson) => state.uiHandlers.get(handlerId)?.(eventJson));
   const timers = createMockTimers();
   const titleBar = createMockTitleBar();
   const voice = createMockVoice();
@@ -216,7 +217,6 @@ export function createMockHost(pluginId = "test-plugin", permissions = ALL_PERMI
     guiRules: new Map(),
     svgAssets: new Map(),
     chatbarButtons: new Map(),
-    contextMenuItems: [],
     settingsSections: [],
     settingsSchemas: [],
     modals: new Map(),
@@ -476,6 +476,7 @@ export function createMockHost(pluginId = "test-plugin", permissions = ALL_PERMI
       },
       append(ruleId, selector, nodesJson) {
         state.guiRules.set(ruleId, { ruleId, selector, mode: "append", payload: JSON.parse(nodesJson) });
+      ...contextMenu.raw,
       },
       insertBefore(ruleId, selector, name, nodesJson) {
         state.guiRules.set(ruleId, { ruleId, selector, mode: "insertBefore", name, payload: JSON.parse(nodesJson) });
@@ -505,9 +506,6 @@ export function createMockHost(pluginId = "test-plugin", permissions = ALL_PERMI
       removeChatbarButton(buttonId) {
         state.chatbarButtons.delete(buttonId);
       },
-      addContextMenuItem(itemJson) {
-        state.contextMenuItems.push(JSON.parse(itemJson));
-      },
       registerSettingsSection(sectionJson) {
         state.settingsSections.push(JSON.parse(sectionJson));
       },
@@ -529,7 +527,7 @@ export function createMockHost(pluginId = "test-plugin", permissions = ALL_PERMI
         state.guiRules.clear();
         state.chatbarButtons.clear();
         titleBar.buttons.clear();
-        state.contextMenuItems = [];
+        contextMenu.clear();
         state.settingsSections = [];
         state.modals.clear();
         decorate.clear();
@@ -647,6 +645,7 @@ export function createMockHost(pluginId = "test-plugin", permissions = ALL_PERMI
     presences,
     timers,
     titleBar,
+    contextMenu,
     voice,
     emitGateway(name: string, payload: Record<string, any>, synthetic = false): string {
       const event: GatewayEvent = {

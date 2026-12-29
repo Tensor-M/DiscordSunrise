@@ -1,8 +1,10 @@
 use std::sync::Arc;
 use std::time::Duration;
-use sunrise_abi::{SlotCommitSink, StorageProvider};
+use sunrise_abi::{MenuTarget, MenuType, SlotCommitSink, StorageProvider, UiEvent};
 use sunrise_core::{SunriseCoreSession, SunriseSessionConfig};
 use sunrise_gpui::chatbar::trigger_chatbar_button_click_for_plugin;
+use sunrise_gpui::context_menu::context_menu_items;
+use sunrise_gpui::interaction::emit_owned_ui_event;
 use sunrise_gpui::title_bar_buttons::{click_title_bar_button, title_bar_buttons};
 
 fn plugin_source(tag: &str, target: &str) -> String {
@@ -18,6 +20,7 @@ fn plugin_source(tag: &str, target: &str) -> String {
         ctx.gui.addContextMenuItem(JSON.stringify({{
             item_id: "shared-item",
             plugin_id: "spoofed-owner",
+            menus: ["message"],
             label: "{tag} Item",
             danger: false,
             handler_id: 1
@@ -104,16 +107,8 @@ fn colliding_ui_ids_and_handlers_stay_isolated_and_survive_peer_unload() {
     assert!(rules.iter().any(|r| r.plugin_id == "plugin-a" && r.rule_id == "shared-rule"));
     assert!(rules.iter().any(|r| r.plugin_id == "plugin-b" && r.rule_id == "shared-rule"));
 
-    let menu_items = gpui.splicer.context_menu_items();
-    let item_a = menu_items
-        .iter()
-        .find(|i| i.plugin_id == "plugin-a" && i.id == "shared-item")
-        .expect("plugin-a context menu item present");
-    let item_b = menu_items
-        .iter()
-        .find(|i| i.plugin_id == "plugin-b" && i.id == "shared-item")
-        .expect("plugin-b context menu item present");
-    assert_ne!(item_a.handler_id, item_b.handler_id);
+    let owners = || context_menu_items().into_iter().map(|i| i.plugin_id).collect::<Vec<_>>();
+    assert_eq!(owners(), ["plugin-a", "plugin-b"]);
 
     let tb_buttons = title_bar_buttons();
     assert!(tb_buttons.iter().any(|b| b.plugin_id == "plugin-a" && b.button_id == "shared-tb"));
@@ -135,12 +130,16 @@ fn colliding_ui_ids_and_handlers_stay_isolated_and_survive_peer_unload() {
     assert_eq!(clicks_of("plugin-a").as_deref(), Some("1"));
     assert_eq!(clicks_of("plugin-b").as_deref(), Some("1"));
 
-    // Dispatching host handler tokens via handle_plugin_click routes strictly to each owner.
-    session.handle_plugin_click(item_a.handler_id);
+    let click_menu_item = |plugin_id: &str| {
+        let clicked = UiEvent::MenuClick(MenuTarget::new(MenuType::Message));
+        emit_owned_ui_event(Some(plugin_id), 1, None, None, clicked);
+        assert!(session.wait_for_ui_jobs(Duration::from_secs(15)));
+    };
+    click_menu_item("plugin-a");
     assert_eq!(clicks_of("plugin-a").as_deref(), Some("2"));
     assert_eq!(clicks_of("plugin-b").as_deref(), Some("1"));
 
-    session.handle_plugin_click(item_b.handler_id);
+    click_menu_item("plugin-b");
     assert_eq!(clicks_of("plugin-a").as_deref(), Some("2"));
     assert_eq!(clicks_of("plugin-b").as_deref(), Some("2"));
 
@@ -194,19 +193,10 @@ fn colliding_ui_ids_and_handlers_stay_isolated_and_survive_peer_unload() {
         .list_rules()
         .iter()
         .any(|r| r.plugin_id == "plugin-b"));
-    assert!(gpui
-        .splicer
-        .context_menu_items()
-        .iter()
-        .any(|i| i.plugin_id == "plugin-a" && i.id == "shared-item"));
-    assert!(!gpui
-        .splicer
-        .context_menu_items()
-        .iter()
-        .any(|i| i.plugin_id == "plugin-b"));
+    assert_eq!(owners(), ["plugin-a"]);
 
     // plugin-a's handler still works after plugin-b is unloaded; plugin-b's token is gone.
-    session.handle_plugin_click(item_b.handler_id);
+    click_menu_item("plugin-b");
     assert_eq!(clicks_of("plugin-a").as_deref(), Some("3"));
     assert_eq!(clicks_of("plugin-b").as_deref(), Some("2"));
 

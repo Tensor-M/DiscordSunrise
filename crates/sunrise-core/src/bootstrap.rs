@@ -450,7 +450,6 @@ fn run_entrypoint_bootstrap() {
         peek_message_iat = hooks.peek_message_iat.len(),
         seam1 = hooks.seam1_detours.len(),
         seam3 = hooks.seam3_detours.len(),
-        leyline = hooks.leyline_menu_detour.is_some(),
         asset_load = hooks.asset_source_detour.is_some(),
         settings_sidebar_sunrise = hooks.settings_sidebar_detour.is_some(),
         native_settings = hooks.native_settings_detours.len(),

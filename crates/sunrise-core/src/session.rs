@@ -27,6 +27,7 @@ use sunrise_data::{
 };
 use sunrise_gpui::FrameStepOutput;
 use sunrise_gpui::chatbar::register_chatbar_click_callback;
+use sunrise_gpui::context_menu::register_fit_menu_items;
 use sunrise_gpui::drawer::{
     DiagnosticsSnapshot, DrawerCommand, DrawerPluginEntry, DrawerThemeEntry,
 };
@@ -54,9 +55,10 @@ use sunrise_hooks::telemetry_guard::{
 use sunrise_hooks::unblocked_analytics;
 use sunrise_runtime::{
     ExternalFetchHandler, IpcRpcClient, JsHostConfig, PermissionBroker, RuntimeConfig,
-    RuntimeError, SlotEvalResult, SunriseRuntime, WasmHostConfig,
+    RuntimeError, SlotEvalResult, SunriseRuntime, WasmHostConfig, WasmPluginInfo,
 };
 
+mod menus;
 mod outgoing;
 mod web_requests;
 
@@ -65,6 +67,7 @@ use crate::error::CoreError;
 use crate::plugin_settings;
 use crate::slow_plugins::SlowPlugins;
 use crate::ui_worker::{UiJob, UiWorker};
+use menus::MenuFilters;
 use outgoing::OutgoingMessages;
 use web_requests::{TypedServers, WebRequests};
 
@@ -277,6 +280,7 @@ pub struct SunriseCoreSession {
     build_version: String,
     ui_worker: OnceLock<UiWorker>,
     typed_servers: TypedServers,
+    menu_filters: MenuFilters,
     outgoing: OutgoingMessages,
     slow_plugins: SlowPlugins,
     snapshot_sync_count: AtomicU64,
@@ -478,6 +482,7 @@ impl SunriseCoreSession {
             build_version: config.build_version,
             ui_worker: OnceLock::new(),
             typed_servers,
+            menu_filters: MenuFilters::default(),
             outgoing: OutgoingMessages::default(),
             slow_plugins: SlowPlugins::default(),
             snapshot_sync_count: AtomicU64::new(0),
@@ -1434,7 +1439,7 @@ impl SunriseCoreSession {
     ) -> Result<String, CoreError> {
         let bytes = std::fs::read(wasm_path)?;
         let host = self.runtime.wasm_host();
-        let mut info = host.describe_wasm_plugin(&bytes)?;
+        let mut info = WasmPluginInfo::read(&bytes)?;
         validate_plugin_id(&info.id)?;
         let is_taken = self
             .plugin_sources
@@ -1492,7 +1497,7 @@ impl SunriseCoreSession {
             builtin: true,
             is_wasm: true,
             permissions: broker.permissions(),
-            subscribed_events: Vec::new(),
+            subscribed_events: info.events.clone(),
         };
         self.plugin_sources.write().insert(
             manifest.id.clone(),
@@ -2627,6 +2632,11 @@ impl SunriseCoreSession {
         });
         register_command_host(Arc::new(SessionCommands(Arc::downgrade(self))));
         let weak = Arc::downgrade(self);
+        register_fit_menu_items(move |target, items| match weak.upgrade() {
+            Some(session) => session.fit_menu_items(target, items),
+            None => (target, Vec::new()),
+        });
+        let weak = Arc::downgrade(self);
         register_plugin_click_callback(move |handler_id| {
             if let Some(session) = weak.upgrade() {
                 session.queue_ui_job(UiJob::PluginClick(handler_id));
@@ -2788,6 +2798,7 @@ impl SunriseCoreSession {
         entry: &str,
     ) -> Result<(), RuntimeError> {
         let plugin_id = manifest.id.clone();
+        self.menu_filters.forget(&plugin_id);
         let started = self
             .runtime
             .load_js_plugin_with_broker(manifest, broker, source, entry);

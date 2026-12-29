@@ -37,14 +37,6 @@ pub struct Decoration {
     pub style: Option<StyleProps>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MessageMenuItem {
-    pub plugin_id: String,
-    pub handler_id: HandlerId,
-    pub label: String,
-    pub icon: Option<String>,
-}
-
 pub trait RowDecorator: Send + Sync {
     fn can_replace_status_dots(&self) -> bool {
         false
@@ -93,32 +85,6 @@ pub trait RowDecorator: Send + Sync {
     }
 
     fn hide_menu_translate(
-        &self,
-        _plugin_id: &str,
-        _handler_id: HandlerId,
-    ) -> Result<(), BridgeError> {
-        Err(unavailable())
-    }
-
-    fn can_add_message_menu_item(&self) -> bool {
-        false
-    }
-
-    fn add_message_menu_item(&self, _item: MessageMenuItem) -> Result<(), BridgeError> {
-        Err(unavailable())
-    }
-
-    fn show_message_menu_item(
-        &self,
-        _plugin_id: &str,
-        _handler_id: HandlerId,
-        _ids: Option<Vec<Snowflake>>,
-        _is_shown: bool,
-    ) -> Result<(), BridgeError> {
-        Err(unavailable())
-    }
-
-    fn remove_message_menu_item(
         &self,
         _plugin_id: &str,
         _handler_id: HandlerId,
