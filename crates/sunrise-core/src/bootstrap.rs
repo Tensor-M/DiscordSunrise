@@ -534,7 +534,7 @@ fn boot_plugins_and_themes_background(
         tracing::warn!("plugins and themes stay off after a crash that no hook caused");
         0
     } else {
-        session.use_themes(discover_themes_dir())
+        session.use_themes()
     };
     let mut js_loaded = 0usize;
     if let Some(dist_dir) = discover_plugins_dist_dir(data_dir) {
@@ -746,22 +746,6 @@ fn discover_marketplace_dir(data_dir: &Path) -> Option<PathBuf> {
         for ancestor in dll_dir.ancestors().take(4) {
             let candidate = ancestor.join("marketplace");
             if candidate.join("index.json").is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    None
-}
-
-fn discover_themes_dir() -> Option<PathBuf> {
-    if let Some(dll_dir) = current_dll_directory() {
-        let sibling = dll_dir.join("themes");
-        if sibling.is_dir() {
-            return Some(sibling);
-        }
-        for ancestor in dll_dir.ancestors().take(4) {
-            let candidate = ancestor.join("plugins").join("themes");
-            if candidate.is_dir() {
                 return Some(candidate);
             }
         }

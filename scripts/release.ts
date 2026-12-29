@@ -111,7 +111,7 @@ run([process.execPath, "run", "--cwd", "plugins", "build"]);
 build();
 build({ SUNRISE_CORE_DLL: join(targetDir, "release", "sunrise_core.dll") });
 
-// Sunrise looks for its plugins, themes and catalog in these places next to the DLL.
+// Sunrise looks for its plugins and catalog in these places next to the DLL.
 await rm(distDir, { recursive: true, force: true });
 await mkdir(distDir, { recursive: true });
 for (const file of ["sunrise.exe", "sunrise-launcher.exe", "sunrise_core.dll"]) {
@@ -119,7 +119,6 @@ for (const file of ["sunrise.exe", "sunrise-launcher.exe", "sunrise_core.dll"]) 
 }
 for (const path of [
   "plugins/dist",
-  "plugins/themes",
   "marketplace/index.json",
   "marketplace/packages",
 ]) {

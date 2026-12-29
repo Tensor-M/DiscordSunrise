@@ -12,6 +12,11 @@ use super::{CONFIG_ENABLED_THEMES, SunriseCoreSession};
 
 pub(super) const QUICK_CSS: &str = "quick-css.user";
 const WAIT_FOR_SAVE: Duration = Duration::from_millis(100);
+const INCLUDED: [(&str, &str); 3] = [
+    ("midnight.sunrise.css", include_str!("../../../../plugins/themes/midnight.sunrise.css")),
+    ("minimal.sunrise.css", include_str!("../../../../plugins/themes/minimal.sunrise.css")),
+    ("slate.sunrise.css", include_str!("../../../../plugins/themes/slate.sunrise.css")),
+];
 const NOT_COLORS: [&str; 14] = [
     "--font-primary",
     "--font-display",
@@ -57,17 +62,16 @@ impl SunriseCoreSession {
         self.data_dir().join("themes")
     }
 
-    pub fn use_themes(self: &Arc<Self>, included: Option<PathBuf>) -> usize {
+    pub fn use_themes(self: &Arc<Self>) -> usize {
         let own = self.themes_folder();
         if let Err(err) = std::fs::create_dir_all(&own) {
             tracing::warn!(error = %err, folder = %own.display(), "could not make the themes folder");
         }
-        let folders: Vec<PathBuf> = included.into_iter().chain([own.clone()]).collect();
-        let count = self.read_themes_again(&folders);
+        let count = self.read_themes_again();
         let session = Arc::downgrade(self);
         let watcher = sunrise_css::watch_folder(&own, WAIT_FOR_SAVE, move || {
             if let Some(session) = session.upgrade() {
-                session.read_themes_again(&folders);
+                session.read_themes_again();
             }
         });
         match watcher {
@@ -100,22 +104,33 @@ impl SunriseCoreSession {
         self.start_stylesheet_watcher(vec![file], Duration::from_millis(25)).is_ok()
     }
 
-    fn read_themes_again(&self, folders: &[PathBuf]) -> usize {
-        let files = folders.iter().filter_map(|folder| css_files(folder).ok()).flatten();
-        let files: BTreeMap<String, PathBuf> = files.map(|file| (theme_id(&file), file)).collect();
+    fn read_themes_again(&self) -> usize {
+        let own = css_files(&self.themes_folder()).unwrap_or_default();
+        let own: BTreeMap<String, PathBuf> =
+            own.into_iter().map(|file| (theme_id(&file), file)).collect();
+        let included: BTreeMap<String, (&Path, &str)> = INCLUDED
+            .iter()
+            .map(|&(file, css)| (theme_id(Path::new(file)), (Path::new(file), css)))
+            .filter(|(id, _)| !own.contains_key(id))
+            .collect();
         for theme in self.loaded_themes() {
-            if !files.contains_key(&theme.id) {
+            if !own.contains_key(&theme.id) && !included.contains_key(&theme.id) {
                 self.forget_theme(&theme.id);
             }
         }
         let turned_on = self.load_string_set_config(CONFIG_ENABLED_THEMES);
-        for (id, file) in &files {
+        for (id, (file, css)) in &included {
+            if let Err(err) = self.load_theme(file, css, turned_on.contains(id)) {
+                tracing::warn!(error = %err, theme = %id, "could not load a theme");
+            }
+        }
+        for (id, file) in &own {
             if let Err(err) = self.load_theme_file_inner(file, turned_on.contains(id)) {
                 tracing::warn!(error = %err, file = %file.display(), "could not read a theme");
             }
         }
         self.sync_native_settings_snapshot();
-        files.len()
+        own.len() + included.len()
     }
 
     fn forget_theme(&self, id: &str) {
@@ -241,32 +256,30 @@ mod tests {
     fn themes_follow_their_files() {
         let tmp = tempfile::tempdir().unwrap();
         let session = SunriseCoreSession::new(SunriseSessionConfig::headless(tmp.path())).unwrap();
-        let included = tmp.path().join("included");
-        std::fs::create_dir(&included).unwrap();
-        std::fs::write(included.join("dusk.sunrise.css"), ":root { --bg-primary: #111111; }").unwrap();
-        assert_eq!(session.use_themes(Some(included)), 1);
+        assert_eq!(session.use_themes(), INCLUDED.len());
 
         let color = || {
             let gpui = session.bridge().gpui();
             let colors = ThemeColors::of(gpui.scope_tree.read().merged_stylesheet());
-            colors.dark.get("bg-primary").map(|color| color[0])
+            colors.dark.get("background-primary").map(|color| color[0])
         };
         let names = || -> Vec<String> {
             session.loaded_themes().into_iter().map(|theme| theme.name).collect()
         };
-        assert_eq!((names(), color()), (vec!["dusk".to_owned()], None));
+        assert_eq!((names().len(), color()), (INCLUDED.len(), None));
         let turn = |theme_id: &str, enabled: bool| {
             let theme_id = theme_id.to_owned();
             session.apply_drawer_command(&DrawerCommand::ToggleTheme { theme_id, enabled });
         };
-        turn("dusk", true);
-        assert_eq!(color(), Some(0x11));
+        turn("slate", true);
+        let slate = color();
+        assert!(slate.is_some());
 
-        let own = session.themes_folder().join("dusk.css");
-        std::fs::write(&own, "\u{feff}/** @name Own */ :root { --bg-primary: #222222; }").unwrap();
+        let own = session.themes_folder().join("slate.css");
+        std::fs::write(&own, "\u{feff}/** @name Own */ :root { --background-primary: #222222; }").unwrap();
         wait_for("an own file wins over the included one", || color() == Some(0x22));
-        assert_eq!(names(), ["Own"]);
-        std::fs::write(&own, ":root { --bg-primary: #333333; }\n#rail { order: 1; }").unwrap();
+        assert!(names().contains(&"Own".to_owned()) && names().len() == INCLUDED.len());
+        std::fs::write(&own, ":root { --background-primary: #333333; }\n#rail { order: 1; }").unwrap();
         wait_for("an edit shows", || color() == Some(0x33));
         wait_for("so do its mistakes", || {
             let themes = session.loaded_themes();
@@ -274,8 +287,8 @@ mod tests {
                 == ["Line 2: \"order: 1\" does nothing"]
         });
         std::fs::remove_file(&own).unwrap();
-        wait_for("the included one is back", || color() == Some(0x11));
-        turn("dusk", false);
+        wait_for("the included one is back", || color() == slate);
+        turn("slate", false);
         assert_eq!(color(), None);
     }
 }
