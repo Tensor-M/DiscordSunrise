@@ -1,6 +1,6 @@
 use parking_lot::Mutex;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use std::sync::Arc;
 
 pub const SIDEBAR_ENTRY_SIZE: usize = 168;
@@ -60,10 +60,8 @@ pub type FnRawVec168Grow = unsafe extern "C" fn(vec: *mut RawVec168);
 
 static ORIG_SETTINGS_SIDEBAR_BUILD: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static PHOENIX_RAW_VEC_168_GROW: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
-static SETTINGS_SPLICE_ENABLED: AtomicBool = AtomicBool::new(true);
 static SETTINGS_SPLICE_COUNT: AtomicU64 = AtomicU64::new(0);
 static SETTINGS_CLICK_COUNT: AtomicU64 = AtomicU64::new(0);
-static SUNRISE_ICON_ID: AtomicU16 = AtomicU16::new(SUNRISE_SETTINGS_DEFAULT_ICON);
 static SETTINGS_CLICK_CALLBACK: Mutex<Option<Arc<dyn Fn() + Send + Sync>>> = Mutex::new(None);
 
 unsafe extern "C" fn sunrise_noop_drop(_data: *mut c_void) {
@@ -127,18 +125,6 @@ pub fn install_settings_sidebar_orig_ptrs(build_orig: *mut c_void, grow_fn: *mut
 
 pub fn register_settings_click_callback(cb: impl Fn() + Send + Sync + 'static) {
     *SETTINGS_CLICK_CALLBACK.lock() = Some(Arc::new(cb));
-}
-
-pub fn set_settings_sidebar_splice_enabled(enabled: bool) {
-    SETTINGS_SPLICE_ENABLED.store(enabled, Ordering::Release);
-}
-
-pub fn is_settings_sidebar_splice_enabled() -> bool {
-    SETTINGS_SPLICE_ENABLED.load(Ordering::Relaxed)
-}
-
-pub fn set_sunrise_settings_icon(icon_id: u16) {
-    SUNRISE_ICON_ID.store(icon_id, Ordering::Release);
 }
 
 pub fn settings_sidebar_splice_count() -> u64 {
@@ -372,7 +358,7 @@ pub unsafe fn splice_sunrise_under_phoenix(
     } else if phoenix_icon != 0 {
         phoenix_icon
     } else {
-        SUNRISE_ICON_ID.load(Ordering::Relaxed)
+        SUNRISE_SETTINGS_DEFAULT_ICON
     };
 
     let tail_count = vec_ref.len - insert_at;
@@ -401,19 +387,17 @@ pub unsafe extern "C" fn sunrise_settings_sidebar_build_detour(
     sunrise_abi::ffi_guard!(
         "sunrise_settings_sidebar_build_detour",
         {
-            if SETTINGS_SPLICE_ENABLED.load(Ordering::Relaxed) {
-                let grow_raw = PHOENIX_RAW_VEC_168_GROW.load(Ordering::Acquire);
-                let grow_fn = if grow_raw.is_null() {
-                    None
-                } else {
-                    Some(unsafe { std::mem::transmute::<*mut c_void, FnRawVec168Grow>(grow_raw) })
-                };
-                let _ = unsafe { splice_sunrise_under_phoenix(scroll_vec, grow_fn) };
-                let sunrise_active = crate::native_settings::is_sunrise_settings_page_active();
-                unsafe {
-                    sync_raw_vec_selection(fixed_vec, sunrise_active);
-                    sync_raw_vec_selection(scroll_vec, sunrise_active);
-                }
+            let grow_raw = PHOENIX_RAW_VEC_168_GROW.load(Ordering::Acquire);
+            let grow_fn = if grow_raw.is_null() {
+                None
+            } else {
+                Some(unsafe { std::mem::transmute::<*mut c_void, FnRawVec168Grow>(grow_raw) })
+            };
+            let _ = unsafe { splice_sunrise_under_phoenix(scroll_vec, grow_fn) };
+            let sunrise_active = crate::native_settings::is_sunrise_settings_page_active();
+            unsafe {
+                sync_raw_vec_selection(fixed_vec, sunrise_active);
+                sync_raw_vec_selection(scroll_vec, sunrise_active);
             }
             let _ = crate::native_settings::flush_pending_gpui_app_refresh(app);
             let orig_raw = ORIG_SETTINGS_SIDEBAR_BUILD.load(Ordering::Acquire);
