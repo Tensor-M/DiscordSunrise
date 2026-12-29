@@ -3,13 +3,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use sunrise_abi::{CompiledStylesheet, StylesheetRegistry, ThemeImportDiagnostic};
-use sunrise_css::parse_stylesheet;
+use sunrise_abi::{CompiledStylesheet, LayerOrder, StylesheetRegistry, ThemeImportDiagnostic};
+use sunrise_css::{WatchSource, parse_stylesheet};
 use sunrise_gpui::fonts::ThemeFonts;
 use sunrise_gpui::theme_colors::{are_theme_colors_found, hard_to_read, unknown_colors};
 
 use super::{CONFIG_ENABLED_THEMES, SunriseCoreSession};
 
+pub(super) const QUICK_CSS: &str = "quick-css.user";
 const WAIT_FOR_SAVE: Duration = Duration::from_millis(100);
 const NOT_COLORS: [&str; 14] = [
     "--font-primary",
@@ -74,6 +75,26 @@ impl SunriseCoreSession {
             Err(err) => tracing::warn!(error = %err, "changed themes only show after a restart"),
         }
         count
+    }
+
+    pub(super) fn quick_css_file(&self) -> PathBuf {
+        self.data_dir().join("quick.sunrise.css")
+    }
+
+    pub fn use_quick_css(&self) -> bool {
+        let path = self.quick_css_file();
+        let Ok(css) = read_css(&path) else {
+            return false;
+        };
+        self.bridge.gpui().drawer.lock().quick_css = css;
+        let file = WatchSource {
+            id: QUICK_CSS.to_owned(),
+            path,
+            layer: LayerOrder::User,
+            is_legacy_theme: false,
+            alias_map: None,
+        };
+        self.start_stylesheet_watcher(vec![file], Duration::from_millis(25)).is_ok()
     }
 
     fn read_themes_again(&self, folders: &[PathBuf]) -> usize {
@@ -175,6 +196,31 @@ mod tests {
             assert!(started.elapsed() < Duration::from_secs(20), "{what}");
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    fn typed_css_is_there_after_a_restart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let start = || SunriseCoreSession::new(SunriseSessionConfig::headless(tmp.path())).unwrap();
+        let color = |session: &SunriseCoreSession| {
+            let gpui = session.bridge().gpui();
+            let colors = ThemeColors::of(gpui.scope_tree.read().merged_stylesheet());
+            colors.dark.get("bg-primary").map(|color| color[0])
+        };
+        let css = ":root { --bg-primary: #445566; }".to_owned();
+        let session = start();
+        assert!(!session.use_quick_css());
+        session.apply_drawer_command(&DrawerCommand::ApplyQuickCss { css: css.clone() });
+        assert_eq!(color(&session), Some(0x44));
+        drop(session);
+
+        let session = start();
+        assert_eq!(color(&session), None);
+        assert!(session.use_quick_css());
+        assert_eq!(color(&session), Some(0x44));
+        assert_eq!(session.bridge().gpui().drawer.lock().quick_css, css);
+        session.apply_drawer_command(&DrawerCommand::ApplyQuickCss { css: String::new() });
+        assert_eq!(color(&session), None);
     }
 
     #[test]

@@ -2891,7 +2891,7 @@ impl SunriseCoreSession {
                 let sheet = compile_stylesheet_with_options(
                     css,
                     &CompileOptions {
-                        id: "quick-css.user",
+                        id: theme_files::QUICK_CSS,
                         default_layer: LayerOrder::User,
                         base_dir: Some(self.data_dir()),
                         load_fonts: false,
@@ -2899,6 +2899,9 @@ impl SunriseCoreSession {
                     },
                 );
                 let _ = self.bridge.upsert_stylesheet(sheet);
+                if let Err(err) = std::fs::write(self.quick_css_file(), css) {
+                    tracing::warn!(error = %err, "could not save the QuickCSS");
+                }
             }
             DrawerCommand::ToggleTheme { theme_id, enabled } => {
                 let _ = self.bridge.set_stylesheet_enabled(theme_id, *enabled);

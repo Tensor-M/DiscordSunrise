@@ -6,9 +6,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
 use sunrise_abi::{
-    BootPhase, BootStage, LayerOrder, LocatorTable, OFF_MANA_CHECKBOX_DESC_SIZE,
+    BootPhase, BootStage, LocatorTable, OFF_MANA_CHECKBOX_DESC_SIZE,
     OFF_MANA_RADIO_DESC_SIZE, OFF_MANA_SWITCH_DESC_SIZE, OFF_STYLE_SIZE, RVA_ANY_ELEMENT_DROP,
     RVA_DIV_SET_ID_STR, RVA_DIV_SET_TEXT, RVA_GPUI_SVG_INTO_ANY, RVA_GPUI_IMAGE_INTO_ANY, RVA_MANA_SCALE_FADE,
     RVA_GPUI_IMAGE_NEW, RVA_GPUI_SVG_NEW,
@@ -16,7 +15,6 @@ use sunrise_abi::{
     RVA_MANA_TEXT, RVA_SHARED_STRING_INTO_ANY, SunriseCaps, is_sandbox_isolated,
     OFF_INTERACTIVITY_HITBOX, RVA_DIV_SET_LABEL, RVA_DIV_SET_TOOLTIP,
 };
-use sunrise_css::WatchSource;
 use sunrise_data::CATALOG_URL;
 use sunrise_gpui::chat_edits::is_chat_edits_hook_installed;
 use sunrise_gpui::slash_commands::is_slash_commands_hook_installed;
@@ -568,21 +566,7 @@ fn boot_plugins_and_themes_background(
         }
     }
 
-    let mut watcher_active = false;
-    let quick_css_path = data_dir.join("quick.sunrise.css");
-    if quick_css_path.is_file() {
-        let quick_css = WatchSource {
-            id: "quick-css.file".to_owned(),
-            path: quick_css_path,
-            layer: LayerOrder::User,
-            is_legacy_theme: false,
-            alias_map: None,
-        };
-        watcher_active = session
-            .start_stylesheet_watcher(vec![quick_css], Duration::from_millis(25))
-            .is_ok();
-    }
-
+    let watcher_active = session.use_quick_css();
     session.sync_native_settings_snapshot();
     let marketplace_entries = session
         .marketplace()
