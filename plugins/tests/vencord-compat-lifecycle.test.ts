@@ -3,7 +3,6 @@ import { ui } from "@sunrise/sdk";
 import {
   Badges,
   ChatButtons,
-  ContextMenu,
   HeaderBar,
   MessageAccessories,
   MessageDecorations,
@@ -32,9 +31,7 @@ describe("@sunrise/vencord-compat start, stop and events", () => {
           execute: () => "ok",
         },
       ],
-      contextMenus: {
-        "guard-menu": (items) => [...items, ui.text("Guard")],
-      },
+      onBeforeMessageSend: () => {},
       renderMessageAccessory: () => ui.text("GuardAcc"),
       badges: [{ id: "guard-badge", render: () => ui.badge("G") }],
       flux: {
@@ -64,7 +61,7 @@ describe("@sunrise/vencord-compat start, stop and events", () => {
       plugin.start();
       expect(startCount).toBe(1);
       expect(host.state.commands.size).toBe(1);
-      expect(ContextMenu.build("guard-menu").length).toBe(1);
+      expect(host.outgoing.listening).toBe(1);
       expect(MessageAccessories.list().length).toBe(1);
       expect(Badges.list().length).toBe(1);
       expect(host.state.gatewayHandlers.length).toBe(1);
@@ -78,7 +75,7 @@ describe("@sunrise/vencord-compat start, stop and events", () => {
       expect(stopCount).toBe(1);
       expect(cleanupCount).toBe(1);
       expect(host.state.commands.size).toBe(0);
-      expect(ContextMenu.build("guard-menu").length).toBe(0);
+      expect(host.outgoing.listening).toBe(0);
       expect(MessageAccessories.list().length).toBe(0);
       expect(Badges.list().length).toBe(0);
       expect(host.state.gatewayHandlers.length).toBe(0);
@@ -90,7 +87,7 @@ describe("@sunrise/vencord-compat start, stop and events", () => {
       plugin.start();
       expect(startCount).toBe(2);
       expect(host.state.commands.size).toBe(1);
-      expect(ContextMenu.build("guard-menu").length).toBe(1);
+      expect(host.outgoing.listening).toBe(1);
       expect(MessageAccessories.list().length).toBe(1);
       expect(Badges.list().length).toBe(1);
       expect(host.state.gatewayHandlers.length).toBe(1);
@@ -125,9 +122,7 @@ describe("@sunrise/vencord-compat start, stop and events", () => {
           execute: () => "ok",
         },
       ],
-      contextMenus: {
-        "rb-menu": (items) => [...items, ui.text("RB")],
-      },
+      onBeforeMessageSend: () => {},
       renderMessageAccessory: () => ui.text("RBAcc"),
       renderChatBarButton: () => ui.button("RBChat"),
       renderHeaderBarButton: () => ui.button("RBHdr"),
@@ -155,7 +150,7 @@ describe("@sunrise/vencord-compat start, stop and events", () => {
       // Zero leaked registrations after failed start.
       expect(host.state.styles.has(`${plugin.id}.managed`)).toBe(false);
       expect(host.state.commands.size).toBe(0);
-      expect(ContextMenu.build("rb-menu").length).toBe(0);
+      expect(host.outgoing.listening).toBe(0);
       expect(MessageAccessories.list().length).toBe(0);
       expect(ChatButtons.list().length).toBe(0);
       expect(HeaderBar.list().length).toBe(0);
@@ -174,7 +169,7 @@ describe("@sunrise/vencord-compat start, stop and events", () => {
       expect(startAttempts).toBe(2);
       expect(host.state.styles.has(`${plugin.id}.managed`)).toBe(true);
       expect(host.state.commands.size).toBe(1);
-      expect(ContextMenu.build("rb-menu").length).toBe(1);
+      expect(host.outgoing.listening).toBe(1);
       expect(MessageAccessories.list().length).toBe(1);
       expect(Badges.list().length).toBe(1);
       expect(host.state.gatewayHandlers.length).toBe(1);
@@ -194,7 +189,7 @@ describe("@sunrise/vencord-compat start, stop and events", () => {
     const plugin = definePlugin({
       name: "RollbackMidStart",
       description: "Verifies rollback when flux registration fails mid-startup",
-      permissions: ["STORE_READ", "UI_SLOTS", "COMMANDS"],
+      permissions: ["STORE_READ", "UI_SLOTS", "COMMANDS", "MESSAGE_SEND"],
       commands: [
         {
           name: "mid-cmd",
@@ -202,9 +197,7 @@ describe("@sunrise/vencord-compat start, stop and events", () => {
           execute: () => "ok",
         },
       ],
-      contextMenus: {
-        "mid-menu": (items) => [...items, ui.text("Mid")],
-      },
+      onBeforeMessageSend: () => {},
       renderMessageDecoration: () => ui.badge("Mid"),
       badges: [{ id: "mid-badge", render: () => ui.badge("M") }],
       flux: {
@@ -217,7 +210,7 @@ describe("@sunrise/vencord-compat start, stop and events", () => {
       expect(() => plugin.start()).toThrow(/GATEWAY_LISTEN/);
 
       expect(host.state.commands.size).toBe(0);
-      expect(ContextMenu.build("mid-menu").length).toBe(0);
+      expect(host.outgoing.listening).toBe(0);
       expect(MessageDecorations.list().length).toBe(0);
       expect(Badges.list().length).toBe(0);
       expect(host.state.gatewayHandlers.length).toBe(0);
@@ -248,9 +241,7 @@ describe("@sunrise/vencord-compat start, stop and events", () => {
           execute: () => "ok",
         },
       ],
-      contextMenus: {
-        "iso-menu": (items) => [...items, ui.text("Iso")],
-      },
+      onBeforeMessageSend: () => {},
       renderMessageAccessory: () => ui.text("IsoAcc"),
       badges: [{ id: "iso-badge", render: () => ui.badge("I") }],
       flux: {
@@ -270,7 +261,7 @@ describe("@sunrise/vencord-compat start, stop and events", () => {
     try {
       plugin.start();
       expect(host.state.commands.size).toBe(1);
-      expect(ContextMenu.build("iso-menu").length).toBe(1);
+      expect(host.outgoing.listening).toBe(1);
       expect(MessageAccessories.list().length).toBe(1);
       expect(Badges.list().length).toBe(1);
       expect(host.state.gatewayHandlers.length).toBe(1);
@@ -292,7 +283,7 @@ describe("@sunrise/vencord-compat start, stop and events", () => {
 
       // Every remaining disposer ran despite the earlier throws.
       expect(host.state.commands.size).toBe(0);
-      expect(ContextMenu.build("iso-menu").length).toBe(0);
+      expect(host.outgoing.listening).toBe(0);
       expect(MessageAccessories.list().length).toBe(0);
       expect(Badges.list().length).toBe(0);
       expect(host.state.gatewayHandlers.length).toBe(0);
