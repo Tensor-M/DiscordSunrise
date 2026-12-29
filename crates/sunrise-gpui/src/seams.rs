@@ -19,7 +19,8 @@ use crate::zoom::{zoom, zoomed_line_with, zoomed_with};
 pub use crate::theme_tokens::{ColorToken, ManaThemeTokens, parse_css_rgba_token};
 
 pub type FnManaCxTheme = unsafe extern "C" fn(*mut u8) -> *mut u8;
-pub type FnManaPalettePool = unsafe extern "C" fn(*mut u8, *mut u8, *const u8) -> *mut u8;
+pub type FnManaPalettePool =
+    unsafe extern "C" fn(*mut u8, *mut u8, *const u8, *mut c_void) -> *mut u8;
 
 static GLOBAL_SEAM_COORDINATOR: OnceLock<Arc<SeamCoordinator>> = OnceLock::new();
 static ORIG_MANA_CX_THEME: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
@@ -1464,6 +1465,7 @@ pub unsafe extern "C" fn sunrise_mana_palette_pool_80_detour(
     out_sret: *mut u8,
     pool_ctx: *mut u8,
     key_ptr: *const u8,
+    builder: *mut c_void,
 ) -> *mut u8 {
     sunrise_abi::ffi_guard!(
         "sunrise_mana_palette_pool_80_detour",
@@ -1473,7 +1475,7 @@ pub unsafe extern "C" fn sunrise_mana_palette_pool_80_detour(
             return out_sret;
         }
         let orig: FnManaPalettePool = unsafe { std::mem::transmute(orig_raw) };
-        let res = unsafe { orig(out_sret, pool_ctx, key_ptr) };
+        let res = unsafe { orig(out_sret, pool_ctx, key_ptr, builder) };
         if SEAM1_PATCH_ACTIVE.load(Ordering::Relaxed) {
             if let Some(seams) = GLOBAL_SEAM_COORDINATOR.get() {
                 if !res.is_null() && seams.has_palette_token_offsets() {
@@ -1495,6 +1497,7 @@ pub unsafe extern "C" fn sunrise_mana_palette_pool_64_detour(
     out_sret: *mut u8,
     pool_ctx: *mut u8,
     key_ptr: *const u8,
+    builder: *mut c_void,
 ) -> *mut u8 {
     sunrise_abi::ffi_guard!(
         "sunrise_mana_palette_pool_64_detour",
@@ -1504,7 +1507,7 @@ pub unsafe extern "C" fn sunrise_mana_palette_pool_64_detour(
             return out_sret;
         }
         let orig: FnManaPalettePool = unsafe { std::mem::transmute(orig_raw) };
-        let res = unsafe { orig(out_sret, pool_ctx, key_ptr) };
+        let res = unsafe { orig(out_sret, pool_ctx, key_ptr, builder) };
         if SEAM1_PATCH_ACTIVE.load(Ordering::Relaxed) {
             if let Some(seams) = GLOBAL_SEAM_COORDINATOR.get() {
                 if !res.is_null() && seams.has_palette_token_offsets() {

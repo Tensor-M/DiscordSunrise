@@ -1166,10 +1166,12 @@ fn phoenix_element_id_sso_static_arc_and_live_detour_abis() {
         out_sret: *mut u8,
         pool_ctx: *mut u8,
         key_ptr: *const u8,
+        builder: *mut std::ffi::c_void,
     ) -> *mut u8 {
         unsafe {
             *(out_sret as *mut usize) = pool_ctx as usize;
             *(out_sret.add(8) as *mut usize) = key_ptr as usize;
+            *(out_sret.add(16) as *mut usize) = builder as usize;
         }
         out_sret
     }
@@ -1183,13 +1185,20 @@ fn phoenix_element_id_sso_static_arc_and_live_detour_abis() {
     let mut sret_64 = [0u8; 48];
     let fake_ctx = 0x1234_5678_9abcusize as *mut u8;
     let fake_key = 0x7fff_0001_2345usize as *const u8;
-    let r80 = unsafe { sunrise_mana_palette_pool_80_detour(sret_80.as_mut_ptr(), fake_ctx, fake_key) };
-    let r64 = unsafe { sunrise_mana_palette_pool_64_detour(sret_64.as_mut_ptr(), fake_ctx, fake_key) };
+    let fake_builder = 0x5678usize as *mut std::ffi::c_void;
+    let r80 = unsafe {
+        sunrise_mana_palette_pool_80_detour(sret_80.as_mut_ptr(), fake_ctx, fake_key, fake_builder)
+    };
+    let r64 = unsafe {
+        sunrise_mana_palette_pool_64_detour(sret_64.as_mut_ptr(), fake_ctx, fake_key, fake_builder)
+    };
     assert_eq!(r80, sret_80.as_mut_ptr());
     assert_eq!(r64, sret_64.as_mut_ptr());
     assert_eq!(usize::from_le_bytes(sret_80[0..8].try_into().unwrap()), fake_ctx as usize);
     assert_eq!(usize::from_le_bytes(sret_80[8..16].try_into().unwrap()), fake_key as usize);
     assert_eq!(usize::from_le_bytes(sret_64[8..16].try_into().unwrap()), fake_key as usize);
+    assert_eq!(usize::from_le_bytes(sret_80[16..24].try_into().unwrap()), fake_builder as usize);
+    assert_eq!(usize::from_le_bytes(sret_64[16..24].try_into().unwrap()), fake_builder as usize);
 
     unsafe extern "C" fn mock_compute_child(
         out_layout: *mut u8,
