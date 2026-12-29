@@ -4248,7 +4248,6 @@ fn native_settings_tab_renders_runtime_sections_without_telemetry() {
     let settings_texts = render_native_settings_page_texts(&sim_host, &mut test_div);
     assert!(settings_texts.iter().any(|t| t == "QuickCSS & Live Diagnostics"));
     assert!(settings_texts.iter().any(|t| t == "GPUI Element Picker"));
-    assert!(settings_texts.iter().any(|t| t == "Phoenix Runtime & Console"));
     assert!(settings_texts.iter().any(|t| t == "Marketplace Catalog"));
     assert!(!settings_texts.iter().any(|t| t.to_ascii_lowercase().contains("telemetry")));
 
@@ -5923,7 +5922,6 @@ fn native_settings_page_controls_take_the_pointer() {
         "sunrise-auto-update",
         "sunrise-quickcss-drawer",
         "sunrise-element-picker",
-        "sunrise-runtime-console",
         "sunrise-market-refresh",
         "sunrise-diagnostics",
         "sunrise-diagnostics-with-log",

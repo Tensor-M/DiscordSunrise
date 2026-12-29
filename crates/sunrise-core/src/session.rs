@@ -2149,7 +2149,7 @@ impl SunriseCoreSession {
                     self.run_plugin_handler(plugin_id, *handler_id, UiEvent::Dismiss);
                 }
             }
-            NativeSettingsAction::OpenSafeModeDrawer | NativeSettingsAction::OpenRuntimeConsole => {
+            NativeSettingsAction::OpenSafeModeDrawer => {
                 self.bridge.gpui().open_drawer_live();
                 return;
             }
@@ -2320,7 +2320,6 @@ impl SunriseCoreSession {
     fn queue_settings_action(&self, action: NativeSettingsAction) {
         match action {
             NativeSettingsAction::OpenSafeModeDrawer
-            | NativeSettingsAction::OpenRuntimeConsole
             | NativeSettingsAction::StartElementPicker => {
                 self.handle_native_settings_action(&action);
             }
