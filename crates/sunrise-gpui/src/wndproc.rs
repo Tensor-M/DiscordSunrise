@@ -3,7 +3,7 @@ use parking_lot::Mutex;
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicPtr, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicPtr, AtomicU8, AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use sunrise_abi::{HandlerId, Shortcut};
@@ -69,6 +69,19 @@ static OVERLAY_TIMER_INTERVAL_MS: AtomicU32 = AtomicU32::new(0);
 static CHATBAR_ANIM_TIMER_RUNNING: AtomicBool = AtomicBool::new(false);
 static OVERLAY_REDRAW_POSTED: AtomicBool = AtomicBool::new(false);
 static GLOBAL_INPUT_ROUTER: OnceLock<Arc<Mutex<InputRouter>>> = OnceLock::new();
+static GLOBAL_INPUT_ROUTER_FLAGS: AtomicU8 = AtomicU8::new(0);
+
+const ROUTER_FLAG_DRAWER_OPEN: u8 = 1 << 0;
+const ROUTER_FLAG_PICKER_ACTIVE: u8 = 1 << 1;
+const ROUTER_FLAG_EGUI_WANTS_KEYBOARD: u8 = 1 << 2;
+const ROUTER_FLAG_HAS_HIT_RECTS: u8 = 1 << 3;
+const ROUTER_FLAG_POINTER_IN_OVERLAY: u8 = 1 << 4;
+const ROUTER_FLAGS_POINTER_ACTIVE: u8 =
+    ROUTER_FLAG_DRAWER_OPEN | ROUTER_FLAG_PICKER_ACTIVE | ROUTER_FLAG_HAS_HIT_RECTS;
+const ROUTER_FLAGS_POINTER_MOVE: u8 =
+    ROUTER_FLAGS_POINTER_ACTIVE | ROUTER_FLAG_POINTER_IN_OVERLAY;
+const ROUTER_FLAGS_EGUI_KEYBOARD: u8 =
+    ROUTER_FLAG_DRAWER_OPEN | ROUTER_FLAG_EGUI_WANTS_KEYBOARD;
 static BEFORE_EXIT_CB: Mutex<Option<Arc<dyn Fn() + Send + Sync>>> = Mutex::new(None);
 static OVERLAY_RENDER_CALLBACK: Mutex<Option<Arc<dyn Fn(HWND) -> bool + Send + Sync>>> =
     Mutex::new(None);
@@ -110,16 +123,26 @@ pub enum WindowInputDecision {
 
 #[derive(Debug, Default)]
 pub struct InputRouter {
-    pub drawer_open: bool,
+    drawer_open: bool,
     pub drawer_rect: Option<ClipRectF>,
-    pub picker_active: bool,
-    pub egui_wants_keyboard: bool,
-    pub hit_rects: Vec<OverlayHitRect>,
-    pub pointer_in_overlay: bool,
+    picker_active: bool,
+    egui_wants_keyboard: bool,
+    hit_rects: Vec<OverlayHitRect>,
+    pointer_in_overlay: bool,
     pub pointer_pos: Pos2,
     pub egui_events: VecDeque<Event>,
     pub pending_hotkeys: VecDeque<HotkeyAction>,
     pub pixels_per_point: f32,
+}
+
+impl Drop for InputRouter {
+    fn drop(&mut self) {
+        if let Some(global) = GLOBAL_INPUT_ROUTER.get() {
+            if std::ptr::eq(self as *const Self, global.data_ptr().cast_const()) {
+                GLOBAL_INPUT_ROUTER_FLAGS.store(0, Ordering::Release);
+            }
+        }
+    }
 }
 
 impl InputRouter {
@@ -138,12 +161,107 @@ impl InputRouter {
         }
     }
 
+    fn activity_mask(&self) -> u8 {
+        let mut mask = 0u8;
+        if self.drawer_open {
+            mask |= ROUTER_FLAG_DRAWER_OPEN;
+        }
+        if self.picker_active {
+            mask |= ROUTER_FLAG_PICKER_ACTIVE;
+        }
+        if self.egui_wants_keyboard {
+            mask |= ROUTER_FLAG_EGUI_WANTS_KEYBOARD;
+        }
+        if !self.hit_rects.is_empty() {
+            mask |= ROUTER_FLAG_HAS_HIT_RECTS;
+        }
+        if self.pointer_in_overlay {
+            mask |= ROUTER_FLAG_POINTER_IN_OVERLAY;
+        }
+        mask
+    }
+
+    #[inline]
+    fn sync_global_flags(&self) {
+        if let Some(global) = GLOBAL_INPUT_ROUTER.get() {
+            if std::ptr::eq(self as *const Self, global.data_ptr().cast_const()) {
+                GLOBAL_INPUT_ROUTER_FLAGS.store(self.activity_mask(), Ordering::Release);
+            }
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.drawer_open = false;
+        self.drawer_rect = None;
+        self.picker_active = false;
+        self.egui_wants_keyboard = false;
+        self.hit_rects.clear();
+        self.pointer_in_overlay = false;
+        self.pointer_pos = Pos2::ZERO;
+        self.egui_events.clear();
+        self.pending_hotkeys.clear();
+        self.pixels_per_point = 1.0;
+        self.sync_global_flags();
+    }
+
+    pub fn drawer_open(&self) -> bool {
+        self.drawer_open
+    }
+
+    pub fn set_drawer_open(&mut self, open: bool) {
+        if self.drawer_open != open {
+            self.drawer_open = open;
+            self.sync_global_flags();
+        }
+    }
+
+    pub fn picker_active(&self) -> bool {
+        self.picker_active
+    }
+
+    pub fn set_picker_active(&mut self, active: bool) {
+        if self.picker_active != active {
+            self.picker_active = active;
+            self.sync_global_flags();
+        }
+    }
+
+    pub fn egui_wants_keyboard(&self) -> bool {
+        self.egui_wants_keyboard
+    }
+
+    pub fn set_egui_wants_keyboard(&mut self, wants: bool) {
+        if self.egui_wants_keyboard != wants {
+            self.egui_wants_keyboard = wants;
+            self.sync_global_flags();
+        }
+    }
+
+    pub fn hit_rects(&self) -> &[OverlayHitRect] {
+        &self.hit_rects
+    }
+
+    pub fn pointer_in_overlay(&self) -> bool {
+        self.pointer_in_overlay
+    }
+
+    pub fn set_pointer_in_overlay(&mut self, in_overlay: bool) {
+        if self.pointer_in_overlay != in_overlay {
+            self.pointer_in_overlay = in_overlay;
+            self.sync_global_flags();
+        }
+    }
+
     pub fn set_pixels_per_point(&mut self, ppp: f32) {
         self.pixels_per_point = ppp.max(0.5);
     }
 
     pub fn set_hit_rects(&mut self, rects: Vec<OverlayHitRect>) {
+        let was_empty = self.hit_rects.is_empty();
         self.hit_rects = rects;
+        if was_empty != self.hit_rects.is_empty() {
+            self.sync_global_flags();
+        }
     }
 
     pub fn drain_egui_events(&mut self) -> Vec<Event> {
@@ -185,6 +303,7 @@ impl InputRouter {
                 } else {
                     self.egui_wants_keyboard = false;
                 }
+                self.sync_global_flags();
                 self.pending_hotkeys.push_back(HotkeyAction::ToggleDrawer);
                 return WindowInputDecision::ConsumeByOverlay {
                     synthesize_phoenix_leave: false,
@@ -196,6 +315,7 @@ impl InputRouter {
                     self.drawer_open = false;
                     self.egui_wants_keyboard = false;
                 }
+                self.sync_global_flags();
                 self.pending_hotkeys.push_back(HotkeyAction::TogglePicker);
                 return WindowInputDecision::ConsumeByOverlay {
                     synthesize_phoenix_leave: false,
@@ -206,6 +326,7 @@ impl InputRouter {
             self.picker_active = false;
             self.drawer_open = false;
             self.egui_wants_keyboard = false;
+            self.sync_global_flags();
             self.pending_hotkeys.push_back(HotkeyAction::EscapeClose);
             return WindowInputDecision::ConsumeByOverlay {
                 synthesize_phoenix_leave: false,
@@ -309,7 +430,7 @@ impl InputRouter {
 
         if self.hit_test_overlay(logical.x, logical.y) {
             let synth = !self.pointer_in_overlay;
-            self.pointer_in_overlay = true;
+            self.set_pointer_in_overlay(true);
             self.egui_events.push_back(Event::PointerMoved(logical));
             return WindowInputDecision::ConsumeByOverlay {
                 synthesize_phoenix_leave: synth,
@@ -317,7 +438,7 @@ impl InputRouter {
         }
 
         if self.pointer_in_overlay {
-            self.pointer_in_overlay = false;
+            self.set_pointer_in_overlay(false);
             self.egui_events.push_back(Event::PointerGone);
         }
         WindowInputDecision::PassToPhoenix
@@ -337,7 +458,7 @@ impl InputRouter {
 
         if self.hit_test_overlay(logical.x, logical.y) {
             let synth = !self.pointer_in_overlay;
-            self.pointer_in_overlay = true;
+            self.set_pointer_in_overlay(true);
             self.egui_events.push_back(Event::PointerButton {
                 pos: logical,
                 button,
@@ -350,7 +471,7 @@ impl InputRouter {
         }
 
         if pressed && self.egui_wants_keyboard {
-            self.egui_wants_keyboard = false;
+            self.set_egui_wants_keyboard(false);
             self.egui_events.push_back(Event::PointerGone);
         }
         WindowInputDecision::PassToPhoenix
@@ -383,7 +504,7 @@ impl InputRouter {
 
     pub fn route_mouse_leave(&mut self) {
         if self.pointer_in_overlay {
-            self.pointer_in_overlay = false;
+            self.set_pointer_in_overlay(false);
             self.egui_events.push_back(Event::PointerGone);
         }
     }
@@ -431,11 +552,45 @@ fn vk_to_egui_key(vk: u32) -> Option<Key> {
 }
 
 pub fn register_global_input_router(router: Arc<Mutex<InputRouter>>) {
-    let _ = GLOBAL_INPUT_ROUTER.set(router);
+    let mask = router.lock().activity_mask();
+    if GLOBAL_INPUT_ROUTER.set(router).is_ok() {
+        GLOBAL_INPUT_ROUTER_FLAGS.store(mask, Ordering::Release);
+    }
 }
 
 pub fn global_input_router() -> Option<Arc<Mutex<InputRouter>>> {
     GLOBAL_INPUT_ROUTER.get().cloned()
+}
+
+#[inline]
+fn global_input_router_ref() -> Option<&'static Arc<Mutex<InputRouter>>> {
+    GLOBAL_INPUT_ROUTER.get()
+}
+
+#[inline]
+fn global_input_router_flags() -> u8 {
+    GLOBAL_INPUT_ROUTER_FLAGS.load(Ordering::Acquire)
+}
+
+#[inline]
+fn is_router_handled_message(msg: u32) -> bool {
+    matches!(
+        msg,
+        WM_KEYDOWN
+            | WM_SYSKEYDOWN
+            | WM_KEYUP
+            | WM_CHAR
+            | WM_MOUSEMOVE
+            | WM_LBUTTONDOWN
+            | WM_LBUTTONDBLCLK
+            | WM_LBUTTONUP
+            | WM_RBUTTONDOWN
+            | WM_RBUTTONUP
+            | WM_MBUTTONDOWN
+            | WM_MBUTTONUP
+            | WM_MOUSEWHEEL
+            | WM_MOUSELEAVE
+    )
 }
 
 pub fn register_overlay_render_callback(cb: impl Fn(HWND) -> bool + Send + Sync + 'static) {
@@ -952,23 +1107,27 @@ pub fn intercept_queued_message_with_mods(
     ) {
         return false;
     }
-    let Some(router_arc) = global_input_router() else {
+    let Some(router_arc) = global_input_router_ref() else {
         return false;
     };
 
     let mut consumed = false;
     let mut needs_translate = false;
-    {
-        let mut router = router_arc.lock();
-        match msg.message {
-            WM_KEYDOWN | WM_SYSKEYDOWN => {
-                let is_repeat = (msg.lParam.0 & (1isize << 30)) != 0;
-                let vk = msg.wParam.0 as u32;
-                let is_hotkey =
-                    ctrl && shift && !alt && (vk == b'S' as u32 || vk == b'I' as u32);
-                if is_hotkey && is_repeat {
-                    consumed = true;
-                } else {
+    let flags = global_input_router_flags();
+    match msg.message {
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
+            let is_repeat = (msg.lParam.0 & (1isize << 30)) != 0;
+            let vk = msg.wParam.0 as u32;
+            let is_hotkey = ctrl && shift && !alt && (vk == b'S' as u32 || vk == b'I' as u32);
+            if is_hotkey && is_repeat {
+                consumed = true;
+            } else {
+                let may_escape = vk == VK_ESCAPE.0 as u32
+                    && (flags & (ROUTER_FLAG_PICKER_ACTIVE | ROUTER_FLAG_DRAWER_OPEN)) != 0;
+                let may_route_to_egui =
+                    (flags & ROUTER_FLAGS_EGUI_KEYBOARD) == ROUTER_FLAGS_EGUI_KEYBOARD;
+                if is_hotkey || may_escape || may_route_to_egui {
+                    let mut router = router_arc.lock();
                     let was_typing_target = (router.drawer_open && router.egui_wants_keyboard)
                         && !is_hotkey
                         && vk != VK_ESCAPE.0 as u32
@@ -981,20 +1140,26 @@ pub fn intercept_queued_message_with_mods(
                     }
                 }
             }
-            WM_KEYUP => {
+        }
+        WM_KEYUP => {
+            if (flags & ROUTER_FLAGS_EGUI_KEYBOARD) == ROUTER_FLAGS_EGUI_KEYBOARD {
+                let mut router = router_arc.lock();
                 if router.drawer_open && router.egui_wants_keyboard {
                     let d = router.route_key_up(msg.wParam.0 as u32, ctrl, shift, alt);
                     consumed = !matches!(d, WindowInputDecision::PassToPhoenix);
                 }
             }
-            WM_CHAR => {
+        }
+        WM_CHAR => {
+            if (flags & ROUTER_FLAGS_EGUI_KEYBOARD) == ROUTER_FLAGS_EGUI_KEYBOARD {
+                let mut router = router_arc.lock();
                 if router.drawer_open && router.egui_wants_keyboard {
                     let d = router.route_char(msg.wParam.0 as u32);
                     consumed = !matches!(d, WindowInputDecision::PassToPhoenix);
                 }
             }
-            _ => {}
         }
+        _ => {}
     }
 
     if !consumed && matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN) {
@@ -1387,89 +1552,115 @@ pub unsafe extern "system" fn sunrise_wndproc(
     if msg == WM_KILLFOCUS || msg == WM_CANCELMODE {
         cancel_native_press(hwnd);
         let _ = handle_native_mouse_leave(hwnd);
-        if let Some(router_arc) = global_input_router() {
-            let mut cancel_picker = false;
-            {
-                let mut router = router_arc.lock();
-                if router.picker_active {
-                    router.picker_active = false;
-                    router.pending_hotkeys.push_back(HotkeyAction::EscapeClose);
-                    cancel_picker = true;
+        if (global_input_router_flags() & ROUTER_FLAG_PICKER_ACTIVE) != 0 {
+            if let Some(router_arc) = global_input_router_ref() {
+                let mut cancel_picker = false;
+                {
+                    let mut router = router_arc.lock();
+                    if router.picker_active {
+                        router.set_picker_active(false);
+                        router.pending_hotkeys.push_back(HotkeyAction::EscapeClose);
+                        cancel_picker = true;
+                    }
                 }
-            }
-            if cancel_picker {
-                request_overlay_redraw(hwnd);
+                if cancel_picker {
+                    request_overlay_redraw(hwnd);
+                }
             }
         }
     }
 
-    if let Some(router_arc) = global_input_router() {
-        let mut should_render_now = false;
-        let decision = {
-            let mut router = router_arc.lock();
-            match msg {
+    if is_router_handled_message(msg) {
+        if let Some(router_arc) = global_input_router_ref() {
+            let mut should_render_now = false;
+            let flags = global_input_router_flags();
+            let decision = match msg {
                 WM_KEYDOWN | WM_SYSKEYDOWN => {
-                    let is_repeat = (lparam.0 & (1isize << 30)) != 0;
                     let vk = wparam.0 as u32;
-                    let (ctrl, shift, alt, _) = current_win32_modifiers();
-                    let is_hotkey = ctrl && shift && !alt && (vk == b'S' as u32 || vk == b'I' as u32);
-                    if is_hotkey && is_repeat {
-                        WindowInputDecision::ConsumeByOverlay {
-                            synthesize_phoenix_leave: false,
-                        }
+                    let may_be_hotkey = vk == b'S' as u32 || vk == b'I' as u32;
+                    let may_escape = vk == VK_ESCAPE.0 as u32
+                        && (flags & (ROUTER_FLAG_PICKER_ACTIVE | ROUTER_FLAG_DRAWER_OPEN)) != 0;
+                    let may_route_to_egui =
+                        (flags & ROUTER_FLAGS_EGUI_KEYBOARD) == ROUTER_FLAGS_EGUI_KEYBOARD;
+                    if !may_be_hotkey && !may_escape && !may_route_to_egui {
+                        WindowInputDecision::PassToPhoenix
                     } else {
-                        let d = router.route_key_down(vk, ctrl, shift, alt);
-                        if !matches!(d, WindowInputDecision::PassToPhoenix) {
-                            should_render_now = true;
+                        let is_repeat = (lparam.0 & (1isize << 30)) != 0;
+                        let (ctrl, shift, alt, _) = current_win32_modifiers();
+                        let is_hotkey = may_be_hotkey && ctrl && shift && !alt;
+                        if is_hotkey && is_repeat {
+                            WindowInputDecision::ConsumeByOverlay {
+                                synthesize_phoenix_leave: false,
+                            }
+                        } else if is_hotkey || may_escape || may_route_to_egui {
+                            let mut router = router_arc.lock();
+                            let d = router.route_key_down(vk, ctrl, shift, alt);
+                            if !matches!(d, WindowInputDecision::PassToPhoenix) {
+                                should_render_now = true;
+                            }
+                            d
+                        } else {
+                            WindowInputDecision::PassToPhoenix
                         }
-                        d
                     }
                 }
                 WM_KEYUP => {
-                    if router.drawer_open && router.egui_wants_keyboard {
+                    if (flags & ROUTER_FLAGS_EGUI_KEYBOARD) == ROUTER_FLAGS_EGUI_KEYBOARD {
                         let (ctrl, shift, alt, _) = current_win32_modifiers();
-                        let d = router.route_key_up(wparam.0 as u32, ctrl, shift, alt);
-                        if !matches!(d, WindowInputDecision::PassToPhoenix) {
-                            should_render_now = true;
+                        let mut router = router_arc.lock();
+                        if router.drawer_open && router.egui_wants_keyboard {
+                            let d = router.route_key_up(wparam.0 as u32, ctrl, shift, alt);
+                            if !matches!(d, WindowInputDecision::PassToPhoenix) {
+                                should_render_now = true;
+                            }
+                            d
+                        } else {
+                            WindowInputDecision::PassToPhoenix
                         }
-                        d
                     } else {
                         WindowInputDecision::PassToPhoenix
                     }
                 }
                 WM_CHAR => {
-                    if router.drawer_open && router.egui_wants_keyboard {
-                        let d = router.route_char(wparam.0 as u32);
-                        if !matches!(d, WindowInputDecision::PassToPhoenix) {
-                            should_render_now = true;
+                    if (flags & ROUTER_FLAGS_EGUI_KEYBOARD) == ROUTER_FLAGS_EGUI_KEYBOARD {
+                        let mut router = router_arc.lock();
+                        if router.drawer_open && router.egui_wants_keyboard {
+                            let d = router.route_char(wparam.0 as u32);
+                            if !matches!(d, WindowInputDecision::PassToPhoenix) {
+                                should_render_now = true;
+                            }
+                            d
+                        } else {
+                            WindowInputDecision::PassToPhoenix
                         }
-                        d
                     } else {
                         WindowInputDecision::PassToPhoenix
                     }
                 }
                 WM_MOUSEMOVE => {
-                    if router.drawer_open
-                        || router.picker_active
-                        || !router.hit_rects.is_empty()
-                        || router.pointer_in_overlay
-                    {
-                        let (x, y) = unpack_xy(lparam);
-                        let d = router.route_pointer_move(x, y);
-                        if !matches!(d, WindowInputDecision::PassToPhoenix) {
-                            should_render_now = true;
+                    if (flags & ROUTER_FLAGS_POINTER_MOVE) != 0 {
+                        let mut router = router_arc.lock();
+                        if router.drawer_open
+                            || router.picker_active
+                            || !router.hit_rects.is_empty()
+                            || router.pointer_in_overlay
+                        {
+                            let (x, y) = unpack_xy(lparam);
+                            let d = router.route_pointer_move(x, y);
+                            if !matches!(d, WindowInputDecision::PassToPhoenix) {
+                                should_render_now = true;
+                            }
+                            d
+                        } else {
+                            WindowInputDecision::PassToPhoenix
                         }
-                        d
                     } else {
                         WindowInputDecision::PassToPhoenix
                     }
                 }
                 WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP
                 | WM_MBUTTONDOWN | WM_MBUTTONUP => {
-                    if router.drawer_open
-                        || router.picker_active
-                        || !router.hit_rects.is_empty()
-                    {
+                    if (flags & ROUTER_FLAGS_POINTER_ACTIVE) != 0 {
                         let (x, y) = unpack_xy(lparam);
                         let (_, _, _, mods) = current_win32_modifiers();
                         let (btn, pressed) = match msg {
@@ -1480,136 +1671,162 @@ pub unsafe extern "system" fn sunrise_wndproc(
                             WM_MBUTTONDOWN => (PointerButton::Middle, true),
                             _ => (PointerButton::Middle, false),
                         };
-                        let d = router.route_pointer_button(x, y, btn, pressed, mods);
-                        if !matches!(d, WindowInputDecision::PassToPhoenix) {
-                            should_render_now = true;
+                        let mut router = router_arc.lock();
+                        if router.drawer_open
+                            || router.picker_active
+                            || !router.hit_rects.is_empty()
+                        {
+                            let d = router.route_pointer_button(x, y, btn, pressed, mods);
+                            if !matches!(d, WindowInputDecision::PassToPhoenix) {
+                                should_render_now = true;
+                            }
+                            d
+                        } else {
+                            WindowInputDecision::PassToPhoenix
                         }
-                        d
                     } else {
                         WindowInputDecision::PassToPhoenix
                     }
                 }
                 WM_MOUSEWHEEL => {
-                    if router.drawer_open
-                        || router.picker_active
-                        || !router.hit_rects.is_empty()
-                    {
+                    if (flags & ROUTER_FLAGS_POINTER_ACTIVE) != 0 {
                         let (cx, cy) = wheel_position(hwnd, lparam);
                         let (_, _, _, mods) = current_win32_modifiers();
                         let delta = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16;
-                        let d = router.route_mouse_wheel(cx, cy, delta, mods);
-                        if !matches!(d, WindowInputDecision::PassToPhoenix) {
-                            should_render_now = true;
+                        let mut router = router_arc.lock();
+                        if router.drawer_open
+                            || router.picker_active
+                            || !router.hit_rects.is_empty()
+                        {
+                            let d = router.route_mouse_wheel(cx, cy, delta, mods);
+                            if !matches!(d, WindowInputDecision::PassToPhoenix) {
+                                should_render_now = true;
+                            }
+                            d
+                        } else {
+                            WindowInputDecision::PassToPhoenix
                         }
-                        d
                     } else {
                         WindowInputDecision::PassToPhoenix
                     }
                 }
                 WM_MOUSELEAVE => {
-                    if router.pointer_in_overlay {
-                        router.route_mouse_leave();
-                        should_render_now = true;
+                    if (flags & ROUTER_FLAG_POINTER_IN_OVERLAY) != 0 {
+                        let mut router = router_arc.lock();
+                        if router.pointer_in_overlay {
+                            router.route_mouse_leave();
+                            should_render_now = true;
+                        }
                     }
                     WindowInputDecision::PassToPhoenix
                 }
                 _ => WindowInputDecision::PassToPhoenix,
-            }
-        };
+            };
 
-        match decision {
-            WindowInputDecision::ConsumeByOverlay {
-                synthesize_phoenix_leave,
-            } => {
-                if synthesize_phoenix_leave {
-                    let _ = handle_native_mouse_leave(hwnd);
-                    let _ = unsafe {
-                        CallWindowProcW(orig, hwnd, WM_MOUSELEAVE, WPARAM(0), LPARAM(0))
-                    };
+            match decision {
+                WindowInputDecision::ConsumeByOverlay {
+                    synthesize_phoenix_leave,
+                } => {
+                    if synthesize_phoenix_leave {
+                        let _ = handle_native_mouse_leave(hwnd);
+                        let _ = unsafe {
+                            CallWindowProcW(orig, hwnd, WM_MOUSELEAVE, WPARAM(0), LPARAM(0))
+                        };
+                    }
+                    if should_render_now {
+                        request_overlay_redraw(hwnd);
+                    }
+                    return LRESULT(0);
                 }
-                if should_render_now {
-                    request_overlay_redraw(hwnd);
+                WindowInputDecision::PassToPhoenix => {
+                    if matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN | WM_CHAR) {
+                        if crate::interaction::is_text_input_focused() {
+                            match msg {
+                                WM_KEYDOWN | WM_SYSKEYDOWN => {
+                                    let (ctrl, _, alt, _) = current_win32_modifiers();
+                                    if !alt
+                                        && crate::interaction::handle_focused_input_key_down(
+                                            wparam.0 as u32,
+                                            ctrl,
+                                        )
+                                    {
+                                        return LRESULT(0);
+                                    }
+                                }
+                                WM_CHAR => {
+                                    if crate::interaction::handle_focused_input_char(
+                                        wparam.0 as u32,
+                                    ) {
+                                        return LRESULT(0);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        if crate::native_settings::is_settings_text_input_focused() {
+                            match msg {
+                                WM_KEYDOWN | WM_SYSKEYDOWN => {
+                                    let (ctrl, _, alt, _) = current_win32_modifiers();
+                                    if !ctrl
+                                        && !alt
+                                        && crate::native_settings::handle_settings_text_key_down(
+                                            wparam.0 as u32,
+                                        )
+                                    {
+                                        return LRESULT(0);
+                                    }
+                                }
+                                WM_CHAR => {
+                                    if crate::native_settings::handle_settings_text_char(
+                                        wparam.0 as u32,
+                                    ) {
+                                        return LRESULT(0);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        if matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN)
+                            && (wparam.0 as u32) == VK_ESCAPE.0 as u32
+                        {
+                            if crate::native_settings::dismiss_active_settings_overlay_on_escape() {
+                                return LRESULT(0);
+                            }
+                            crate::native_settings::deactivate_sunrise_settings_page();
+                        }
+                    }
+                    if matches!(
+                        msg,
+                        WM_MOUSEMOVE
+                            | WM_MOUSELEAVE
+                            | WM_MOUSEWHEEL
+                            | WM_LBUTTONDOWN
+                            | WM_LBUTTONDBLCLK
+                            | WM_LBUTTONUP
+                    ) {
+                        let is_press = matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK);
+                        let scale = cached_or_query_dpi_scale(hwnd, is_press);
+                        if handle_native_pointer_message(hwnd, msg, wparam, lparam, scale) {
+                            return LRESULT(0);
+                        }
+                        if is_press
+                            && crate::chat_delete::is_key_held()
+                            && crate::chat_delete::delete_hovered()
+                        {
+                            CONSUMED_NATIVE_LBUTTON_DOWN.store(true, Ordering::Release);
+                            return LRESULT(0);
+                        }
+                    }
+                    if should_render_now {
+                        request_overlay_redraw(hwnd);
+                    }
                 }
-                return LRESULT(0);
             }
-            WindowInputDecision::PassToPhoenix => {
-                if crate::interaction::is_text_input_focused() {
-                    match msg {
-                        WM_KEYDOWN | WM_SYSKEYDOWN => {
-                            let (ctrl, _, alt, _) = current_win32_modifiers();
-                            if !alt
-                                && crate::interaction::handle_focused_input_key_down(
-                                    wparam.0 as u32,
-                                    ctrl,
-                                )
-                            {
-                                return LRESULT(0);
-                            }
-                        }
-                        WM_CHAR => {
-                            if crate::interaction::handle_focused_input_char(wparam.0 as u32) {
-                                return LRESULT(0);
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                if crate::native_settings::is_settings_text_input_focused() {
-                    match msg {
-                        WM_KEYDOWN | WM_SYSKEYDOWN => {
-                            let (ctrl, _, alt, _) = current_win32_modifiers();
-                            if !ctrl
-                                && !alt
-                                && crate::native_settings::handle_settings_text_key_down(
-                                    wparam.0 as u32,
-                                )
-                            {
-                                return LRESULT(0);
-                            }
-                        }
-                        WM_CHAR => {
-                            if crate::native_settings::handle_settings_text_char(wparam.0 as u32) {
-                                return LRESULT(0);
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                if matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN)
-                    && (wparam.0 as u32) == VK_ESCAPE.0 as u32
-                {
-                    if crate::native_settings::dismiss_active_settings_overlay_on_escape() {
-                        return LRESULT(0);
-                    }
-                    crate::native_settings::deactivate_sunrise_settings_page();
-                }
-                if matches!(
-                    msg,
-                    WM_MOUSEMOVE
-                        | WM_MOUSELEAVE
-                        | WM_MOUSEWHEEL
-                        | WM_LBUTTONDOWN
-                        | WM_LBUTTONDBLCLK
-                        | WM_LBUTTONUP
-                        | WM_CAPTURECHANGED
-                ) {
-                    let is_press = matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK);
-                    let scale = cached_or_query_dpi_scale(hwnd, is_press);
-                    if handle_native_pointer_message(hwnd, msg, wparam, lparam, scale) {
-                        return LRESULT(0);
-                    }
-                    if is_press
-                        && crate::chat_delete::is_key_held()
-                        && crate::chat_delete::delete_hovered()
-                    {
-                        CONSUMED_NATIVE_LBUTTON_DOWN.store(true, Ordering::Release);
-                        return LRESULT(0);
-                    }
-                }
-                if should_render_now {
-                    request_overlay_redraw(hwnd);
-                }
-            }
+        }
+    } else if msg == WM_CAPTURECHANGED && global_input_router_ref().is_some() {
+        let scale = cached_or_query_dpi_scale(hwnd, false);
+        if handle_native_pointer_message(hwnd, msg, wparam, lparam, scale) {
+            return LRESULT(0);
         }
     }
 
@@ -1655,6 +1872,15 @@ mod tests {
             return LRESULT(42);
         }
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
+
+    unsafe extern "system" fn test_noop_wndproc(
+        _hwnd: HWND,
+        _msg: u32,
+        _wparam: WPARAM,
+        _lparam: LPARAM,
+    ) -> LRESULT {
+        LRESULT(0)
     }
 
     unsafe extern "system" fn test_foreign_wndproc(
@@ -1840,6 +2066,253 @@ mod tests {
             SetWindowLongPtrW(hwnd, GWLP_WNDPROC, base_addr);
             DestroyWindow(hwnd).expect("destroy test window");
         }
+        reset_wndproc_test_state();
+    }
+
+    #[test]
+    fn router_handled_message_prefilter_matches_only_14_input_messages() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            WM_NCHITTEST, WM_PAINT, WM_SETCURSOR, WM_WINDOWPOSCHANGING,
+        };
+
+        let handled = [
+            WM_KEYDOWN,
+            WM_SYSKEYDOWN,
+            WM_KEYUP,
+            WM_CHAR,
+            WM_MOUSEMOVE,
+            WM_LBUTTONDOWN,
+            WM_LBUTTONDBLCLK,
+            WM_LBUTTONUP,
+            WM_RBUTTONDOWN,
+            WM_RBUTTONUP,
+            WM_MBUTTONDOWN,
+            WM_MBUTTONUP,
+            WM_MOUSEWHEEL,
+            WM_MOUSELEAVE,
+        ];
+        assert_eq!(handled.len(), 14);
+        for msg in handled {
+            assert!(
+                is_router_handled_message(msg),
+                "expected message {msg:#x} to be handled by InputRouter"
+            );
+        }
+
+        let unhandled = [
+            WM_PAINT,
+            WM_NCHITTEST,
+            WM_SETCURSOR,
+            WM_WINDOWPOSCHANGING,
+            WM_CAPTURECHANGED,
+            WM_KILLFOCUS,
+            WM_CANCELMODE,
+            WM_SIZE,
+            WM_DPICHANGED,
+            WM_TIMER,
+            WM_NULL,
+            WM_TEST_PING,
+        ];
+        for msg in unhandled {
+            assert!(
+                !is_router_handled_message(msg),
+                "expected message {msg:#x} to bypass InputRouter"
+            );
+        }
+    }
+
+    #[test]
+    fn input_router_atomic_flags_stay_in_sync_with_setters_and_routing() {
+        let _guard = WNDPROC_TEST_LOCK.lock();
+
+        let router = global_input_router().unwrap_or_else(|| {
+            let r = Arc::new(Mutex::new(InputRouter::new()));
+            register_global_input_router(r.clone());
+            r
+        });
+        router.lock().reset();
+        assert_eq!(global_input_router_flags(), 0);
+
+        // Local non-global routers must not clobber global atomic flags.
+        let mut local = InputRouter::new();
+        local.set_drawer_open(true);
+        local.set_picker_active(true);
+        assert_eq!(global_input_router_flags(), 0);
+
+        // Direct setters on the global router update the atomic bitmask immediately.
+        router.lock().set_drawer_open(true);
+        assert_eq!(global_input_router_flags(), ROUTER_FLAG_DRAWER_OPEN);
+
+        router.lock().set_egui_wants_keyboard(true);
+        assert_eq!(
+            global_input_router_flags(),
+            ROUTER_FLAG_DRAWER_OPEN | ROUTER_FLAG_EGUI_WANTS_KEYBOARD
+        );
+
+        router.lock().set_hit_rects(vec![OverlayHitRect {
+            slot_id: "slot".to_owned(),
+            target_id: 1,
+            rect: ClipRectF::new(0.0, 0.0, 100.0, 100.0),
+            z_order: 1,
+            occluded: false,
+            handler_id: None,
+        }]);
+        assert_ne!(global_input_router_flags() & ROUTER_FLAG_HAS_HIT_RECTS, 0);
+
+        let move_decision = router.lock().route_pointer_move(10.0, 10.0);
+        assert!(matches!(
+            move_decision,
+            WindowInputDecision::ConsumeByOverlay { .. }
+        ));
+        assert_ne!(
+            global_input_router_flags() & ROUTER_FLAG_POINTER_IN_OVERLAY,
+            0
+        );
+
+        router.lock().route_mouse_leave();
+        assert_eq!(
+            global_input_router_flags() & ROUTER_FLAG_POINTER_IN_OVERLAY,
+            0
+        );
+
+        // Hotkey transitions update the bitmask atomically.
+        let _ = router
+            .lock()
+            .route_key_down(b'I' as u32, true, true, false);
+        assert_eq!(
+            global_input_router_flags(),
+            ROUTER_FLAG_PICKER_ACTIVE | ROUTER_FLAG_HAS_HIT_RECTS
+        );
+
+        let _ = router
+            .lock()
+            .route_key_down(VK_ESCAPE.0 as u32, false, false, false);
+        assert_eq!(global_input_router_flags(), ROUTER_FLAG_HAS_HIT_RECTS);
+
+        router.lock().reset();
+        assert_eq!(global_input_router_flags(), 0);
+    }
+
+    #[test]
+    fn sunrise_wndproc_does_not_block_under_lock_contention_when_idle() {
+        use std::sync::mpsc;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            WM_NCHITTEST, WM_PAINT, WM_SETCURSOR, WM_WINDOWPOSCHANGING,
+        };
+
+        let _guard = WNDPROC_TEST_LOCK.lock();
+        reset_wndproc_test_state();
+
+        let router = global_input_router().unwrap_or_else(|| {
+            let r = Arc::new(Mutex::new(InputRouter::new()));
+            register_global_input_router(r.clone());
+            r
+        });
+        router.lock().reset();
+
+        crate::interaction::set_focused_input_key(None);
+        let _ = crate::interaction::set_hovered_element(None);
+        let _ = crate::interaction::set_pressed_element(None);
+        crate::interaction::set_open_select_overlay(None);
+        let _ = crate::interaction::end_active_slider_drag();
+        crate::prepaint::clear_committed_hitboxes();
+
+        let hwnd = create_test_message_window();
+        let base_addr = test_base_wndproc as *const c_void as isize;
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_WNDPROC, test_noop_wndproc as *const c_void as isize);
+        }
+        subclass_phoenix_window(hwnd).expect("subclass");
+
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let router_for_holder = router.clone();
+        let holder = std::thread::spawn(move || {
+            let _router_lock = router_for_holder.lock();
+            let _interaction_lock = crate::interaction::lock_interaction_store_write_for_tests();
+            ready_tx.send(()).expect("signal locks held");
+            let _ = release_rx.recv();
+        });
+        ready_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("helper thread acquired locks");
+
+        let hwnd_raw = hwnd.0 as usize;
+        let (done_tx, done_rx) = mpsc::channel();
+        let dispatcher = std::thread::spawn(move || {
+            let h = HWND(hwnd_raw as *mut c_void);
+            let messages = [
+                (WM_PAINT, WPARAM(0), LPARAM(0)),
+                (WM_NCHITTEST, WPARAM(0), LPARAM(0)),
+                (WM_SETCURSOR, WPARAM(0), LPARAM(0)),
+                (WM_WINDOWPOSCHANGING, WPARAM(0), LPARAM(0)),
+                (WM_MOUSEMOVE, WPARAM(0), LPARAM((25 << 16) | 40)),
+                (WM_LBUTTONDOWN, WPARAM(0), LPARAM((25 << 16) | 40)),
+                (WM_CHAR, WPARAM('a' as usize), LPARAM(0)),
+                (WM_KEYDOWN, WPARAM(b'A' as usize), LPARAM(0)),
+                (WM_KEYUP, WPARAM(b'A' as usize), LPARAM(0)),
+                (WM_MOUSEWHEEL, WPARAM(120usize << 16), LPARAM(0)),
+                (WM_MOUSELEAVE, WPARAM(0), LPARAM(0)),
+                (WM_KILLFOCUS, WPARAM(0), LPARAM(0)),
+                (WM_CANCELMODE, WPARAM(0), LPARAM(0)),
+            ];
+            for (msg, wp, lp) in messages {
+                let _ = unsafe { sunrise_wndproc(h, msg, wp, lp) };
+            }
+            let _ = done_tx.send(());
+        });
+
+        let dispatch_result = done_rx.recv_timeout(Duration::from_millis(500));
+        let _ = release_tx.send(());
+        let _ = holder.join();
+        let _ = dispatcher.join();
+
+        unsubclass_phoenix_window();
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_WNDPROC, base_addr);
+            DestroyWindow(hwnd).expect("destroy test window");
+        }
+        reset_wndproc_test_state();
+
+        assert!(
+            dispatch_result.is_ok(),
+            "sunrise_wndproc blocked while InputRouter.lock() and INTERACTION_STORE.write() were held"
+        );
+    }
+
+    #[test]
+    fn sunrise_wndproc_wm_killfocus_cancels_active_picker_and_clears_flag() {
+        let _guard = WNDPROC_TEST_LOCK.lock();
+        reset_wndproc_test_state();
+
+        let router = global_input_router().unwrap_or_else(|| {
+            let r = Arc::new(Mutex::new(InputRouter::new()));
+            register_global_input_router(r.clone());
+            r
+        });
+        router.lock().reset();
+        router.lock().set_picker_active(true);
+        assert_ne!(global_input_router_flags() & ROUTER_FLAG_PICKER_ACTIVE, 0);
+
+        let hwnd = create_test_message_window();
+        let base_addr = test_base_wndproc as *const c_void as isize;
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_WNDPROC, base_addr);
+        }
+        subclass_phoenix_window(hwnd).expect("subclass");
+
+        let _ = unsafe { sunrise_wndproc(hwnd, WM_KILLFOCUS, WPARAM(0), LPARAM(0)) };
+        assert!(!router.lock().picker_active());
+        assert_eq!(global_input_router_flags() & ROUTER_FLAG_PICKER_ACTIVE, 0);
+        let hotkeys = router.lock().drain_hotkeys();
+        assert!(hotkeys.contains(&HotkeyAction::EscapeClose));
+
+        unsubclass_phoenix_window();
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_WNDPROC, base_addr);
+            DestroyWindow(hwnd).expect("destroy test window");
+        }
+        router.lock().reset();
         reset_wndproc_test_state();
     }
 }
