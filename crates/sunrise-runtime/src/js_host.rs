@@ -34,11 +34,14 @@ use sunrise_abi::ui::{
 use sunrise_abi::{
     CommandDef, CommandInvocation, CommandResult, DeleteKey, EndpointRuleSpec,
     GatewayInterceptOutcome, HostBridge, HttpMethod, IntrinsicSize, KeybindDef, LayerOrder,
-    NoticeLevel, NoticeRequest, PluginManifest, PluginPermission, PluginSettingDef,
-    PluginSvgQuotaTracker, PluginTitleBarButtonQuotaTracker, ReplyMove, RestRequest,
-    ScrollPolicy, SlotCommitBatch,
-    Snowflake, StyleProps, TemplateDef, UiEvent, UiNode, UiOp,
-    normalize_and_validate_plugin_svg_path, validate_plugin_svg_bytes,
+    NoticeLevel, NoticeRequest, PluginApiQuotaSet, PluginManifest, PluginPermission,
+    PluginSettingDef, PluginSvgQuotaTracker, PluginTitleBarButtonQuotaTracker, ReplyMove,
+    RestRequest, ScrollPolicy, SlotCommitBatch, Snowflake, StyleProps, TemplateDef, UiEvent,
+    UiNode, UiOp, normalize_and_validate_plugin_svg_path, validate_chatbar_button_spec,
+    validate_command_def, validate_compiled_stylesheet, validate_endpoint_rule_spec,
+    validate_gui_mutation_rule, validate_keybind_def, validate_plugin_svg_bytes,
+    validate_settings_schema, validate_settings_schema_raw_json, validate_settings_section_spec,
+    validate_stylesheet_source,
 };
 
 use crate::commands::CommandRegistry;
@@ -226,6 +229,7 @@ struct PluginHostState {
     plugin_ref_slot: Weak<Mutex<Option<JsPluginRef>>>,
     svg_quotas: Arc<Mutex<PluginSvgQuotaTracker>>,
     title_bar_quotas: Arc<Mutex<PluginTitleBarButtonQuotaTracker>>,
+    api_quotas: Arc<Mutex<PluginApiQuotaSet>>,
     expression_menu_handler: Mutex<Option<sunrise_abi::HandlerId>>,
 }
 
@@ -245,6 +249,7 @@ impl PluginHostState {
         plugin_ref_slot: Weak<Mutex<Option<JsPluginRef>>>,
         svg_quotas: Arc<Mutex<PluginSvgQuotaTracker>>,
         title_bar_quotas: Arc<Mutex<PluginTitleBarButtonQuotaTracker>>,
+        api_quotas: Arc<Mutex<PluginApiQuotaSet>>,
     ) -> Self {
         Self {
             plugin_id,
@@ -267,7 +272,251 @@ impl PluginHostState {
             plugin_ref_slot,
             svg_quotas,
             title_bar_quotas,
+            api_quotas,
             expression_menu_handler: Mutex::new(None),
+        }
+    }
+
+    fn stage_or_register_settings_schema(&self, defs_json: &str) -> Result<(), RuntimeError> {
+        validate_settings_schema_raw_json(&self.plugin_id, defs_json)?;
+        let defs: Vec<PluginSettingDef> = serde_json::from_str(defs_json)?;
+        validate_settings_schema(&self.plugin_id, &defs)?;
+        if self.is_staging() {
+            self.pending.lock().settings_schemas = Some(defs);
+            Ok(())
+        } else {
+            self.bridge.register_settings_schema(&self.plugin_id, defs)?;
+            Ok(())
+        }
+    }
+
+    fn stage_or_upsert_gui_mutation(&self, rule: GuiMutationRule) -> Result<(), RuntimeError> {
+        let item_bytes = validate_gui_mutation_rule(&rule)?;
+        if self.is_staging() {
+            let mut pending = self.pending.lock();
+            let staged_items: Vec<(&str, usize)> = pending
+                .gui_rules
+                .iter()
+                .filter_map(|r| validate_gui_mutation_rule(r).ok().map(|b| (r.rule_id.as_str(), b)))
+                .collect();
+            self.api_quotas.lock().gui_mutations.check_staged_upsert(
+                &self.plugin_id,
+                true,
+                pending.removed_gui_rules.iter().map(String::as_str),
+                staged_items,
+                &rule.rule_id,
+                item_bytes,
+            )?;
+            pending.gui_rules.push(rule);
+            Ok(())
+        } else {
+            self.api_quotas
+                .lock()
+                .gui_mutations
+                .check_can_upsert(&self.plugin_id, &rule.rule_id, item_bytes)?;
+            let rule_id = rule.rule_id.clone();
+            self.bridge.upsert_gui_mutation(rule)?;
+            self.api_quotas
+                .lock()
+                .gui_mutations
+                .record_upsert(&self.plugin_id, rule_id, item_bytes);
+            Ok(())
+        }
+    }
+
+    fn stage_or_upsert_chatbar_button(&self, spec: ChatbarButtonSpec) -> Result<(), RuntimeError> {
+        let item_bytes = validate_chatbar_button_spec(&spec)?;
+        if self.is_staging() {
+            let mut pending = self.pending.lock();
+            let staged_items: Vec<(&str, usize)> = pending
+                .chatbar_buttons
+                .iter()
+                .filter_map(|b| {
+                    validate_chatbar_button_spec(b)
+                        .ok()
+                        .map(|sz| (b.button_id.as_str(), sz))
+                })
+                .collect();
+            self.api_quotas.lock().chatbar_buttons.check_staged_upsert(
+                &self.plugin_id,
+                true,
+                pending.removed_chatbar_buttons.iter().map(String::as_str),
+                staged_items,
+                &spec.button_id,
+                item_bytes,
+            )?;
+            pending.chatbar_buttons.push(spec);
+            Ok(())
+        } else {
+            self.api_quotas
+                .lock()
+                .chatbar_buttons
+                .check_can_upsert(&self.plugin_id, &spec.button_id, item_bytes)?;
+            let button_id = spec.button_id.clone();
+            self.bridge.upsert_chatbar_button(spec)?;
+            self.api_quotas
+                .lock()
+                .chatbar_buttons
+                .record_upsert(&self.plugin_id, button_id, item_bytes);
+            Ok(())
+        }
+    }
+
+    fn stage_or_register_settings_section(
+        &self,
+        spec: PluginSettingsSectionSpec,
+    ) -> Result<(), RuntimeError> {
+        let item_bytes = validate_settings_section_spec(&spec)?;
+        if self.is_staging() {
+            let mut pending = self.pending.lock();
+            let staged_items: Vec<(&str, usize)> = pending
+                .settings_sections
+                .iter()
+                .filter_map(|s| {
+                    validate_settings_section_spec(s)
+                        .ok()
+                        .map(|sz| (s.section_id.as_str(), sz))
+                })
+                .collect();
+            self.api_quotas.lock().settings_sections.check_staged_upsert(
+                &self.plugin_id,
+                true,
+                std::iter::empty(),
+                staged_items,
+                &spec.section_id,
+                item_bytes,
+            )?;
+            pending.settings_sections.push(spec);
+            Ok(())
+        } else {
+            self.api_quotas
+                .lock()
+                .settings_sections
+                .check_can_upsert(&self.plugin_id, &spec.section_id, item_bytes)?;
+            let section_id = spec.section_id.clone();
+            self.bridge.register_settings_section(spec)?;
+            self.api_quotas
+                .lock()
+                .settings_sections
+                .record_upsert(&self.plugin_id, section_id, item_bytes);
+            Ok(())
+        }
+    }
+
+    fn stage_or_upsert_endpoint_rule(&self, spec: EndpointRuleSpec) -> Result<(), RuntimeError> {
+        let item_bytes = validate_endpoint_rule_spec(&spec)?;
+        if self.is_staging() {
+            let mut pending = self.pending.lock();
+            let staged_items: Vec<(&str, usize)> = pending
+                .endpoint_rules
+                .iter()
+                .filter_map(|r| {
+                    validate_endpoint_rule_spec(r)
+                        .ok()
+                        .map(|sz| (r.rule_id.as_str(), sz))
+                })
+                .collect();
+            self.api_quotas.lock().endpoint_rules.check_staged_upsert(
+                &self.plugin_id,
+                true,
+                pending.removed_endpoint_rules.iter().map(String::as_str),
+                staged_items,
+                &spec.rule_id,
+                item_bytes,
+            )?;
+            pending.endpoint_rules.push(spec);
+            Ok(())
+        } else {
+            self.api_quotas
+                .lock()
+                .endpoint_rules
+                .check_can_upsert(&self.plugin_id, &spec.rule_id, item_bytes)?;
+            let rule_id = spec.rule_id.clone();
+            self.bridge.upsert_endpoint_rule(spec)?;
+            self.api_quotas
+                .lock()
+                .endpoint_rules
+                .record_upsert(&self.plugin_id, rule_id, item_bytes);
+            Ok(())
+        }
+    }
+
+    fn stage_or_upsert_stylesheet(
+        &self,
+        scoped_id: String,
+        css: String,
+        layer_order: LayerOrder,
+    ) -> Result<(), RuntimeError> {
+        let source_bytes = validate_stylesheet_source(&scoped_id, &css)?;
+        if self.is_staging() {
+            let mut pending = self.pending.lock();
+            let staged_items: Vec<(&str, usize)> = pending
+                .stylesheets
+                .iter()
+                .map(|(id, src, _)| (id.as_str(), id.len().saturating_add(src.len())))
+                .collect();
+            self.api_quotas.lock().stylesheets.check_staged_upsert(
+                &self.plugin_id,
+                true,
+                pending.removed_stylesheets.iter().map(String::as_str),
+                staged_items,
+                &scoped_id,
+                source_bytes,
+            )?;
+            pending.stylesheets.push((scoped_id, css, layer_order));
+            Ok(())
+        } else {
+            let sheet = build_basic_stylesheet(&scoped_id, &css, layer_order);
+            let compiled_bytes = validate_compiled_stylesheet(&sheet)?;
+            let accounted = source_bytes.max(compiled_bytes);
+            self.api_quotas
+                .lock()
+                .stylesheets
+                .check_can_upsert(&self.plugin_id, &scoped_id, accounted)?;
+            self.bridge.upsert_stylesheet(sheet)?;
+            self.api_quotas
+                .lock()
+                .stylesheets
+                .record_upsert(&self.plugin_id, scoped_id.clone(), accounted);
+            let mut reg = self.registered_styles.lock();
+            if !reg.contains(&scoped_id) {
+                reg.push(scoped_id);
+            }
+            Ok(())
+        }
+    }
+
+    fn stage_or_register_keybind(&self, kb: KeybindDef) -> Result<(), RuntimeError> {
+        let item_bytes = validate_keybind_def(&kb)?;
+        if self.is_staging() {
+            let mut pending = self.pending.lock();
+            let staged_items: Vec<(&str, usize)> = pending
+                .keybinds
+                .iter()
+                .filter_map(|k| validate_keybind_def(k).ok().map(|sz| (k.action_id.as_str(), sz)))
+                .collect();
+            self.api_quotas.lock().keybinds.check_staged_upsert(
+                &self.plugin_id,
+                true,
+                std::iter::empty(),
+                staged_items,
+                &kb.action_id,
+                item_bytes,
+            )?;
+            pending.keybinds.push(kb);
+            Ok(())
+        } else {
+            self.api_quotas
+                .lock()
+                .keybinds
+                .check_can_upsert(&self.plugin_id, &kb.action_id, item_bytes)?;
+            let action_id = kb.action_id.clone();
+            self.bridge.register_keybind(kb)?;
+            self.api_quotas
+                .lock()
+                .keybinds
+                .record_upsert(&self.plugin_id, action_id, item_bytes);
+            Ok(())
         }
     }
 
@@ -347,6 +596,12 @@ impl PluginHostState {
     }
 
     fn register_command(&self, cmd: CommandDef) -> Result<(), RuntimeError> {
+        let item_bytes = validate_command_def(&cmd)?;
+        let norm_key = cmd.name.trim().trim_start_matches('/').to_ascii_lowercase();
+        self.api_quotas
+            .lock()
+            .commands
+            .check_can_upsert(&self.plugin_id, &norm_key, item_bytes)?;
         let plugin_id = self.plugin_id.clone();
         let unloaded = move || RuntimeError::Plugin {
             plugin_id: plugin_id.clone(),
@@ -365,16 +620,23 @@ impl PluginHostState {
             let _click = account::ClickPass::for_command(&plugin_id);
             plugin_ref.call_command(inv)
         });
-        self.commands.register_on(self.bridge.as_ref(), cmd, handler)
+        self.commands.register_on(self.bridge.as_ref(), cmd, handler)?;
+        self.api_quotas
+            .lock()
+            .commands
+            .record_upsert(&self.plugin_id, norm_key, item_bytes);
+        Ok(())
     }
 
     fn commit_pending(&self) -> Result<(), RuntimeError> {
         let mutations = std::mem::take(&mut *self.pending.lock());
         if mutations.clear_commands {
             self.commands.unregister_plugin(&self.plugin_id);
+            self.api_quotas.lock().commands.clear_plugin(&self.plugin_id);
             let _ = self.bridge.unregister_plugin_commands(&self.plugin_id);
         }
         if mutations.clear_keybinds {
+            self.api_quotas.lock().keybinds.clear_plugin(&self.plugin_id);
             let _ = self.bridge.unregister_plugin_keybinds(&self.plugin_id);
         }
         for (slot_id, target_id) in mutations.unmounted_slots {
@@ -396,11 +658,26 @@ impl PluginHostState {
         }
         for style_id in mutations.removed_stylesheets {
             let _ = self.bridge.remove_stylesheet(&style_id);
+            self.api_quotas
+                .lock()
+                .stylesheets
+                .record_remove(&self.plugin_id, &style_id);
             self.registered_styles.lock().retain(|s| s != &style_id);
         }
         for (style_id, source, layer) in mutations.stylesheets {
+            let source_bytes = validate_stylesheet_source(&style_id, &source)?;
             let sheet = build_basic_stylesheet(&style_id, &source, layer);
+            let compiled_bytes = validate_compiled_stylesheet(&sheet)?;
+            let accounted = source_bytes.max(compiled_bytes);
+            self.api_quotas
+                .lock()
+                .stylesheets
+                .check_can_upsert(&self.plugin_id, &style_id, accounted)?;
             self.bridge.upsert_stylesheet(sheet)?;
+            self.api_quotas
+                .lock()
+                .stylesheets
+                .record_upsert(&self.plugin_id, style_id.clone(), accounted);
             let mut styles = self.registered_styles.lock();
             if !styles.contains(&style_id) {
                 styles.push(style_id);
@@ -413,7 +690,17 @@ impl PluginHostState {
             self.register_command(cmd)?;
         }
         for kb in mutations.keybinds {
+            let item_bytes = validate_keybind_def(&kb)?;
+            self.api_quotas
+                .lock()
+                .keybinds
+                .check_can_upsert(&self.plugin_id, &kb.action_id, item_bytes)?;
+            let action_id = kb.action_id.clone();
             self.bridge.register_keybind(kb)?;
+            self.api_quotas
+                .lock()
+                .keybinds
+                .record_upsert(&self.plugin_id, action_id, item_bytes);
         }
         if mutations.clear_gui {
             let _ = self.bridge.clear_plugin_gui_mutations(&self.plugin_id);
@@ -423,12 +710,30 @@ impl PluginHostState {
             let _ = self.bridge.clear_plugin_context_menu_items(&self.plugin_id);
             let _ = self.bridge.clear_plugin_settings_sections(&self.plugin_id);
             let _ = self.bridge.clear_plugin_modals(&self.plugin_id);
+            let mut quotas = self.api_quotas.lock();
+            quotas.gui_mutations.clear_plugin(&self.plugin_id);
+            quotas.chatbar_buttons.clear_plugin(&self.plugin_id);
+            quotas.settings_sections.clear_plugin(&self.plugin_id);
         }
         for rule_id in mutations.removed_gui_rules {
             let _ = self.bridge.remove_gui_mutation(&self.plugin_id, &rule_id);
+            self.api_quotas
+                .lock()
+                .gui_mutations
+                .record_remove(&self.plugin_id, &rule_id);
         }
         for rule in mutations.gui_rules {
+            let item_bytes = validate_gui_mutation_rule(&rule)?;
+            self.api_quotas
+                .lock()
+                .gui_mutations
+                .check_can_upsert(&self.plugin_id, &rule.rule_id, item_bytes)?;
+            let rule_id = rule.rule_id.clone();
             self.bridge.upsert_gui_mutation(rule)?;
+            self.api_quotas
+                .lock()
+                .gui_mutations
+                .record_upsert(&self.plugin_id, rule_id, item_bytes);
         }
         mutations.decorators.commit(&*self.bridge, &self.plugin_id)?;
         if let Some(item) = mutations.expression_menu_item {
@@ -456,9 +761,23 @@ impl PluginHostState {
         }
         for button_id in mutations.removed_chatbar_buttons {
             let _ = self.bridge.remove_chatbar_button(&self.plugin_id, &button_id);
+            self.api_quotas
+                .lock()
+                .chatbar_buttons
+                .record_remove(&self.plugin_id, &button_id);
         }
         for button in mutations.chatbar_buttons {
+            let item_bytes = validate_chatbar_button_spec(&button)?;
+            self.api_quotas
+                .lock()
+                .chatbar_buttons
+                .check_can_upsert(&self.plugin_id, &button.button_id, item_bytes)?;
+            let button_id = button.button_id.clone();
             self.bridge.upsert_chatbar_button(button)?;
+            self.api_quotas
+                .lock()
+                .chatbar_buttons
+                .record_upsert(&self.plugin_id, button_id, item_bytes);
         }
         for change in mutations.title_bar_changes {
             change.apply(&*self.bridge, &self.plugin_id, &self.title_bar_quotas)?;
@@ -467,9 +786,20 @@ impl PluginHostState {
             self.bridge.add_context_menu_item(item)?;
         }
         for section in mutations.settings_sections {
+            let item_bytes = validate_settings_section_spec(&section)?;
+            self.api_quotas
+                .lock()
+                .settings_sections
+                .check_can_upsert(&self.plugin_id, &section.section_id, item_bytes)?;
+            let section_id = section.section_id.clone();
             self.bridge.register_settings_section(section)?;
+            self.api_quotas
+                .lock()
+                .settings_sections
+                .record_upsert(&self.plugin_id, section_id, item_bytes);
         }
         if let Some(defs) = mutations.settings_schemas {
+            validate_settings_schema(&self.plugin_id, &defs)?;
             self.bridge.register_settings_schema(&self.plugin_id, defs)?;
         }
         for modal_id in mutations.closed_modals {
@@ -483,12 +813,30 @@ impl PluginHostState {
         }
         if mutations.clear_endpoint_rules {
             let _ = self.bridge.clear_plugin_endpoint_rules(&self.plugin_id);
+            self.api_quotas
+                .lock()
+                .endpoint_rules
+                .clear_plugin(&self.plugin_id);
         }
         for rule_id in mutations.removed_endpoint_rules {
             let _ = self.bridge.remove_endpoint_rule(&self.plugin_id, &rule_id);
+            self.api_quotas
+                .lock()
+                .endpoint_rules
+                .record_remove(&self.plugin_id, &rule_id);
         }
         for rule in mutations.endpoint_rules {
+            let item_bytes = validate_endpoint_rule_spec(&rule)?;
+            self.api_quotas
+                .lock()
+                .endpoint_rules
+                .check_can_upsert(&self.plugin_id, &rule.rule_id, item_bytes)?;
+            let rule_id = rule.rule_id.clone();
             self.bridge.upsert_endpoint_rule(rule)?;
+            self.api_quotas
+                .lock()
+                .endpoint_rules
+                .record_upsert(&self.plugin_id, rule_id, item_bytes);
         }
         Ok(())
     }
@@ -517,6 +865,9 @@ impl PluginHostState {
         for style_id in styles {
             let _ = self.bridge.remove_stylesheet(&style_id);
         }
+        self.api_quotas
+            .lock()
+            .clear_plugin_registries(&self.plugin_id);
     }
 }
 
@@ -721,6 +1072,7 @@ pub struct JsHost {
     messages_out_of_reach: Arc<AtomicBool>,
     svg_quotas: Arc<Mutex<PluginSvgQuotaTracker>>,
     title_bar_quotas: Arc<Mutex<PluginTitleBarButtonQuotaTracker>>,
+    api_quotas: Arc<Mutex<PluginApiQuotaSet>>,
 }
 
 fn opt_null_string(val: rquickjs::function::Opt<Value<'_>>) -> rquickjs::Result<Option<String>> {
@@ -885,6 +1237,7 @@ impl JsHost {
             messages_out_of_reach: Arc::default(),
             svg_quotas: Arc::new(Mutex::new(PluginSvgQuotaTracker::new())),
             title_bar_quotas: Arc::new(Mutex::new(PluginTitleBarButtonQuotaTracker::new())),
+            api_quotas: Arc::new(Mutex::new(PluginApiQuotaSet::new())),
         })
     }
 
@@ -1244,6 +1597,7 @@ impl JsHost {
             Arc::downgrade(&plugin_ref_slot),
             self.svg_quotas.clone(),
             self.title_bar_quotas.clone(),
+            self.api_quotas.clone(),
         ));
         let timeout_ms = self.config.load_timeout_ms;
 
@@ -1988,16 +2342,9 @@ fn build_settings_object<'js>(
         .set(
             "registerSchema",
             Function::new(ctx.clone(), move |ctx: Ctx<'js>, defs_json: String| -> rquickjs::Result<()> {
-                let defs: Vec<PluginSettingDef> = serde_json::from_str(&defs_json)
-                    .map_err(|e| throw_js(&ctx, e.into()))?;
-                if state.is_staging() {
-                    state.pending.lock().settings_schemas = Some(defs);
-                    Ok(())
-                } else {
-                    state.bridge
-                        .register_settings_schema(&state.plugin_id, defs)
-                        .map_err(|e| throw_js(&ctx, e.into()))
-                }
+                state
+                    .stage_or_register_settings_schema(&defs_json)
+                    .map_err(|e| throw_js(&ctx, e))
             })
             .map_err(make_err)?,
         )
@@ -2424,10 +2771,23 @@ fn build_meta_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result
                 let sf = parse_snowflake(&id).map_err(|e| throw_js(&ctx, e))?;
                 let eff_scope = enforce_caller_scope(&st.plugin_id, Some(&scope))
                     .map_err(|e| throw_js(&ctx, e))?;
-                st.bridge
-                    .set_meta(eff_scope, sf, &key, &value_json)
+                let item_bytes = st
+                    .api_quotas
+                    .lock()
+                    .meta
+                    .check_can_set(eff_scope, sf, &key, &value_json)
                     .map_err(|e| throw_js(&ctx, e.into()))?;
-                st.slots.meta_store().set_meta_json(eff_scope, sf, &key, &value_json);
+                st.slots
+                    .meta_store()
+                    .try_set_meta_json(eff_scope, sf, &key, &value_json)
+                    .map_err(|e| throw_js(&ctx, e.into()))?;
+                if let Err(err) = st.bridge.set_meta(eff_scope, sf, &key, &value_json) {
+                    return Err(throw_js(&ctx, err.into()));
+                }
+                st.api_quotas
+                    .lock()
+                    .meta
+                    .record_set(eff_scope, sf, key, item_bytes);
                 Ok(())
             },
         )
@@ -2448,6 +2808,7 @@ fn build_meta_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result
                     .remove_meta(eff_scope, sf, &key)
                     .map_err(|e| throw_js(&ctx, e.into()))?;
                 st.slots.meta_store().remove_meta(eff_scope, sf, &key);
+                st.api_quotas.lock().meta.record_remove(eff_scope, sf, &key);
                 Ok(())
             },
         )
@@ -2482,6 +2843,7 @@ fn build_meta_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result
                 let eff_scope = enforce_caller_scope(&st.plugin_id, requested.as_deref())
                     .map_err(|e| throw_js(&ctx, e))?;
                 st.slots.meta_store().clear_scope(eff_scope);
+                st.api_quotas.lock().meta.clear_scope(eff_scope);
                 Ok(())
             },
         )
@@ -2725,20 +3087,8 @@ fn build_styles_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Resu
                     let scoped_id = crate::scoped_style_id(&st.plugin_id, &style_id)
                         .map_err(|e| throw_js(&ctx, e))?;
                     let layer_order = parse_layer_order(opt_null_u8(layer));
-                    if st.is_staging() {
-                        st.pending.lock().stylesheets.push((scoped_id, css, layer_order));
-                        Ok(())
-                    } else {
-                        let sheet = build_basic_stylesheet(&scoped_id, &css, layer_order);
-                        st.bridge
-                            .upsert_stylesheet(sheet)
-                            .map_err(|e| throw_js(&ctx, e.into()))?;
-                        let mut reg = st.registered_styles.lock();
-                        if !reg.contains(&scoped_id) {
-                            reg.push(scoped_id);
-                        }
-                        Ok(())
-                    }
+                    st.stage_or_upsert_stylesheet(scoped_id, css, layer_order)
+                        .map_err(|e| throw_js(&ctx, e))
                 },
             )
             .map_err(make_err)?,
@@ -2762,6 +3112,10 @@ fn build_styles_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Resu
                     st.bridge
                         .remove_stylesheet(&scoped_id)
                         .map_err(|e| throw_js(&ctx, e.into()))?;
+                    st.api_quotas
+                        .lock()
+                        .stylesheets
+                        .record_remove(&st.plugin_id, &scoped_id);
                     st.registered_styles.lock().retain(|s| s != &scoped_id);
                     Ok(())
                 }
@@ -2968,9 +3322,32 @@ fn build_commands_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Re
                         .map_err(|e| throw_js(&ctx, e.into()))?;
                     cmd.plugin_id = st.plugin_id.clone();
                     let key = cmd.name.trim().trim_start_matches('/').to_ascii_lowercase();
+                    let item_bytes = validate_command_def(&cmd).map_err(|e| throw_js(&ctx, e.into()))?;
                     let map: Object = ctx.globals().get("__sunrise_cmd_handlers")?;
                     if st.is_staging() {
-                        st.pending.lock().commands.push(cmd);
+                        let mut pending = st.pending.lock();
+                        let staged_items: Vec<(String, usize)> = pending
+                            .commands
+                            .iter()
+                            .filter_map(|c| {
+                                validate_command_def(c).ok().map(|sz| {
+                                    (c.name.trim().trim_start_matches('/').to_ascii_lowercase(), sz)
+                                })
+                            })
+                            .collect();
+                        st.api_quotas
+                            .lock()
+                            .commands
+                            .check_staged_upsert(
+                                &st.plugin_id,
+                                true,
+                                std::iter::empty(),
+                                staged_items.iter().map(|(k, sz)| (k.as_str(), *sz)),
+                                &key,
+                                item_bytes,
+                            )
+                            .map_err(|e| throw_js(&ctx, e.into()))?;
+                        pending.commands.push(cmd);
                     } else {
                         st.register_command(cmd).map_err(|e| throw_js(&ctx, e))?;
                     }
@@ -2995,6 +3372,7 @@ fn build_commands_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Re
                     pending.clear_commands = true;
                 } else {
                     st.commands.unregister_plugin(&st.plugin_id);
+                    st.api_quotas.lock().commands.clear_plugin(&st.plugin_id);
                     let _ = st.bridge.unregister_plugin_commands(&st.plugin_id);
                 }
                 Ok(())
@@ -3021,14 +3399,8 @@ fn build_keybinds_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Re
                 let mut kb: KeybindDef = serde_json::from_str(&kb_json)
                     .map_err(|e| throw_js(&ctx, e.into()))?;
                 kb.plugin_id = st.plugin_id.clone();
-                if st.is_staging() {
-                    st.pending.lock().keybinds.push(kb);
-                    Ok(())
-                } else {
-                    st.bridge
-                        .register_keybind(kb)
-                        .map_err(|e| throw_js(&ctx, e.into()))
-                }
+                st.stage_or_register_keybind(kb)
+                    .map_err(|e| throw_js(&ctx, e))
             })
             .map_err(make_err)?,
         )
@@ -3047,6 +3419,7 @@ fn build_keybinds_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Re
                     pending.keybinds.clear();
                     pending.clear_keybinds = true;
                 } else {
+                    st.api_quotas.lock().keybinds.clear_plugin(&st.plugin_id);
                     let _ = st.bridge.unregister_plugin_keybinds(&st.plugin_id);
                 }
                 Ok(())
@@ -3185,14 +3558,8 @@ fn build_gui_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result<
                     selector,
                     action,
                 };
-                if st.is_staging() {
-                    st.pending.lock().gui_rules.push(rule);
-                    Ok(())
-                } else {
-                    st.bridge
-                        .upsert_gui_mutation(rule)
-                        .map_err(|e| throw_js(&ctx, e.into()))
-                }
+                st.stage_or_upsert_gui_mutation(rule)
+                    .map_err(|e| throw_js(&ctx, e))
             },
         )
         .map_err(make_err)
@@ -3236,14 +3603,8 @@ fn build_gui_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result<
                 selector,
                 action: GuiMutationAction::InsertBefore { name, root, nodes },
             };
-            if st.is_staging() {
-                st.pending.lock().gui_rules.push(rule);
-                Ok(())
-            } else {
-                st.bridge
-                    .upsert_gui_mutation(rule)
-                    .map_err(|e| throw_js(&ctx, e.into()))
-            }
+            st.stage_or_upsert_gui_mutation(rule)
+                .map_err(|e| throw_js(&ctx, e))
         })
         .map_err(make_err)?,
     )
@@ -3268,14 +3629,8 @@ fn build_gui_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result<
                 selector,
                 action: GuiMutationAction::RemoveChildren,
             };
-            if st.is_staging() {
-                st.pending.lock().gui_rules.push(rule);
-                Ok(())
-            } else {
-                st.bridge
-                    .upsert_gui_mutation(rule)
-                    .map_err(|e| throw_js(&ctx, e.into()))
-            }
+            st.stage_or_upsert_gui_mutation(rule)
+                .map_err(|e| throw_js(&ctx, e))
         })
         .map_err(make_err)?,
     )
@@ -3300,14 +3655,8 @@ fn build_gui_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result<
                 selector,
                 action: GuiMutationAction::Hide,
             };
-            if st.is_staging() {
-                st.pending.lock().gui_rules.push(rule);
-                Ok(())
-            } else {
-                st.bridge
-                    .upsert_gui_mutation(rule)
-                    .map_err(|e| throw_js(&ctx, e.into()))
-            }
+            st.stage_or_upsert_gui_mutation(rule)
+                .map_err(|e| throw_js(&ctx, e))
         })
         .map_err(make_err)?,
     )
@@ -3336,14 +3685,8 @@ fn build_gui_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result<
                     selector,
                     action: GuiMutationAction::PatchStyle { style },
                 };
-                if st.is_staging() {
-                    st.pending.lock().gui_rules.push(rule);
-                    Ok(())
-                } else {
-                    st.bridge
-                        .upsert_gui_mutation(rule)
-                        .map_err(|e| throw_js(&ctx, e.into()))
-                }
+                st.stage_or_upsert_gui_mutation(rule)
+                    .map_err(|e| throw_js(&ctx, e))
             },
         )
         .map_err(make_err)?,
@@ -3363,7 +3706,12 @@ fn build_gui_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result<
             } else {
                 st.bridge
                     .remove_gui_mutation(&st.plugin_id, &rule_id)
-                    .map_err(|e| throw_js(&ctx, e.into()))
+                    .map_err(|e| throw_js(&ctx, e.into()))?;
+                st.api_quotas
+                    .lock()
+                    .gui_mutations
+                    .record_remove(&st.plugin_id, &rule_id);
+                Ok(())
             }
         })
         .map_err(make_err)?,
@@ -3395,14 +3743,8 @@ fn build_gui_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result<
             let mut spec: ChatbarButtonSpec = serde_json::from_str(&button_json)
                 .map_err(|e| throw_js(&ctx, e.into()))?;
             spec.plugin_id = st.plugin_id.clone();
-            if st.is_staging() {
-                st.pending.lock().chatbar_buttons.push(spec);
-                Ok(())
-            } else {
-                st.bridge
-                    .upsert_chatbar_button(spec)
-                    .map_err(|e| throw_js(&ctx, e.into()))
-            }
+            st.stage_or_upsert_chatbar_button(spec)
+                .map_err(|e| throw_js(&ctx, e))
         })
         .map_err(make_err)?,
     )
@@ -3421,7 +3763,12 @@ fn build_gui_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result<
             } else {
                 st.bridge
                     .remove_chatbar_button(&st.plugin_id, &button_id)
-                    .map_err(|e| throw_js(&ctx, e.into()))
+                    .map_err(|e| throw_js(&ctx, e.into()))?;
+                st.api_quotas
+                    .lock()
+                    .chatbar_buttons
+                    .record_remove(&st.plugin_id, &button_id);
+                Ok(())
             }
         })
         .map_err(make_err)?,
@@ -3439,14 +3786,8 @@ fn build_gui_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result<
                 .map_err(|e| throw_js(&ctx, e.into()))?;
             spec.plugin_id = st.plugin_id.clone();
             sanitize_ui_nodes(&mut spec.nodes, &st.plugin_id);
-            if st.is_staging() {
-                st.pending.lock().settings_sections.push(spec);
-                Ok(())
-            } else {
-                st.bridge
-                    .register_settings_section(spec)
-                    .map_err(|e| throw_js(&ctx, e.into()))
-            }
+            st.stage_or_register_settings_section(spec)
+                .map_err(|e| throw_js(&ctx, e))
         })
         .map_err(make_err)?,
     )
@@ -3459,16 +3800,8 @@ fn build_gui_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result<
             st.broker
                 .require(PluginPermission::UI_SLOTS, "gui.registerSettingsSchema")
                 .map_err(|e| throw_js(&ctx, e))?;
-            let defs: Vec<PluginSettingDef> = serde_json::from_str(&defs_json)
-                .map_err(|e| throw_js(&ctx, e.into()))?;
-            if st.is_staging() {
-                st.pending.lock().settings_schemas = Some(defs);
-                Ok(())
-            } else {
-                st.bridge
-                    .register_settings_schema(&st.plugin_id, defs)
-                    .map_err(|e| throw_js(&ctx, e.into()))
-            }
+            st.stage_or_register_settings_schema(&defs_json)
+                .map_err(|e| throw_js(&ctx, e))
         })
         .map_err(make_err)?,
     )
@@ -3561,6 +3894,10 @@ fn build_gui_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result<
                 let _ = st.bridge.clear_plugin_context_menu_items(&st.plugin_id);
                 let _ = st.bridge.clear_plugin_settings_sections(&st.plugin_id);
                 let _ = st.bridge.clear_plugin_modals(&st.plugin_id);
+                let mut quotas = st.api_quotas.lock();
+                quotas.gui_mutations.clear_plugin(&st.plugin_id);
+                quotas.chatbar_buttons.clear_plugin(&st.plugin_id);
+                quotas.settings_sections.clear_plugin(&st.plugin_id);
                 Ok(())
             }
         })
@@ -3585,14 +3922,8 @@ fn build_net_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result<
             let mut spec: EndpointRuleSpec = serde_json::from_str(&rule_json)
                 .map_err(|e| throw_js(&ctx, e.into()))?;
             spec.plugin_id = st.plugin_id.clone();
-            if st.is_staging() {
-                st.pending.lock().endpoint_rules.push(spec);
-                Ok(())
-            } else {
-                st.bridge
-                    .upsert_endpoint_rule(spec)
-                    .map_err(|e| throw_js(&ctx, e.into()))
-            }
+            st.stage_or_upsert_endpoint_rule(spec)
+                .map_err(|e| throw_js(&ctx, e))
         })
         .map_err(make_err)?,
     )
@@ -3611,7 +3942,12 @@ fn build_net_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result<
             } else {
                 st.bridge
                     .remove_endpoint_rule(&st.plugin_id, &rule_id)
-                    .map_err(|e| throw_js(&ctx, e.into()))
+                    .map_err(|e| throw_js(&ctx, e.into()))?;
+                st.api_quotas
+                    .lock()
+                    .endpoint_rules
+                    .record_remove(&st.plugin_id, &rule_id);
+                Ok(())
             }
         })
         .map_err(make_err)?,
@@ -3631,7 +3967,12 @@ fn build_net_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result<
             } else {
                 st.bridge
                     .clear_plugin_endpoint_rules(&st.plugin_id)
-                    .map_err(|e| throw_js(&ctx, e.into()))
+                    .map_err(|e| throw_js(&ctx, e.into()))?;
+                st.api_quotas
+                    .lock()
+                    .endpoint_rules
+                    .clear_plugin(&st.plugin_id);
+                Ok(())
             }
         })
         .map_err(make_err)?,

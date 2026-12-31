@@ -1,9 +1,15 @@
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::sync::Arc;
 use parking_lot::RwLock;
 use sunrise_abi::{
-    ColorValue, ExprValue, ShadowStoreReader, Snowflake, StyleProps, TemplateDef, TemplateExpr,
+    BridgeError, ColorValue, ExprValue, MAX_FAST_META_INTERNED_KEYS_GLOBAL,
+    MAX_FAST_META_INTERNED_KEYS_PER_PLUGIN, MAX_FAST_META_INTERNED_PLUGINS_GLOBAL,
+    MAX_META_BYTES_PER_PLUGIN, MAX_META_ENTRIES_PER_PLUGIN, MAX_META_KEY_LEN,
+    MAX_META_VALUE_BYTES, MAX_SETTINGS_SCHEMA_DEFS_PER_PLUGIN, MAX_SETTING_DEFAULT_JSON_BYTES,
+    MAX_SETTING_KEY_LEN, ShadowStoreReader, Snowflake, StyleProps, TemplateDef, TemplateExpr,
+    estimate_expr_value_bytes, validate_meta_entry, validate_meta_key,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -219,6 +225,16 @@ impl KeyInterner {
     #[inline]
     pub fn resolve(&self, id: u32) -> Option<&str> {
         self.keys.get(id as usize).map(AsRef::as_ref)
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.keys.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.keys.is_empty()
     }
 }
 
@@ -644,9 +660,17 @@ impl CompactMetaEntry {
     }
 }
 
+#[derive(Debug, Default)]
+struct PluginMetaUsage {
+    entry_count: usize,
+    total_bytes: usize,
+}
+
 pub struct FastMetaStore {
-    interner: RwLock<KeyInterner>,
     plugin_ids: RwLock<KeyInterner>,
+    interner: RwLock<KeyInterner>,
+    plugin_interned_keys: RwLock<FxHashMap<u32, FxHashSet<u32>>>,
+    meta_usage: RwLock<FxHashMap<u32, PluginMetaUsage>>,
     entries: RwLock<FxHashMap<(u32, Snowflake), CompactMetaEntry>>,
     settings: RwLock<FxHashMap<u32, Vec<(u32, ExprValue)>>>,
 }
@@ -660,8 +684,10 @@ impl Default for FastMetaStore {
 impl FastMetaStore {
     pub fn new() -> Self {
         Self {
-            interner: RwLock::new(KeyInterner::new()),
             plugin_ids: RwLock::new(KeyInterner::new()),
+            interner: RwLock::new(KeyInterner::new()),
+            plugin_interned_keys: RwLock::new(FxHashMap::default()),
+            meta_usage: RwLock::new(FxHashMap::default()),
             entries: RwLock::new(FxHashMap::default()),
             settings: RwLock::new(FxHashMap::default()),
         }
@@ -673,6 +699,30 @@ impl FastMetaStore {
 
     pub fn intern_key(&self, key: &str) -> u32 {
         self.interner.write().intern(key)
+    }
+
+    pub fn interned_key_count(&self) -> usize {
+        self.interner.read().len()
+    }
+
+    pub fn plugin_interned_key_count(&self, plugin_id: &str) -> usize {
+        let Some(p_id) = self.plugin_ids.read().lookup(plugin_id) else {
+            return 0;
+        };
+        self.plugin_interned_keys
+            .read()
+            .get(&p_id)
+            .map_or(0, FxHashSet::len)
+    }
+
+    pub fn plugin_meta_stats(&self, scope: &str) -> (usize, usize) {
+        let Some(p_id) = self.plugin_ids.read().lookup(scope) else {
+            return (0, 0);
+        };
+        self.meta_usage
+            .read()
+            .get(&p_id)
+            .map_or((0, 0), |u| (u.entry_count, u.total_bytes))
     }
 
     pub fn compile_template(&self, def: &TemplateDef) -> CompiledTemplate {
@@ -689,32 +739,144 @@ impl FastMetaStore {
         CompiledTemplate::compile_with_store_access(def, plugin_id_num, &mut interner, allow_store_read)
     }
 
-    pub fn set_meta_value(&self, scope: &str, id: Snowflake, key: &str, value: ExprValue) {
-        let p_id = self.intern_plugin(scope);
-        let k_id = self.intern_key(key);
-        let mut map = self.entries.write();
-        let entry = map
+    pub fn try_set_meta_value(
+        &self,
+        scope: &str,
+        id: Snowflake,
+        key: &str,
+        value: ExprValue,
+    ) -> Result<(), BridgeError> {
+        if scope.len() > MAX_META_KEY_LEN {
+            return Err(BridgeError::QuotaExceeded(format!(
+                "meta scope exceeds maximum length of {MAX_META_KEY_LEN} bytes (got {} bytes)",
+                scope.len()
+            )));
+        }
+        validate_meta_key(key)?;
+        let val_bytes = estimate_expr_value_bytes(&value);
+        if val_bytes > MAX_META_VALUE_BYTES {
+            return Err(BridgeError::QuotaExceeded(format!(
+                "meta value for key {key:?} exceeds maximum size of {MAX_META_VALUE_BYTES} bytes (got {val_bytes} bytes)"
+            )));
+        }
+        let item_bytes = key.len().saturating_add(val_bytes);
+
+        let mut pids = self.plugin_ids.write();
+        let mut interner = self.interner.write();
+        let mut plugin_keys = self.plugin_interned_keys.write();
+        let mut usage_map = self.meta_usage.write();
+        let mut entries = self.entries.write();
+
+        let existing_pid = pids.lookup(scope);
+        let existing_kid = interner.lookup(key);
+
+        if existing_pid.is_none() && pids.len() >= MAX_FAST_META_INTERNED_PLUGINS_GLOBAL {
+            return Err(BridgeError::QuotaExceeded(format!(
+                "fast meta store exceeded global interned plugin limit of {MAX_FAST_META_INTERNED_PLUGINS_GLOBAL}"
+            )));
+        }
+        if existing_kid.is_none() && interner.len() >= MAX_FAST_META_INTERNED_KEYS_GLOBAL {
+            return Err(BridgeError::QuotaExceeded(format!(
+                "fast meta store exceeded global interned key limit of {MAX_FAST_META_INTERNED_KEYS_GLOBAL}"
+            )));
+        }
+        if let Some(p_id) = existing_pid {
+            if let Some(seen_keys) = plugin_keys.get(&p_id) {
+                let already_interned_for_plugin =
+                    existing_kid.is_some_and(|kid| seen_keys.contains(&kid));
+                if !already_interned_for_plugin
+                    && seen_keys.len() >= MAX_FAST_META_INTERNED_KEYS_PER_PLUGIN
+                {
+                    return Err(BridgeError::QuotaExceeded(format!(
+                        "plugin {scope} exceeded max fast meta interned keys of {MAX_FAST_META_INTERNED_KEYS_PER_PLUGIN}"
+                    )));
+                }
+            }
+        }
+
+        let old_bytes = existing_pid
+            .zip(existing_kid)
+            .and_then(|(p_id, k_id)| entries.get(&(p_id, id)).and_then(|e| e.get(k_id)))
+            .map(|old_val| key.len().saturating_add(estimate_expr_value_bytes(old_val)));
+
+        let (cur_entries, cur_bytes) = existing_pid
+            .and_then(|p_id| usage_map.get(&p_id))
+            .map_or((0, 0), |u| (u.entry_count, u.total_bytes));
+
+        if old_bytes.is_none() && cur_entries >= MAX_META_ENTRIES_PER_PLUGIN {
+            return Err(BridgeError::QuotaExceeded(format!(
+                "plugin {scope} exceeded max meta entry count of {MAX_META_ENTRIES_PER_PLUGIN}"
+            )));
+        }
+        let next_bytes = cur_bytes
+            .saturating_sub(old_bytes.unwrap_or(0))
+            .saturating_add(item_bytes);
+        if next_bytes > MAX_META_BYTES_PER_PLUGIN {
+            return Err(BridgeError::QuotaExceeded(format!(
+                "plugin {scope} exceeded meta byte quota of {MAX_META_BYTES_PER_PLUGIN} bytes (would use {next_bytes} bytes)"
+            )));
+        }
+
+        let p_id = pids.intern(scope);
+        let k_id = interner.intern(key);
+        plugin_keys.entry(p_id).or_default().insert(k_id);
+
+        let entry = entries
             .entry((p_id, id))
             .or_insert_with(|| CompactMetaEntry { values: Vec::new() });
         entry.set(k_id, value);
+
+        let usage = usage_map.entry(p_id).or_default();
+        if old_bytes.is_none() {
+            usage.entry_count = usage.entry_count.saturating_add(1);
+        }
+        usage.total_bytes = next_bytes;
+        Ok(())
+    }
+
+    pub fn try_set_meta_json(
+        &self,
+        scope: &str,
+        id: Snowflake,
+        key: &str,
+        value_json: &str,
+    ) -> Result<(), BridgeError> {
+        validate_meta_entry(scope, key, value_json)?;
+        let value = parse_expr_value_json(value_json);
+        self.try_set_meta_value(scope, id, key, value)
+    }
+
+    pub fn set_meta_value(&self, scope: &str, id: Snowflake, key: &str, value: ExprValue) {
+        if let Err(err) = self.try_set_meta_value(scope, id, key, value) {
+            tracing::warn!(scope, key, "FastMetaStore::set_meta_value rejected: {err}");
+        }
     }
 
     pub fn set_meta_json(&self, scope: &str, id: Snowflake, key: &str, value_json: &str) {
-        let value = parse_expr_value_json(value_json);
-        self.set_meta_value(scope, id, key, value);
+        if let Err(err) = self.try_set_meta_json(scope, id, key, value_json) {
+            tracing::warn!(scope, key, "FastMetaStore::set_meta_json rejected: {err}");
+        }
     }
 
     pub fn remove_meta(&self, scope: &str, id: Snowflake, key: &str) {
-        let p_id = match self.plugin_ids.read().lookup(scope) {
-            Some(id) => id,
-            None => return,
+        let pids = self.plugin_ids.read();
+        let Some(p_id) = pids.lookup(scope) else {
+            return;
         };
-        let k_id = match self.interner.read().lookup(key) {
-            Some(id) => id,
-            None => return,
+        let interner = self.interner.read();
+        let Some(k_id) = interner.lookup(key) else {
+            return;
         };
+        let mut usage_map = self.meta_usage.write();
         let mut map = self.entries.write();
         if let Some(entry) = map.get_mut(&(p_id, id)) {
+            if let Some(old_val) = entry.get(k_id) {
+                let removed_bytes = key.len().saturating_add(estimate_expr_value_bytes(old_val));
+                if let Some(usage) = usage_map.get_mut(&p_id) {
+                    usage.entry_count = usage.entry_count.saturating_sub(1);
+                    usage.total_bytes = usage.total_bytes.saturating_sub(removed_bytes);
+                }
+            }
             entry.remove(k_id);
             if entry.values.is_empty() {
                 map.remove(&(p_id, id));
@@ -723,25 +885,116 @@ impl FastMetaStore {
     }
 
     pub fn clear_scope(&self, scope: &str) {
-        let p_id = match self.plugin_ids.read().lookup(scope) {
-            Some(id) => id,
-            None => return,
+        let Some(p_id) = self.plugin_ids.read().lookup(scope) else {
+            return;
         };
+        let mut usage_map = self.meta_usage.write();
         self.entries.write().retain(|(pid, _), _| *pid != p_id);
+        usage_map.remove(&p_id);
     }
 
-    pub fn set_setting_value(&self, plugin_id: &str, key: &str, value: ExprValue) {
-        let p_id = self.intern_plugin(plugin_id);
-        let k_id = self.intern_key(key);
-        let mut map = self.settings.write();
-        let list = map.entry(p_id).or_default();
+    pub fn try_set_setting_value(
+        &self,
+        plugin_id: &str,
+        key: &str,
+        value: ExprValue,
+    ) -> Result<(), BridgeError> {
+        if plugin_id.len() > MAX_META_KEY_LEN {
+            return Err(BridgeError::QuotaExceeded(format!(
+                "setting plugin_id exceeds maximum length of {MAX_META_KEY_LEN} bytes"
+            )));
+        }
+        if key.len() > MAX_SETTING_KEY_LEN {
+            return Err(BridgeError::QuotaExceeded(format!(
+                "setting key exceeds maximum length of {MAX_SETTING_KEY_LEN} bytes (got {} bytes)",
+                key.len()
+            )));
+        }
+        let val_bytes = estimate_expr_value_bytes(&value);
+        if val_bytes > MAX_SETTING_DEFAULT_JSON_BYTES {
+            return Err(BridgeError::QuotaExceeded(format!(
+                "setting value for key {key:?} exceeds maximum size of {MAX_SETTING_DEFAULT_JSON_BYTES} bytes (got {val_bytes} bytes)"
+            )));
+        }
+
+        let mut pids = self.plugin_ids.write();
+        let mut interner = self.interner.write();
+        let mut plugin_keys = self.plugin_interned_keys.write();
+        let mut settings = self.settings.write();
+
+        let existing_pid = pids.lookup(plugin_id);
+        let existing_kid = interner.lookup(key);
+
+        if existing_pid.is_none() && pids.len() >= MAX_FAST_META_INTERNED_PLUGINS_GLOBAL {
+            return Err(BridgeError::QuotaExceeded(format!(
+                "fast meta store exceeded global interned plugin limit of {MAX_FAST_META_INTERNED_PLUGINS_GLOBAL}"
+            )));
+        }
+        if existing_kid.is_none() && interner.len() >= MAX_FAST_META_INTERNED_KEYS_GLOBAL {
+            return Err(BridgeError::QuotaExceeded(format!(
+                "fast meta store exceeded global interned key limit of {MAX_FAST_META_INTERNED_KEYS_GLOBAL}"
+            )));
+        }
+        if let Some(p_id) = existing_pid {
+            if let Some(seen_keys) = plugin_keys.get(&p_id) {
+                let already_interned_for_plugin =
+                    existing_kid.is_some_and(|kid| seen_keys.contains(&kid));
+                if !already_interned_for_plugin
+                    && seen_keys.len() >= MAX_FAST_META_INTERNED_KEYS_PER_PLUGIN
+                {
+                    return Err(BridgeError::QuotaExceeded(format!(
+                        "plugin {plugin_id} exceeded max fast meta interned keys of {MAX_FAST_META_INTERNED_KEYS_PER_PLUGIN}"
+                    )));
+                }
+            }
+            if let Some(list) = settings.get(&p_id) {
+                let exists = existing_kid.is_some_and(|kid| list.iter().any(|(k, _)| *k == kid));
+                if !exists && list.len() >= MAX_SETTINGS_SCHEMA_DEFS_PER_PLUGIN {
+                    return Err(BridgeError::QuotaExceeded(format!(
+                        "plugin {plugin_id} exceeded max settings count of {MAX_SETTINGS_SCHEMA_DEFS_PER_PLUGIN}"
+                    )));
+                }
+            }
+        }
+
+        let p_id = pids.intern(plugin_id);
+        let k_id = interner.intern(key);
+        plugin_keys.entry(p_id).or_default().insert(k_id);
+
+        let list = settings.entry(p_id).or_default();
         for (k, v) in list.iter_mut() {
             if *k == k_id {
                 *v = value;
-                return;
+                return Ok(());
             }
         }
         list.push((k_id, value));
+        Ok(())
+    }
+
+    pub fn set_setting_value(&self, plugin_id: &str, key: &str, value: ExprValue) {
+        if let Err(err) = self.try_set_setting_value(plugin_id, key, value) {
+            tracing::warn!(
+                plugin_id,
+                key,
+                "FastMetaStore::set_setting_value rejected: {err}"
+            );
+        }
+    }
+
+    pub fn retain_settings(&self, plugin_id: &str, valid_keys: &BTreeSet<&str>) {
+        let Some(p_id) = self.plugin_ids.read().lookup(plugin_id) else {
+            return;
+        };
+        let interner = self.interner.read();
+        let valid_ids: FxHashSet<u32> = valid_keys
+            .iter()
+            .filter_map(|k| interner.lookup(k))
+            .collect();
+        let mut settings = self.settings.write();
+        if let Some(list) = settings.get_mut(&p_id) {
+            list.retain(|(k_id, _)| valid_ids.contains(k_id));
+        }
     }
 
     /// Provides a read-only, plugin-scoped lookup view for `(plugin_id, target_id)`.
@@ -1103,6 +1356,61 @@ mod tests {
         store.with_scoped_lookup("plugin-b", 100, |lookup| {
             assert_eq!(lookup.get_meta("latency_ms"), Some(&ExprValue::Int(999)));
             assert_eq!(lookup.get_setting("enabled"), Some(&ExprValue::Bool(false)));
+        });
+    }
+
+    #[test]
+    fn fast_meta_store_bounds_interned_keys_entries_and_bytes_across_clears() {
+        let store = FastMetaStore::new();
+
+        // Key interning is bounded per plugin even if entries are removed/cleared in a loop.
+        for i in 0..MAX_FAST_META_INTERNED_KEYS_PER_PLUGIN {
+            let key = format!("k_{i}");
+            store.try_set_meta_json("churn", 1, &key, "1").unwrap();
+            store.remove_meta("churn", 1, &key);
+        }
+        store.clear_scope("churn");
+        let extra_err = store
+            .try_set_meta_json("churn", 1, "k_overflow", "1")
+            .unwrap_err();
+        assert!(matches!(extra_err, BridgeError::QuotaExceeded(_)));
+        assert_eq!(
+            store.plugin_interned_key_count("churn"),
+            MAX_FAST_META_INTERNED_KEYS_PER_PLUGIN
+        );
+        assert_eq!(store.interned_key_count(), MAX_FAST_META_INTERNED_KEYS_PER_PLUGIN);
+
+        // Reusing an already-interned key still works.
+        store.try_set_meta_json("churn", 1, "k_0", "42").unwrap();
+
+        // Byte cap bounds repeated inserts with 4 KiB payloads.
+        let payload = format!("\"{}\"", "A".repeat(4096));
+        let mut hit_quota = false;
+        for i in 1..=5000u64 {
+            if let Err(BridgeError::QuotaExceeded(_)) =
+                store.try_set_meta_json("flood", i, "k", &payload)
+            {
+                hit_quota = true;
+                break;
+            }
+        }
+        assert!(hit_quota);
+        let (entries, bytes) = store.plugin_meta_stats("flood");
+        assert!(entries <= MAX_META_ENTRIES_PER_PLUGIN);
+        assert!(bytes <= MAX_META_BYTES_PER_PLUGIN);
+
+        // retain_settings prunes obsolete keys.
+        store
+            .try_set_setting_value("cfg", "keep", ExprValue::Bool(true))
+            .unwrap();
+        store
+            .try_set_setting_value("cfg", "drop_me", ExprValue::Bool(false))
+            .unwrap();
+        let valid: BTreeSet<&str> = ["keep"].into_iter().collect();
+        store.retain_settings("cfg", &valid);
+        store.with_scoped_lookup("cfg", 0, |lookup| {
+            assert_eq!(lookup.get_setting("keep"), Some(&ExprValue::Bool(true)));
+            assert_eq!(lookup.get_setting("drop_me"), None);
         });
     }
 }

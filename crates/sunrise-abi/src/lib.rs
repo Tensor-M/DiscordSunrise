@@ -7,6 +7,7 @@ pub mod ffi_guard;
 pub mod locators;
 pub mod plugin_api;
 pub mod proto;
+pub mod quotas;
 pub mod sandbox;
 pub mod shortcut;
 pub mod store;
@@ -63,6 +64,7 @@ pub use locators::{
     RVA_VOLUME_SLIDERS, RVA_VOLUME_SLIDERS_DROP, RVA_VOLUME_SLIDERS_TAKE,
 };
 pub use plugin_api::*;
+pub use quotas::*;
 pub use locators::{
     OFF_BUILT_IN_THEME_COUNT, OFF_BUILT_IN_THEME_PALETTE, OFF_BUILT_IN_THEME_SIZE,
     GLOBAL_TEXT_SYSTEM_METHODS, OFF_FONTS_VERSION, OFF_THEME_SATURATION, RVA_ADD_FONTS,

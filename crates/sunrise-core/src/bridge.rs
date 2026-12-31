@@ -19,12 +19,16 @@ use sunrise_abi::{
     GuildRecord,
     HandlerId, KeybindDef, LocatorTable, MemberRecord, MessageBox, MessageEdit, MessageRecord, MetaStore,
     DeleteKey, ModalSpec, ReplyMove,
-    NoticeRequest, PluginNotifier, PluginSettingDef, PluginSettingsSectionSpec, PresenceRecord,
-    ReadStateRecord, RelationshipRecord, RestDispatcher, RestDone, RestRequest, RestResponse,
-    SettingOptionType, ShadowStoreReader, ShadowStoreStats, Shortcut, SlotCommitBatch, SlotCommitSink, SlotDiagnostics,
-    SlotStatus, Snowflake, StorageProvider, StylesheetRegistry, SyntheticGatewayInjector,
-    SyntheticReplayRequest, TemplateDef, TitleBarButtonSpec, TypingRecord, UiNode, UiOp, UserRecord,
-    VoiceStateRecord, normalize_and_validate_plugin_svg_path, validate_plugin_svg_bytes,
+    NoticeRequest, PluginApiQuotaSet, PluginNotifier, PluginSettingDef, PluginSettingsSectionSpec,
+    PresenceRecord, ReadStateRecord, RelationshipRecord, RestDispatcher, RestDone, RestRequest,
+    RestResponse, SettingOptionType, ShadowStoreReader, ShadowStoreStats, Shortcut,
+    SlotCommitBatch, SlotCommitSink, SlotDiagnostics, SlotStatus, Snowflake, StorageProvider,
+    StylesheetRegistry, SyntheticGatewayInjector, SyntheticReplayRequest, TemplateDef,
+    TitleBarButtonSpec, TypingRecord, UiNode, UiOp, UserRecord, VoiceStateRecord,
+    extract_plugin_id_from_stylesheet_id, normalize_and_validate_plugin_svg_path,
+    validate_chatbar_button_spec, validate_command_def, validate_compiled_stylesheet,
+    validate_endpoint_rule_spec, validate_gui_mutation_rule, validate_keybind_def,
+    validate_plugin_svg_bytes, validate_settings_schema, validate_settings_section_spec,
     validate_title_bar_button_spec,
 };
 use sunrise_data::{
@@ -232,6 +236,7 @@ pub struct SunriseHostBridge {
     plugin_settings_schemas: DashMap<String, Vec<PluginSettingDef>>,
     plugin_svg_assets: RwLock<BTreeMap<String, Vec<String>>>,
     handler_tokens: RwLock<HandlerTokenTable>,
+    api_quotas: Mutex<PluginApiQuotaSet>,
 }
 
 impl SunriseHostBridge {
@@ -288,6 +293,7 @@ impl SunriseHostBridge {
             plugin_settings_schemas: DashMap::new(),
             plugin_svg_assets: RwLock::new(BTreeMap::new()),
             handler_tokens: RwLock::new(HandlerTokenTable::default()),
+            api_quotas: Mutex::new(PluginApiQuotaSet::new()),
         })
     }
 
@@ -867,14 +873,26 @@ impl MetaStore for SunriseHostBridge {
         key: &str,
         value_json: &str,
     ) -> Result<(), BridgeError> {
+        let item_bytes = {
+            let quotas = self.api_quotas.lock();
+            quotas.meta.check_can_set(scope, id, key, value_json)?
+        };
+        self.fast_meta
+            .try_set_meta_json(scope, id, key, value_json)?;
+        if let Some(rt_meta) = self.runtime_meta.read().as_ref() {
+            if let Err(err) = rt_meta.try_set_meta_json(scope, id, key, value_json) {
+                self.fast_meta.remove_meta(scope, id, key);
+                return Err(err);
+            }
+        }
         self.meta_json
             .entry((scope.to_owned(), id))
             .or_default()
             .insert(key.to_owned(), value_json.to_owned());
-        self.fast_meta.set_meta_json(scope, id, key, value_json);
-        if let Some(rt_meta) = self.runtime_meta.read().as_ref() {
-            rt_meta.set_meta_json(scope, id, key, value_json);
-        }
+        self.api_quotas
+            .lock()
+            .meta
+            .record_set(scope, id, key.to_owned(), item_bytes);
         Ok(())
     }
 
@@ -886,6 +904,7 @@ impl MetaStore for SunriseHostBridge {
         if let Some(rt_meta) = self.runtime_meta.read().as_ref() {
             rt_meta.remove_meta(scope, id, key);
         }
+        self.api_quotas.lock().meta.record_remove(scope, id, key);
         Ok(())
     }
 
@@ -951,6 +970,15 @@ impl SlotCommitSink for SunriseHostBridge {
     }
 
     fn upsert_gui_mutation(&self, rule: GuiMutationRule) -> Result<(), BridgeError> {
+        let item_bytes = validate_gui_mutation_rule(&rule)?;
+        {
+            let quotas = self.api_quotas.lock();
+            quotas
+                .gui_mutations
+                .check_can_upsert(&rule.plugin_id, &rule.rule_id, item_bytes)?;
+        }
+        let plugin_id = rule.plugin_id.clone();
+        let rule_id = rule.rule_id.clone();
         let selector = match rule.selector {
             GuiSelector::Exact(s) => GpuiElementSelector::exact(&s),
             GuiSelector::Prefix(s) => GpuiElementSelector::Prefix(s),
@@ -1014,11 +1042,19 @@ impl SlotCommitSink for SunriseHostBridge {
             priority: 0,
             enabled: true,
         });
+        self.api_quotas
+            .lock()
+            .gui_mutations
+            .record_upsert(&plugin_id, rule_id, item_bytes);
         redraw_with_new_sizes();
         Ok(())
     }
 
     fn remove_gui_mutation(&self, plugin_id: &str, rule_id: &str) -> Result<(), BridgeError> {
+        self.api_quotas
+            .lock()
+            .gui_mutations
+            .record_remove(plugin_id, rule_id);
         if self.gpui.mutations.unregister_rule(plugin_id, rule_id) {
             redraw_with_new_sizes();
         }
@@ -1026,6 +1062,7 @@ impl SlotCommitSink for SunriseHostBridge {
     }
 
     fn clear_plugin_gui_mutations(&self, plugin_id: &str) -> Result<(), BridgeError> {
+        self.api_quotas.lock().gui_mutations.clear_plugin(plugin_id);
         global_decorations().remove_plugin(plugin_id);
         hide_menu_translate(plugin_id, None);
         hide_expression_menu_item(plugin_id);
@@ -1061,6 +1098,15 @@ impl SlotCommitSink for SunriseHostBridge {
     }
 
     fn upsert_chatbar_button(&self, spec: ChatbarButtonSpec) -> Result<(), BridgeError> {
+        let item_bytes = validate_chatbar_button_spec(&spec)?;
+        {
+            let quotas = self.api_quotas.lock();
+            quotas
+                .chatbar_buttons
+                .check_can_upsert(&spec.plugin_id, &spec.button_id, item_bytes)?;
+        }
+        let plugin_id = spec.plugin_id.clone();
+        let button_id = spec.button_id.clone();
         let host_handler_id = self.alloc_host_handler(&spec.plugin_id, spec.handler_id);
         let label = spec
             .tooltip
@@ -1084,11 +1130,19 @@ impl SlotCommitSink for SunriseHostBridge {
             handler_id: Some(host_handler_id),
             priority: 10,
         });
+        self.api_quotas
+            .lock()
+            .chatbar_buttons
+            .record_upsert(&plugin_id, button_id, item_bytes);
         invalidate_phoenix_window();
         Ok(())
     }
 
     fn remove_chatbar_button(&self, plugin_id: &str, button_id: &str) -> Result<(), BridgeError> {
+        self.api_quotas
+            .lock()
+            .chatbar_buttons
+            .record_remove(plugin_id, button_id);
         if self.gpui.chatbar.remove_button(plugin_id, button_id) {
             invalidate_phoenix_window();
         }
@@ -1096,6 +1150,10 @@ impl SlotCommitSink for SunriseHostBridge {
     }
 
     fn clear_plugin_chatbar_buttons(&self, plugin_id: &str) -> Result<(), BridgeError> {
+        self.api_quotas
+            .lock()
+            .chatbar_buttons
+            .clear_plugin(plugin_id);
         if self.gpui.chatbar.unregister_plugin_buttons(plugin_id) > 0 {
             invalidate_phoenix_window();
         }
@@ -1145,15 +1203,34 @@ impl SlotCommitSink for SunriseHostBridge {
     }
 
     fn register_settings_section(&self, mut spec: PluginSettingsSectionSpec) -> Result<(), BridgeError> {
+        let item_bytes = validate_settings_section_spec(&spec)?;
+        {
+            let quotas = self.api_quotas.lock();
+            quotas.settings_sections.check_can_upsert(
+                &spec.plugin_id,
+                &spec.section_id,
+                item_bytes,
+            )?;
+        }
         let plugin_id = spec.plugin_id.clone();
+        let section_id = spec.section_id.clone();
         self.rewrite_node_handlers(&plugin_id, &mut spec.nodes);
         let mut guard = self.plugin_settings_sections.write();
         guard.retain(|s| !(s.plugin_id == spec.plugin_id && s.section_id == spec.section_id));
         guard.push(spec);
+        drop(guard);
+        self.api_quotas
+            .lock()
+            .settings_sections
+            .record_upsert(&plugin_id, section_id, item_bytes);
         Ok(())
     }
 
     fn clear_plugin_settings_sections(&self, plugin_id: &str) -> Result<(), BridgeError> {
+        self.api_quotas
+            .lock()
+            .settings_sections
+            .clear_plugin(plugin_id);
         self.plugin_settings_sections
             .write()
             .retain(|s| s.plugin_id != plugin_id);
@@ -1165,6 +1242,7 @@ impl SlotCommitSink for SunriseHostBridge {
         plugin_id: &str,
         defs: Vec<PluginSettingDef>,
     ) -> Result<(), BridgeError> {
+        let _ = validate_settings_schema(plugin_id, &defs)?;
         let mut defaults = BTreeMap::new();
         // A button has no value, only something to do.
         let with_value = defs
@@ -1175,19 +1253,26 @@ impl SlotCommitSink for SunriseHostBridge {
                 defaults.insert(def.key.clone(), val);
             }
         }
-        let mut entry = self.plugin_settings.entry(plugin_id.to_owned()).or_default();
-        for (k, v) in defaults {
-            if !entry.contains_key(&k) {
-                let expr_val = json_to_expr_value(&v);
-                self.fast_meta
-                    .set_setting_value(plugin_id, &k, expr_val.clone());
-                if let Some(rt_meta) = self.runtime_meta.read().as_ref() {
-                    rt_meta.set_setting_value(plugin_id, &k, expr_val);
+        {
+            let valid_keys = PluginApiQuotaSet::schema_value_keys(&defs);
+            let mut entry = self.plugin_settings.entry(plugin_id.to_owned()).or_default();
+            entry.retain(|k, _| valid_keys.contains(k.as_str()));
+            self.fast_meta.retain_settings(plugin_id, &valid_keys);
+            if let Some(rt_meta) = self.runtime_meta.read().as_ref() {
+                rt_meta.retain_settings(plugin_id, &valid_keys);
+            }
+            for (k, v) in defaults {
+                if !entry.contains_key(&k) {
+                    let expr_val = json_to_expr_value(&v);
+                    self.fast_meta
+                        .try_set_setting_value(plugin_id, &k, expr_val.clone())?;
+                    if let Some(rt_meta) = self.runtime_meta.read().as_ref() {
+                        rt_meta.try_set_setting_value(plugin_id, &k, expr_val)?;
+                    }
+                    entry.insert(k, v);
                 }
-                entry.insert(k, v);
             }
         }
-        drop(entry);
         self.plugin_settings_schemas.insert(plugin_id.to_owned(), defs);
         Ok(())
     }
@@ -1198,16 +1283,37 @@ impl SlotCommitSink for SunriseHostBridge {
     }
 
     fn upsert_endpoint_rule(&self, rule: EndpointRuleSpec) -> Result<(), BridgeError> {
+        let item_bytes = validate_endpoint_rule_spec(&rule)?;
+        {
+            let quotas = self.api_quotas.lock();
+            quotas
+                .endpoint_rules
+                .check_can_upsert(&rule.plugin_id, &rule.rule_id, item_bytes)?;
+        }
+        let plugin_id = rule.plugin_id.clone();
+        let rule_id = rule.rule_id.clone();
         upsert_endpoint_rule(rule);
+        self.api_quotas
+            .lock()
+            .endpoint_rules
+            .record_upsert(&plugin_id, rule_id, item_bytes);
         Ok(())
     }
 
     fn remove_endpoint_rule(&self, plugin_id: &str, rule_id: &str) -> Result<(), BridgeError> {
+        self.api_quotas
+            .lock()
+            .endpoint_rules
+            .record_remove(plugin_id, rule_id);
         let _ = remove_endpoint_rule(plugin_id, rule_id);
         Ok(())
     }
 
     fn clear_plugin_endpoint_rules(&self, plugin_id: &str) -> Result<(), BridgeError> {
+        self.api_quotas
+            .lock()
+            .endpoint_rules
+            .clear_plugin(plugin_id);
         let _ = clear_plugin_endpoint_rules(plugin_id);
         Ok(())
     }
@@ -1237,7 +1343,25 @@ impl SlotCommitSink for SunriseHostBridge {
 
 impl StylesheetRegistry for SunriseHostBridge {
     fn upsert_stylesheet(&self, sheet: CompiledStylesheet) -> Result<(), BridgeError> {
-        self.gpui.upsert_stylesheet(sheet)
+        let plugin_quota = if let Some(plugin_id) = extract_plugin_id_from_stylesheet_id(&sheet.id)
+        {
+            let item_bytes = validate_compiled_stylesheet(&sheet)?;
+            let quotas = self.api_quotas.lock();
+            quotas
+                .stylesheets
+                .check_can_upsert(plugin_id, &sheet.id, item_bytes)?;
+            Some((plugin_id.to_owned(), sheet.id.clone(), item_bytes))
+        } else {
+            None
+        };
+        self.gpui.upsert_stylesheet(sheet)?;
+        if let Some((plugin_id, sheet_id, item_bytes)) = plugin_quota {
+            self.api_quotas
+                .lock()
+                .stylesheets
+                .record_upsert(&plugin_id, sheet_id, item_bytes);
+        }
+        Ok(())
     }
 
     fn upsert_stylesheet_with_enabled(
@@ -1245,11 +1369,38 @@ impl StylesheetRegistry for SunriseHostBridge {
         sheet: CompiledStylesheet,
         enabled: bool,
     ) -> Result<(), BridgeError> {
-        self.gpui.upsert_stylesheet_with_enabled(sheet, enabled)
+        let plugin_quota = if let Some(plugin_id) = extract_plugin_id_from_stylesheet_id(&sheet.id)
+        {
+            let item_bytes = validate_compiled_stylesheet(&sheet)?;
+            let quotas = self.api_quotas.lock();
+            quotas
+                .stylesheets
+                .check_can_upsert(plugin_id, &sheet.id, item_bytes)?;
+            Some((plugin_id.to_owned(), sheet.id.clone(), item_bytes))
+        } else {
+            None
+        };
+        self.gpui.upsert_stylesheet_with_enabled(sheet, enabled)?;
+        if let Some((plugin_id, sheet_id, item_bytes)) = plugin_quota {
+            self.api_quotas
+                .lock()
+                .stylesheets
+                .record_upsert(&plugin_id, sheet_id, item_bytes);
+        }
+        Ok(())
     }
 
     fn remove_stylesheet(&self, stylesheet_id: &str) -> Result<(), BridgeError> {
-        self.gpui.remove_stylesheet(stylesheet_id)
+        let res = self.gpui.remove_stylesheet(stylesheet_id);
+        if res.is_ok() {
+            if let Some(plugin_id) = extract_plugin_id_from_stylesheet_id(stylesheet_id) {
+                self.api_quotas
+                    .lock()
+                    .stylesheets
+                    .record_remove(plugin_id, stylesheet_id);
+            }
+        }
+        res
     }
 
     fn set_stylesheet_enabled(&self, stylesheet_id: &str, enabled: bool) -> Result<(), BridgeError> {
@@ -1343,7 +1494,18 @@ fn use_keybinds(keybinds: &[KeybindDef]) {
 
 impl ActionKeybindRegistry for SunriseHostBridge {
     fn register_keybind(&self, keybind: KeybindDef) -> Result<(), BridgeError> {
+        let item_bytes = validate_keybind_def(&keybind)?;
+        {
+            let quotas = self.api_quotas.lock();
+            quotas.keybinds.check_can_upsert(
+                &keybind.plugin_id,
+                &keybind.action_id,
+                item_bytes,
+            )?;
+        }
         let shortcut = parse_shortcut(&keybind)?;
+        let plugin_id = keybind.plugin_id.clone();
+        let action_id = keybind.action_id.clone();
         let mut guard = self.keybinds.write();
         let is_same = |k: &KeybindDef| {
             k.plugin_id == keybind.plugin_id && k.action_id == keybind.action_id
@@ -1364,10 +1526,16 @@ impl ActionKeybindRegistry for SunriseHostBridge {
             None => guard.push(keybind),
         }
         use_keybinds(&guard);
+        drop(guard);
+        self.api_quotas
+            .lock()
+            .keybinds
+            .record_upsert(&plugin_id, action_id, item_bytes);
         Ok(())
     }
 
     fn unregister_plugin_keybinds(&self, plugin_id: &str) -> Result<(), BridgeError> {
+        self.api_quotas.lock().keybinds.clear_plugin(plugin_id);
         let mut guard = self.keybinds.write();
         guard.retain(|k| k.plugin_id != plugin_id);
         use_keybinds(&guard);
@@ -1375,6 +1543,7 @@ impl ActionKeybindRegistry for SunriseHostBridge {
     }
 
     fn register_command(&self, command: CommandDef) -> Result<(), BridgeError> {
+        let item_bytes = validate_command_def(&command)?;
         let key = command
             .name
             .trim()
@@ -1385,6 +1554,12 @@ impl ActionKeybindRegistry for SunriseHostBridge {
                 "command name must not be empty".to_owned(),
             ));
         }
+        {
+            let quotas = self.api_quotas.lock();
+            quotas
+                .commands
+                .check_can_upsert(&command.plugin_id, &key, item_bytes)?;
+        }
         let mut commands = self.commands.write();
         if let Some(existing) = commands.get(&key) {
             if existing.plugin_id != command.plugin_id {
@@ -1394,11 +1569,18 @@ impl ActionKeybindRegistry for SunriseHostBridge {
                 )));
             }
         }
-        commands.insert(key, command);
+        let plugin_id = command.plugin_id.clone();
+        commands.insert(key.clone(), command);
+        drop(commands);
+        self.api_quotas
+            .lock()
+            .commands
+            .record_upsert(&plugin_id, key, item_bytes);
         Ok(())
     }
 
     fn unregister_plugin_commands(&self, plugin_id: &str) -> Result<(), BridgeError> {
+        self.api_quotas.lock().commands.clear_plugin(plugin_id);
         self.commands
             .write()
             .retain(|_, c| c.plugin_id != plugin_id);
@@ -2091,6 +2273,280 @@ mod template_context_tests {
             );
             assert!(bridge.shadow_store().get_message(4005).unwrap().deleted);
         }
+    }
+
+    #[test]
+    fn bridge_enforces_meta_and_settings_schema_quotas_and_prunes_obsolete_settings() {
+        use sunrise_abi::{
+            MAX_META_KEY_LEN, MAX_META_VALUE_BYTES, MAX_SETTING_DEFAULT_JSON_BYTES,
+            MAX_SETTINGS_SCHEMA_DEFS_PER_PLUGIN,
+        };
+
+        let bridge = test_bridge("meta-and-schema-quotas");
+        let plugin_id = "quota-plugin";
+
+        // Oversized meta key and value are rejected before insertion.
+        let long_key = "k".repeat(MAX_META_KEY_LEN + 1);
+        assert!(matches!(
+            bridge.set_meta(plugin_id, 1, &long_key, "1"),
+            Err(BridgeError::QuotaExceeded(_))
+        ));
+        let huge_val = format!("\"{}\"", "A".repeat(MAX_META_VALUE_BYTES));
+        assert!(matches!(
+            bridge.set_meta(plugin_id, 1, "k", &huge_val),
+            Err(BridgeError::QuotaExceeded(_))
+        ));
+        assert!(bridge.get_meta(plugin_id, 1, "k").is_none());
+
+        // Meta byte quota trips well before 5,000 x 4 KiB entries.
+        let payload = format!("\"{}\"", "A".repeat(4096));
+        let mut hit_quota = false;
+        for i in 1..=5000u64 {
+            if matches!(
+                bridge.set_meta(plugin_id, i, "k", &payload),
+                Err(BridgeError::QuotaExceeded(_))
+            ) {
+                hit_quota = true;
+                break;
+            }
+        }
+        assert!(hit_quota, "expected meta byte quota to reject flood");
+
+        // Settings schema rejects too many defs and oversized default_json.
+        let make_def = |key: &str, default_json: String| PluginSettingDef {
+            key: key.to_owned(),
+            label: key.to_owned(),
+            description: String::new(),
+            option_type: SettingOptionType::String,
+            default_json,
+            choices: Vec::new(),
+            min: None,
+            max: None,
+            step: None,
+            restart_needed: false,
+        };
+        let too_many: Vec<_> = (0..=MAX_SETTINGS_SCHEMA_DEFS_PER_PLUGIN)
+            .map(|i| make_def(&format!("k{i}"), "\"ok\"".to_owned()))
+            .collect();
+        assert!(matches!(
+            bridge.register_settings_schema(plugin_id, too_many),
+            Err(BridgeError::QuotaExceeded(_))
+        ));
+        let huge_default = format!("\"{}\"", "B".repeat(MAX_SETTING_DEFAULT_JSON_BYTES));
+        assert!(matches!(
+            bridge.register_settings_schema(plugin_id, vec![make_def("big", huge_default)]),
+            Err(BridgeError::QuotaExceeded(_))
+        ));
+
+        // Re-registering settings schema prunes obsolete setting keys.
+        bridge
+            .register_settings_schema(
+                plugin_id,
+                vec![
+                    make_def("old_key", "\"v1\"".to_owned()),
+                    make_def("keep_key", "\"stay\"".to_owned()),
+                ],
+            )
+            .expect("initial schema should register");
+        {
+            let map = bridge.plugin_settings.get(plugin_id).expect("settings map");
+            assert!(map.contains_key("old_key"));
+            assert!(map.contains_key("keep_key"));
+        }
+        bridge
+            .register_settings_schema(
+                plugin_id,
+                vec![
+                    make_def("keep_key", "\"stay\"".to_owned()),
+                    make_def("new_key", "\"v2\"".to_owned()),
+                ],
+            )
+            .expect("updated schema should register");
+        {
+            let map = bridge.plugin_settings.get(plugin_id).expect("settings map");
+            assert!(
+                !map.contains_key("old_key"),
+                "obsolete key must be pruned on schema re-registration"
+            );
+            assert!(map.contains_key("keep_key"));
+            assert!(map.contains_key("new_key"));
+        }
+    }
+
+    #[test]
+    fn bridge_enforces_registry_api_quotas() {
+        use sunrise_abi::{
+            ChatbarAnchor, EndpointRuleAction, MAX_CHATBAR_BUTTONS_PER_PLUGIN,
+            MAX_COMMANDS_PER_PLUGIN, MAX_ENDPOINT_RULES_PER_PLUGIN, MAX_GUI_MUTATIONS_PER_PLUGIN,
+            MAX_KEYBINDS_PER_PLUGIN, MAX_SETTINGS_SECTIONS_PER_PLUGIN, MAX_STYLESHEETS_PER_PLUGIN,
+        };
+
+        let bridge = test_bridge("registry-quotas");
+        let plugin_id = "reg-quota-plugin";
+
+        for i in 0..MAX_GUI_MUTATIONS_PER_PLUGIN {
+            bridge
+                .upsert_gui_mutation(GuiMutationRule {
+                    rule_id: format!("r{i}"),
+                    plugin_id: plugin_id.to_owned(),
+                    selector: GuiSelector::Exact("el".to_owned()),
+                    action: GuiMutationAction::Hide,
+                })
+                .expect("within gui mutation quota");
+        }
+        assert!(matches!(
+            bridge.upsert_gui_mutation(GuiMutationRule {
+                rule_id: "overflow".to_owned(),
+                plugin_id: plugin_id.to_owned(),
+                selector: GuiSelector::Exact("el".to_owned()),
+                action: GuiMutationAction::Hide,
+            }),
+            Err(BridgeError::QuotaExceeded(_))
+        ));
+        bridge.clear_plugin_gui_mutations(plugin_id).unwrap();
+
+        for i in 0..MAX_CHATBAR_BUTTONS_PER_PLUGIN {
+            bridge
+                .upsert_chatbar_button(ChatbarButtonSpec {
+                    plugin_id: plugin_id.to_owned(),
+                    button_id: format!("b{i}"),
+                    tooltip: "Tip".to_owned(),
+                    anchor: ChatbarAnchor::LeftOfGift,
+                    icon_id: 1,
+                    active_icon_id: None,
+                    svg_asset_path: None,
+                    active_svg_asset_path: None,
+                    active: false,
+                    handler_id: (i + 1) as u32,
+                })
+                .expect("within chatbar quota");
+        }
+        assert!(matches!(
+            bridge.upsert_chatbar_button(ChatbarButtonSpec {
+                plugin_id: plugin_id.to_owned(),
+                button_id: "overflow".to_owned(),
+                tooltip: "Tip".to_owned(),
+                anchor: ChatbarAnchor::LeftOfGift,
+                icon_id: 1,
+                active_icon_id: None,
+                svg_asset_path: None,
+                active_svg_asset_path: None,
+                active: false,
+                handler_id: 999,
+            }),
+            Err(BridgeError::QuotaExceeded(_))
+        ));
+        bridge.clear_plugin_chatbar_buttons(plugin_id).unwrap();
+
+        for i in 0..MAX_SETTINGS_SECTIONS_PER_PLUGIN {
+            bridge
+                .register_settings_section(PluginSettingsSectionSpec {
+                    plugin_id: plugin_id.to_owned(),
+                    section_id: format!("s{i}"),
+                    title: "Sec".to_owned(),
+                    description: String::new(),
+                    root: None,
+                    nodes: Vec::new(),
+                })
+                .expect("within settings section quota");
+        }
+        assert!(matches!(
+            bridge.register_settings_section(PluginSettingsSectionSpec {
+                plugin_id: plugin_id.to_owned(),
+                section_id: "overflow".to_owned(),
+                title: "Sec".to_owned(),
+                description: String::new(),
+                root: None,
+                nodes: Vec::new(),
+            }),
+            Err(BridgeError::QuotaExceeded(_))
+        ));
+        bridge.clear_plugin_settings_sections(plugin_id).unwrap();
+
+        for i in 0..MAX_ENDPOINT_RULES_PER_PLUGIN {
+            bridge
+                .upsert_endpoint_rule(EndpointRuleSpec {
+                    plugin_id: plugin_id.to_owned(),
+                    rule_id: format!("e{i}"),
+                    method: "GET".to_owned(),
+                    path_pattern: format!("/api/v9/test/{i}"),
+                    action: EndpointRuleAction::Drop,
+                })
+                .expect("within endpoint rule quota");
+        }
+        assert!(matches!(
+            bridge.upsert_endpoint_rule(EndpointRuleSpec {
+                plugin_id: plugin_id.to_owned(),
+                rule_id: "overflow".to_owned(),
+                method: "GET".to_owned(),
+                path_pattern: "/api/v9/test/overflow".to_owned(),
+                action: EndpointRuleAction::Drop,
+            }),
+            Err(BridgeError::QuotaExceeded(_))
+        ));
+        bridge.clear_plugin_endpoint_rules(plugin_id).unwrap();
+
+        for i in 0..MAX_STYLESHEETS_PER_PLUGIN {
+            bridge
+                .upsert_stylesheet(CompiledStylesheet {
+                    id: format!("plugin:{plugin_id}:st{i}"),
+                    ..CompiledStylesheet::default()
+                })
+                .expect("within stylesheet quota");
+        }
+        assert!(matches!(
+            bridge.upsert_stylesheet(CompiledStylesheet {
+                id: format!("plugin:{plugin_id}:overflow"),
+                ..CompiledStylesheet::default()
+            }),
+            Err(BridgeError::QuotaExceeded(_))
+        ));
+
+        for i in 0..MAX_KEYBINDS_PER_PLUGIN {
+            bridge
+                .register_keybind(KeybindDef {
+                    plugin_id: plugin_id.to_owned(),
+                    action_id: format!("kb{i}"),
+                    label: "Action".to_owned(),
+                    shortcut: "Ctrl+Shift+K".to_owned(),
+                    handler_id: Some((i + 1) as u32),
+                })
+                .expect("within keybind quota");
+        }
+        assert!(matches!(
+            bridge.register_keybind(KeybindDef {
+                plugin_id: plugin_id.to_owned(),
+                action_id: "overflow".to_owned(),
+                label: "Action".to_owned(),
+                shortcut: "Ctrl+Shift+K".to_owned(),
+                handler_id: Some(999),
+            }),
+            Err(BridgeError::QuotaExceeded(_))
+        ));
+        bridge.unregister_plugin_keybinds(plugin_id).unwrap();
+
+        for i in 0..MAX_COMMANDS_PER_PLUGIN {
+            bridge
+                .register_command(CommandDef {
+                    plugin_id: plugin_id.to_owned(),
+                    name: format!("cmd{i}"),
+                    description: "Desc".to_owned(),
+                    options: Vec::new(),
+                    handler_id: (i + 1) as u32,
+                })
+                .expect("within command quota");
+        }
+        assert!(matches!(
+            bridge.register_command(CommandDef {
+                plugin_id: plugin_id.to_owned(),
+                name: "overflow".to_owned(),
+                description: "Desc".to_owned(),
+                options: Vec::new(),
+                handler_id: 999,
+            }),
+            Err(BridgeError::QuotaExceeded(_))
+        ));
+        bridge.unregister_plugin_commands(plugin_id).unwrap();
     }
 }
 

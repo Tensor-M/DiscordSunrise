@@ -7080,3 +7080,353 @@ fn js_store_targeted_and_batch_bindings_enforce_permissions_and_caps() {
     );
 }
 
+#[test]
+fn zero_permission_js_plugin_cannot_exhaust_host_memory_via_meta_or_settings_schema() {
+    use sunrise_abi::{
+        MAX_FAST_META_INTERNED_KEYS_PER_PLUGIN, MAX_META_BYTES_PER_PLUGIN, MAX_META_KEY_LEN,
+        MAX_META_VALUE_BYTES,
+    };
+
+    let bridge = Arc::new(TestBridge::default());
+    let runtime = SunriseRuntime::new(
+        RuntimeConfig::default(),
+        bridge.clone(),
+        Arc::new(IpcRpcClient::auto()),
+        None,
+    )
+    .expect("runtime init");
+
+    // Zero-permission third-party JS plugin reproducing the memory-exhaustion proof harness:
+    // 1) 5,000 meta.set calls with 4 KiB values (would be ~20 MiB unbounded)
+    // 2) 1,000-def settings.registerSchema with 4 KiB default_json each (would be ~4 MiB)
+    // 3) oversized single key & value
+    // 4) 300 distinct interned meta keys with removals in between
+    let js = format!(
+        r#"
+        export default {{
+            start() {{
+                const big = "A".repeat(4096);
+                let metaQuotaErr = false;
+                let metaAccepted = 0;
+                for (let i = 1; i <= 5000; i++) {{
+                    try {{
+                        __sunrise_host.meta.set("zero-perm-flood", String(i), "k", JSON.stringify(big));
+                        metaAccepted++;
+                    }} catch (e) {{
+                        if (String(e).toLowerCase().includes("quota")) {{
+                            metaQuotaErr = true;
+                            break;
+                        }}
+                        throw e;
+                    }}
+                }}
+                if (!metaQuotaErr || metaAccepted === 0 || metaAccepted >= 5000) {{
+                    throw new Error("expected meta byte quota to trip, accepted=" + metaAccepted);
+                }}
+
+                // Oversized key and value are rejected immediately.
+                let longKeyRejected = false;
+                try {{
+                    __sunrise_host.meta.set("zero-perm-flood", "999999", "x".repeat({MAX_META_KEY_LEN} + 1), "1");
+                }} catch (e) {{
+                    longKeyRejected = String(e).toLowerCase().includes("quota");
+                }}
+                if (!longKeyRejected) throw new Error("expected long meta key rejection");
+
+                let hugeValRejected = false;
+                try {{
+                    __sunrise_host.meta.set("zero-perm-flood", "999999", "k", JSON.stringify("B".repeat({MAX_META_VALUE_BYTES})));
+                }} catch (e) {{
+                    hugeValRejected = String(e).toLowerCase().includes("quota");
+                }}
+                if (!hugeValRejected) throw new Error("expected oversized meta value rejection");
+
+                // 1,000-def settings schema with 4 KiB default_json each is rejected.
+                const defs = [];
+                for (let i = 0; i < 1000; i++) {{
+                    defs.push({{
+                        key: "k" + i,
+                        label: "L" + i,
+                        description: "",
+                        option_type: "String",
+                        default_json: JSON.stringify(big),
+                        choices: [],
+                        min: null,
+                        max: null,
+                        step: null,
+                        restart_needed: false
+                    }});
+                }}
+                let schemaRejected = false;
+                try {{
+                    __sunrise_host.settings.registerSchema(JSON.stringify(defs));
+                }} catch (e) {{
+                    schemaRejected = String(e).toLowerCase().includes("quota");
+                }}
+                if (!schemaRejected) throw new Error("expected settings schema quota rejection");
+            }}
+        }};
+        "#
+    );
+
+    runtime
+        .load_js_plugin(
+            manifest("zero-perm-flood", false, PluginPermission::empty()),
+            &js,
+            "zero-perm-flood.js",
+        )
+        .expect("zero-permission flood plugin should observe quota errors cleanly");
+
+    let total_meta_bytes: usize = bridge
+        .meta
+        .lock()
+        .iter()
+        .filter(|((scope, _, _), _)| scope == "zero-perm-flood")
+        .map(|((_, _, k), v)| k.len() + v.len())
+        .sum();
+    assert!(
+        total_meta_bytes <= MAX_META_BYTES_PER_PLUGIN,
+        "stored meta bytes {total_meta_bytes} exceeded cap {MAX_META_BYTES_PER_PLUGIN}"
+    );
+    assert!(
+        !bridge.settings_schemas.lock().contains_key("zero-perm-flood"),
+        "rejected settings schema must not be stored"
+    );
+
+    // Distinct key interning is bounded even if the plugin removes keys between calls.
+    let intern_js = format!(
+        r#"
+        export default {{
+            start() {{
+                let internCapHit = false;
+                for (let i = 0; i < {MAX_FAST_META_INTERNED_KEYS_PER_PLUGIN} + 20; i++) {{
+                    try {{
+                        __sunrise_host.meta.set("zero-perm-intern", "1", "u" + i, "1");
+                        __sunrise_host.meta.remove("zero-perm-intern", "1", "u" + i);
+                    }} catch (e) {{
+                        if (String(e).toLowerCase().includes("quota")) {{
+                            internCapHit = true;
+                            break;
+                        }}
+                        throw e;
+                    }}
+                }}
+                if (!internCapHit) throw new Error("expected fast meta interner cap to trip");
+            }}
+        }};
+        "#
+    );
+    runtime
+        .load_js_plugin(
+            manifest("zero-perm-intern", false, PluginPermission::empty()),
+            &intern_js,
+            "zero-perm-intern.js",
+        )
+        .expect("interner cap plugin should observe quota error cleanly");
+    assert!(
+        runtime
+            .slots()
+            .meta_store()
+            .plugin_interned_key_count("zero-perm-intern")
+            <= MAX_FAST_META_INTERNED_KEYS_PER_PLUGIN
+    );
+}
+
+#[test]
+fn js_permissioned_registry_apis_enforce_per_plugin_quotas() {
+    use sunrise_abi::{
+        MAX_CHATBAR_BUTTONS_PER_PLUGIN, MAX_COMMANDS_PER_PLUGIN, MAX_ENDPOINT_RULES_PER_PLUGIN,
+        MAX_GUI_MUTATIONS_PER_PLUGIN, MAX_KEYBINDS_PER_PLUGIN, MAX_SETTINGS_SECTIONS_PER_PLUGIN,
+        MAX_STYLESHEETS_PER_PLUGIN, MAX_STYLESHEET_SOURCE_BYTES,
+    };
+
+    let bridge = Arc::new(TestBridge::default());
+    let runtime = SunriseRuntime::new(
+        RuntimeConfig::default(),
+        bridge.clone(),
+        Arc::new(IpcRpcClient::auto()),
+        None,
+    )
+    .expect("runtime init");
+
+    let js = format!(
+        r#"
+        function expectQuota(fn, label) {{
+            let hit = false;
+            try {{
+                fn();
+            }} catch (e) {{
+                hit = String(e).toLowerCase().includes("quota");
+            }}
+            if (!hit) throw new Error("expected quota error for " + label);
+        }}
+
+        export default {{
+            start() {{
+                // 1. GUI mutations
+                for (let i = 0; i < {MAX_GUI_MUTATIONS_PER_PLUGIN}; i++) {{
+                    __sunrise_host.gui.hide("r" + i, JSON.stringify({{ Exact: "el" }}));
+                }}
+                expectQuota(
+                    () => __sunrise_host.gui.hide("overflow", JSON.stringify({{ Exact: "el" }})),
+                    "gui.hide count"
+                );
+
+                // 2. Chatbar buttons
+                for (let i = 0; i < {MAX_CHATBAR_BUTTONS_PER_PLUGIN}; i++) {{
+                    __sunrise_host.gui.addChatbarButton(JSON.stringify({{
+                        plugin_id: "reg-quota-js",
+                        button_id: "b" + i,
+                        tooltip: "Tip",
+                        anchor: "left-of-gift",
+                        icon_id: 1,
+                        active_icon_id: null,
+                        svg_asset_path: null,
+                        active_svg_asset_path: null,
+                        active: false,
+                        handler_id: i + 1
+                    }}));
+                }}
+                expectQuota(
+                    () => __sunrise_host.gui.addChatbarButton(JSON.stringify({{
+                        plugin_id: "reg-quota-js",
+                        button_id: "overflow",
+                        tooltip: "Tip",
+                        anchor: "left-of-gift",
+                        icon_id: 1,
+                        active_icon_id: null,
+                        svg_asset_path: null,
+                        active_svg_asset_path: null,
+                        active: false,
+                        handler_id: 999
+                    }})),
+                    "gui.addChatbarButton count"
+                );
+
+                // 3. Settings sections
+                for (let i = 0; i < {MAX_SETTINGS_SECTIONS_PER_PLUGIN}; i++) {{
+                    __sunrise_host.gui.registerSettingsSection(JSON.stringify({{
+                        plugin_id: "reg-quota-js",
+                        section_id: "s" + i,
+                        title: "Sec",
+                        description: "",
+                        root: null,
+                        nodes: []
+                    }}));
+                }}
+                expectQuota(
+                    () => __sunrise_host.gui.registerSettingsSection(JSON.stringify({{
+                        plugin_id: "reg-quota-js",
+                        section_id: "overflow",
+                        title: "Sec",
+                        description: "",
+                        root: null,
+                        nodes: []
+                    }})),
+                    "gui.registerSettingsSection count"
+                );
+
+                // 4. Endpoint rules
+                for (let i = 0; i < {MAX_ENDPOINT_RULES_PER_PLUGIN}; i++) {{
+                    __sunrise_host.net.setEndpointRule(JSON.stringify({{
+                        plugin_id: "reg-quota-js",
+                        rule_id: "e" + i,
+                        method: "GET",
+                        path_pattern: "/api/v9/test/" + i,
+                        action: "Drop"
+                    }}));
+                }}
+                expectQuota(
+                    () => __sunrise_host.net.setEndpointRule(JSON.stringify({{
+                        plugin_id: "reg-quota-js",
+                        rule_id: "overflow",
+                        method: "GET",
+                        path_pattern: "/api/v9/test/overflow",
+                        action: "Drop"
+                    }})),
+                    "net.setEndpointRule count"
+                );
+
+                // 5. Stylesheets (oversized source + count)
+                expectQuota(
+                    () => __sunrise_host.styles.add("huge", "a".repeat({MAX_STYLESHEET_SOURCE_BYTES} + 1)),
+                    "styles.add oversized"
+                );
+                for (let i = 0; i < {MAX_STYLESHEETS_PER_PLUGIN}; i++) {{
+                    __sunrise_host.styles.add("st" + i, "/* ok */");
+                }}
+                expectQuota(
+                    () => __sunrise_host.styles.add("overflow", "/* ok */"),
+                    "styles.add count"
+                );
+
+                // 6. Keybinds
+                for (let i = 0; i < {MAX_KEYBINDS_PER_PLUGIN}; i++) {{
+                    __sunrise_host.keybinds.register(JSON.stringify({{
+                        plugin_id: "reg-quota-js",
+                        action_id: "kb" + i,
+                        label: "Action",
+                        shortcut: "Ctrl+Shift+K",
+                        handler_id: i + 1
+                    }}));
+                }}
+                expectQuota(
+                    () => __sunrise_host.keybinds.register(JSON.stringify({{
+                        plugin_id: "reg-quota-js",
+                        action_id: "overflow",
+                        label: "Action",
+                        shortcut: "Ctrl+Shift+K",
+                        handler_id: 999
+                    }})),
+                    "keybinds.register count"
+                );
+
+                // 7. Commands
+                for (let i = 0; i < {MAX_COMMANDS_PER_PLUGIN}; i++) {{
+                    __sunrise_host.commands.register(
+                        JSON.stringify({{
+                            plugin_id: "reg-quota-js",
+                            name: "cmd" + i,
+                            description: "Desc",
+                            options: [],
+                            handler_id: i + 1
+                        }}),
+                        () => ""
+                    );
+                }}
+                expectQuota(
+                    () => __sunrise_host.commands.register(
+                        JSON.stringify({{
+                            plugin_id: "reg-quota-js",
+                            name: "overflow",
+                            description: "Desc",
+                            options: [],
+                            handler_id: 999
+                        }}),
+                        () => ""
+                    ),
+                    "commands.register count"
+                );
+            }}
+        }};
+        "#
+    );
+
+    let perms = PluginPermission::UI_SLOTS
+        | PluginPermission::REST_INTERCEPT
+        | PluginPermission::STYLESHEETS
+        | PluginPermission::KEYBINDS
+        | PluginPermission::COMMANDS;
+    runtime
+        .load_js_plugin(manifest("reg-quota-js", false, perms), &js, "reg-quota-js.js")
+        .expect("registry quota plugin should observe quota rejections on all 7 APIs");
+
+    // Unloading frees registry quotas so reloading the plugin succeeds again.
+    runtime
+        .unload_plugin("reg-quota-js")
+        .expect("unload reg-quota-js");
+    runtime
+        .load_js_plugin(manifest("reg-quota-js", false, perms), &js, "reg-quota-js.js")
+        .expect("reloading reg-quota-js after unload should succeed with fresh registry quotas");
+}
+

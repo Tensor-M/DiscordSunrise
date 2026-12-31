@@ -17,10 +17,13 @@ use sunrise_abi::ui::{
 use sunrise_abi::{
     BridgeError, ColorValue, CommandDef, CommandInvocation, CommandResult, Edges,
     EndpointRuleAction, EndpointRuleSpec, FlexDir, HostBridge, HttpMethod, IntrinsicSize,
-    KeybindDef, LayerOrder, NoticeLevel, NoticeRequest, PluginPermission, PluginSettingDef,
-    PluginSvgQuotaTracker, RestRequest, ScrollPolicy, SettingOptionType, SettingSelectChoice,
-    SlotCommitBatch, StyleProps, TemplateDef, UiEvent, UiNode, UiOp, WidgetType,
-    normalize_and_validate_plugin_svg_path, validate_plugin_svg_bytes,
+    KeybindDef, LayerOrder, NoticeLevel, NoticeRequest, PluginApiQuotaSet, PluginPermission,
+    PluginSettingDef, PluginSvgQuotaTracker, RestRequest, ScrollPolicy, SettingOptionType,
+    SettingSelectChoice, SlotCommitBatch, StyleProps, TemplateDef, UiEvent, UiNode, UiOp,
+    WidgetType, normalize_and_validate_plugin_svg_path, validate_chatbar_button_spec,
+    validate_command_def, validate_compiled_stylesheet, validate_endpoint_rule_spec,
+    validate_gui_mutation_rule, validate_keybind_def, validate_plugin_svg_bytes,
+    validate_settings_schema, validate_settings_section_spec, validate_stylesheet_source,
 };
 use wasmtime::component::{Component, Linker};
 use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder, Trap, UpdateDeadline};
@@ -85,6 +88,7 @@ pub struct WasmPluginState {
     pub external_fetch: Option<Arc<dyn ExternalFetchHandler>>,
     pub registered_styles: Arc<Mutex<Vec<String>>>,
     pub svg_quotas: Arc<Mutex<PluginSvgQuotaTracker>>,
+    pub api_quotas: Arc<Mutex<PluginApiQuotaSet>>,
     pub limits: StoreLimits,
     is_waiting: Arc<AtomicBool>,
     modal_gesture_armed: bool,
@@ -296,12 +300,23 @@ impl sunrise::plugin::host::Host for WasmPluginState {
     ) -> Result<(), String> {
         let eff_scope = enforce_caller_scope(&self.plugin_id, Some(&scope))
             .map_err(|e| e.to_string())?;
-        self.bridge
-            .set_meta(eff_scope, target_id, &key, &value_json)
+        let item_bytes = self
+            .api_quotas
+            .lock()
+            .meta
+            .check_can_set(eff_scope, target_id, &key, &value_json)
             .map_err(|e| e.to_string())?;
         self.slots
             .meta_store()
-            .set_meta_value(eff_scope, target_id, &key, parse_expr_value_json(&value_json));
+            .try_set_meta_value(eff_scope, target_id, &key, parse_expr_value_json(&value_json))
+            .map_err(|e| e.to_string())?;
+        self.bridge
+            .set_meta(eff_scope, target_id, &key, &value_json)
+            .map_err(|e| e.to_string())?;
+        self.api_quotas
+            .lock()
+            .meta
+            .record_set(eff_scope, target_id, key, item_bytes);
         Ok(())
     }
 
@@ -485,9 +500,21 @@ impl sunrise::plugin::host::Host for WasmPluginState {
             active: button.active,
             handler_id: button.handler_id,
         };
+        let item_bytes = validate_chatbar_button_spec(&spec).map_err(|e| e.to_string())?;
+        self.api_quotas
+            .lock()
+            .chatbar_buttons
+            .check_can_upsert(&self.plugin_id, &spec.button_id, item_bytes)
+            .map_err(|e| e.to_string())?;
+        let button_id = spec.button_id.clone();
         self.bridge
             .upsert_chatbar_button(spec)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        self.api_quotas
+            .lock()
+            .chatbar_buttons
+            .record_upsert(&self.plugin_id, button_id, item_bytes);
+        Ok(())
     }
 
     fn remove_chatbar_button(&mut self, button_id: String) -> Result<(), String> {
@@ -496,7 +523,12 @@ impl sunrise::plugin::host::Host for WasmPluginState {
             .map_err(|e| e.to_string())?;
         self.bridge
             .remove_chatbar_button(&self.plugin_id, &button_id)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        self.api_quotas
+            .lock()
+            .chatbar_buttons
+            .record_remove(&self.plugin_id, &button_id);
+        Ok(())
     }
 
     fn add_context_menu_item(
@@ -550,16 +582,28 @@ impl sunrise::plugin::host::Host for WasmPluginState {
                 .map(|n| convert_wit_ui_node(n, &self.plugin_id))
                 .collect(),
         };
+        let item_bytes = validate_settings_section_spec(&spec).map_err(|e| e.to_string())?;
+        self.api_quotas
+            .lock()
+            .settings_sections
+            .check_can_upsert(&self.plugin_id, &spec.section_id, item_bytes)
+            .map_err(|e| e.to_string())?;
+        let section_id = spec.section_id.clone();
         self.bridge
             .register_settings_section(spec)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        self.api_quotas
+            .lock()
+            .settings_sections
+            .record_upsert(&self.plugin_id, section_id, item_bytes);
+        Ok(())
     }
 
     fn register_settings_schema(
         &mut self,
         defs: Vec<sunrise::plugin::types::PluginSettingDef>,
     ) -> Result<(), String> {
-        let converted = defs
+        let converted: Vec<PluginSettingDef> = defs
             .into_iter()
             .map(|d| PluginSettingDef {
                 key: d.key,
@@ -596,6 +640,7 @@ impl sunrise::plugin::host::Host for WasmPluginState {
                 restart_needed: d.restart_needed,
             })
             .collect();
+        validate_settings_schema(&self.plugin_id, &converted).map_err(|e| e.to_string())?;
         self.bridge
             .register_settings_schema(&self.plugin_id, converted)
             .map_err(|e| e.to_string())
@@ -687,9 +732,21 @@ impl sunrise::plugin::host::Host for WasmPluginState {
             selector,
             action,
         };
+        let item_bytes = validate_gui_mutation_rule(&converted).map_err(|e| e.to_string())?;
+        self.api_quotas
+            .lock()
+            .gui_mutations
+            .check_can_upsert(&self.plugin_id, &converted.rule_id, item_bytes)
+            .map_err(|e| e.to_string())?;
+        let rule_id = converted.rule_id.clone();
         self.bridge
             .upsert_gui_mutation(converted)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        self.api_quotas
+            .lock()
+            .gui_mutations
+            .record_upsert(&self.plugin_id, rule_id, item_bytes);
+        Ok(())
     }
 
     fn remove_gui_mutation(&mut self, rule_id: String) -> Result<(), String> {
@@ -698,7 +755,12 @@ impl sunrise::plugin::host::Host for WasmPluginState {
             .map_err(|e| e.to_string())?;
         self.bridge
             .remove_gui_mutation(&self.plugin_id, &rule_id)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        self.api_quotas
+            .lock()
+            .gui_mutations
+            .record_remove(&self.plugin_id, &rule_id);
+        Ok(())
     }
 
     fn upsert_endpoint_rule(
@@ -718,9 +780,21 @@ impl sunrise::plugin::host::Host for WasmPluginState {
                 sunrise::plugin::types::EndpointRuleAction::PassRequest => EndpointRuleAction::Pass,
             },
         };
+        let item_bytes = validate_endpoint_rule_spec(&converted).map_err(|e| e.to_string())?;
+        self.api_quotas
+            .lock()
+            .endpoint_rules
+            .check_can_upsert(&self.plugin_id, &converted.rule_id, item_bytes)
+            .map_err(|e| e.to_string())?;
+        let rule_id = converted.rule_id.clone();
         self.bridge
             .upsert_endpoint_rule(converted)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        self.api_quotas
+            .lock()
+            .endpoint_rules
+            .record_upsert(&self.plugin_id, rule_id, item_bytes);
+        Ok(())
     }
 
     fn remove_endpoint_rule(&mut self, rule_id: String) -> Result<(), String> {
@@ -729,7 +803,12 @@ impl sunrise::plugin::host::Host for WasmPluginState {
             .map_err(|e| e.to_string())?;
         self.bridge
             .remove_endpoint_rule(&self.plugin_id, &rule_id)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        self.api_quotas
+            .lock()
+            .endpoint_rules
+            .record_remove(&self.plugin_id, &rule_id);
+        Ok(())
     }
 
     fn upsert_stylesheet(
@@ -748,6 +827,8 @@ impl sunrise::plugin::host::Host for WasmPluginState {
         };
         let scoped_id = crate::scoped_style_id(&self.plugin_id, &style_id)
             .map_err(|e| e.to_string())?;
+        let source_bytes =
+            validate_stylesheet_source(&scoped_id, &source).map_err(|e| e.to_string())?;
         let sheet = sunrise_css::compile_stylesheet_with_options(
             &source,
             &sunrise_css::CompileOptions {
@@ -757,9 +838,20 @@ impl sunrise::plugin::host::Host for WasmPluginState {
                 ..sunrise_css::CompileOptions::default()
             },
         );
+        let compiled_bytes = validate_compiled_stylesheet(&sheet).map_err(|e| e.to_string())?;
+        let accounted = source_bytes.max(compiled_bytes);
+        self.api_quotas
+            .lock()
+            .stylesheets
+            .check_can_upsert(&self.plugin_id, &scoped_id, accounted)
+            .map_err(|e| e.to_string())?;
         self.bridge
             .upsert_stylesheet(sheet)
             .map_err(|e| e.to_string())?;
+        self.api_quotas
+            .lock()
+            .stylesheets
+            .record_upsert(&self.plugin_id, scoped_id.clone(), accounted);
         let mut reg = self.registered_styles.lock();
         if !reg.contains(&scoped_id) {
             reg.push(scoped_id);
@@ -776,6 +868,10 @@ impl sunrise::plugin::host::Host for WasmPluginState {
         self.bridge
             .remove_stylesheet(&scoped_id)
             .map_err(|e| e.to_string())?;
+        self.api_quotas
+            .lock()
+            .stylesheets
+            .record_remove(&self.plugin_id, &scoped_id);
         self.registered_styles.lock().retain(|s| s != &scoped_id);
         Ok(())
     }
@@ -898,8 +994,20 @@ impl sunrise::plugin::host::Host for WasmPluginState {
             description: cmd.description,
             options: cmd.options.into_iter().map(Into::into).collect(),
         };
+        let item_bytes = validate_command_def(&def).map_err(|e| e.to_string())?;
+        let norm_key = def.name.trim().trim_start_matches('/').to_ascii_lowercase();
+        self.api_quotas
+            .lock()
+            .commands
+            .check_can_upsert(&self.plugin_id, &norm_key, item_bytes)
+            .map_err(|e| e.to_string())?;
         add_command(&self.commands, self.bridge.as_ref(), self.plugins.clone(), def)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        self.api_quotas
+            .lock()
+            .commands
+            .record_upsert(&self.plugin_id, norm_key, item_bytes);
+        Ok(())
     }
 
     fn unregister_commands(&mut self) -> Result<(), String> {
@@ -907,6 +1015,7 @@ impl sunrise::plugin::host::Host for WasmPluginState {
             .require(PluginPermission::COMMANDS, "unregister-commands")
             .map_err(|e| e.to_string())?;
         self.commands.unregister_plugin(&self.plugin_id);
+        self.api_quotas.lock().commands.clear_plugin(&self.plugin_id);
         self.bridge
             .unregister_plugin_commands(&self.plugin_id)
             .map_err(|e| e.to_string())
@@ -922,21 +1031,35 @@ impl sunrise::plugin::host::Host for WasmPluginState {
         self.broker
             .require(PluginPermission::KEYBINDS, "register-keybind")
             .map_err(|e| e.to_string())?;
+        let kb = KeybindDef {
+            action_id,
+            plugin_id: self.plugin_id.clone(),
+            label,
+            shortcut,
+            handler_id: Some(handler),
+        };
+        let item_bytes = validate_keybind_def(&kb).map_err(|e| e.to_string())?;
+        self.api_quotas
+            .lock()
+            .keybinds
+            .check_can_upsert(&self.plugin_id, &kb.action_id, item_bytes)
+            .map_err(|e| e.to_string())?;
+        let action_id = kb.action_id.clone();
         self.bridge
-            .register_keybind(KeybindDef {
-                action_id,
-                plugin_id: self.plugin_id.clone(),
-                label,
-                shortcut,
-                handler_id: Some(handler),
-            })
-            .map_err(|e| e.to_string())
+            .register_keybind(kb)
+            .map_err(|e| e.to_string())?;
+        self.api_quotas
+            .lock()
+            .keybinds
+            .record_upsert(&self.plugin_id, action_id, item_bytes);
+        Ok(())
     }
 
     fn unregister_keybinds(&mut self) -> Result<(), String> {
         self.broker
             .require(PluginPermission::KEYBINDS, "unregister-keybinds")
             .map_err(|e| e.to_string())?;
+        self.api_quotas.lock().keybinds.clear_plugin(&self.plugin_id);
         self.bridge
             .unregister_plugin_keybinds(&self.plugin_id)
             .map_err(|e| e.to_string())
@@ -1146,6 +1269,7 @@ pub struct WasmHost {
     init_lock: Mutex<()>,
     plugins: Arc<LoadedPlugins>,
     svg_quotas: Arc<Mutex<PluginSvgQuotaTracker>>,
+    api_quotas: Arc<Mutex<PluginApiQuotaSet>>,
     cache_hits: std::sync::atomic::AtomicU64,
     cache_misses: std::sync::atomic::AtomicU64,
 }
@@ -1170,6 +1294,7 @@ impl WasmHost {
             init_lock: Mutex::new(()),
             plugins: Arc::new(Mutex::new(FxHashMap::default())),
             svg_quotas: Arc::new(Mutex::new(PluginSvgQuotaTracker::new())),
+            api_quotas: Arc::new(Mutex::new(PluginApiQuotaSet::new())),
             cache_hits: std::sync::atomic::AtomicU64::new(0),
             cache_misses: std::sync::atomic::AtomicU64::new(0),
         }
@@ -1399,6 +1524,7 @@ impl WasmHost {
             external_fetch: self.external_fetch.clone(),
             registered_styles: registered_styles.clone(),
             svg_quotas: self.svg_quotas.clone(),
+            api_quotas: self.api_quotas.clone(),
             limits,
             is_waiting: is_waiting.clone(),
             modal_gesture_armed: false,
@@ -1515,6 +1641,7 @@ impl WasmHost {
         for style_id in styles {
             let _ = self.bridge.remove_stylesheet(&style_id);
         }
+        self.api_quotas.lock().clear_plugin_registries(plugin_id);
     }
 
     pub fn on_setting_change(
@@ -2232,6 +2359,7 @@ mod tests {
             modal_gesture_armed: false,
             registered_styles: Arc::new(Mutex::new(Vec::new())),
             svg_quotas: Arc::new(Mutex::new(PluginSvgQuotaTracker::new())),
+            api_quotas: Arc::new(Mutex::new(PluginApiQuotaSet::new())),
         }
     }
 
@@ -2702,5 +2830,226 @@ mod tests {
             .open_modal(make_spec("m3", "In Settings"))
             .expect("open_modal in settings page should succeed");
         assert_eq!(bridge.modals.lock().last().unwrap().modal_id, "m3");
+    }
+
+    #[test]
+    fn wasm_host_apis_enforce_meta_settings_and_registry_quotas() {
+        use sunrise::plugin::host::Host as _;
+        use sunrise_abi::{
+            MAX_CHATBAR_BUTTONS_PER_PLUGIN, MAX_ENDPOINT_RULES_PER_PLUGIN,
+            MAX_GUI_MUTATIONS_PER_PLUGIN, MAX_KEYBINDS_PER_PLUGIN, MAX_META_BYTES_PER_PLUGIN,
+            MAX_META_KEY_LEN, MAX_SETTINGS_SCHEMA_DEFS_PER_PLUGIN,
+            MAX_SETTINGS_SECTIONS_PER_PLUGIN, MAX_STYLESHEETS_PER_PLUGIN,
+        };
+
+        let bridge = Arc::new(RecordingBridge::default());
+        let fast_meta = Arc::new(FastMetaStore::new());
+        let slots = Arc::new(SlotEvaluator::new(fast_meta.clone()));
+
+        // Zero-permission WASM plugin cannot flood meta or settings schema.
+        let mut zero_perm = make_wasm_state("zero-wasm", &[], bridge.clone(), slots.clone());
+
+        let long_key = "k".repeat(MAX_META_KEY_LEN + 1);
+        let err = zero_perm
+            .set_target_meta("zero-wasm".to_owned(), 1, long_key, "1".to_owned())
+            .expect_err("oversized meta key must fail");
+        assert!(err.contains("quota exceeded"), "unexpected error: {err}");
+
+        let payload = format!("\"{}\"", "A".repeat(4096));
+        let mut accepted = 0usize;
+        let mut hit_quota = false;
+        for i in 1..=5000u64 {
+            match zero_perm.set_target_meta(
+                "zero-wasm".to_owned(),
+                i,
+                "k".to_owned(),
+                payload.clone(),
+            ) {
+                Ok(()) => accepted += 1,
+                Err(err) => {
+                    assert!(err.contains("quota exceeded"), "unexpected error: {err}");
+                    hit_quota = true;
+                    break;
+                }
+            }
+        }
+        assert!(hit_quota, "expected WASM meta byte quota to trip");
+        assert!(accepted > 0 && accepted < 5000);
+        assert!(zero_perm.api_quotas.lock().meta.total_bytes("zero-wasm") <= MAX_META_BYTES_PER_PLUGIN);
+
+        // Oversized settings schema (> MAX_SETTINGS_SCHEMA_DEFS_PER_PLUGIN) is rejected.
+        let too_many_defs: Vec<sunrise::plugin::types::PluginSettingDef> = (0..=MAX_SETTINGS_SCHEMA_DEFS_PER_PLUGIN)
+            .map(|i| sunrise::plugin::types::PluginSettingDef {
+                key: format!("k{i}"),
+                label: format!("L{i}"),
+                description: String::new(),
+                option_type: sunrise::plugin::types::SettingOptionType::Text,
+                default_json: "\"ok\"".to_owned(),
+                choices: Vec::new(),
+                min: None,
+                max: None,
+                step: None,
+                restart_needed: false,
+            })
+            .collect();
+        let err = zero_perm
+            .register_settings_schema(too_many_defs)
+            .expect_err("oversized settings schema must fail");
+        assert!(err.contains("quota exceeded"), "unexpected error: {err}");
+
+        // Permissioned WASM plugin hits count quotas on GUI mutations, chatbar buttons,
+        // settings sections, endpoint rules, stylesheets, and keybinds.
+        let mut perm_state = make_wasm_state(
+            "perm-wasm",
+            &["ui:slots", "rest:intercept", "stylesheets", "keybinds"],
+            bridge.clone(),
+            slots,
+        );
+
+        for i in 0..MAX_GUI_MUTATIONS_PER_PLUGIN {
+            let rule = sunrise::plugin::types::GuiMutationRule {
+                rule_id: format!("r{i}"),
+                selector: "exact:el".to_owned(),
+                mode: "hide".to_owned(),
+                root: None,
+                nodes: Vec::new(),
+                style: None,
+            };
+            perm_state
+                .upsert_gui_mutation(rule)
+                .expect("within gui mutation quota");
+        }
+        let overflow_rule = sunrise::plugin::types::GuiMutationRule {
+            rule_id: "overflow".to_owned(),
+            selector: "exact:el".to_owned(),
+            mode: "hide".to_owned(),
+            root: None,
+            nodes: Vec::new(),
+            style: None,
+        };
+        assert!(
+            perm_state
+                .upsert_gui_mutation(overflow_rule)
+                .unwrap_err()
+                .contains("quota exceeded")
+        );
+
+        for i in 0..MAX_CHATBAR_BUTTONS_PER_PLUGIN {
+            let spec = sunrise::plugin::types::ChatbarButtonSpec {
+                button_id: format!("b{i}"),
+                tooltip: "Tip".to_owned(),
+                anchor: sunrise::plugin::types::ChatbarAnchor::LeftOfGift,
+                icon_id: 1,
+                active_icon_id: None,
+                svg_asset_path: None,
+                active_svg_asset_path: None,
+                active: false,
+                handler_id: (i + 1) as u32,
+            };
+            perm_state
+                .upsert_chatbar_button(spec)
+                .expect("within chatbar quota");
+        }
+        let overflow_btn = sunrise::plugin::types::ChatbarButtonSpec {
+            button_id: "overflow".to_owned(),
+            tooltip: "Tip".to_owned(),
+            anchor: sunrise::plugin::types::ChatbarAnchor::LeftOfGift,
+            icon_id: 1,
+            active_icon_id: None,
+            svg_asset_path: None,
+            active_svg_asset_path: None,
+            active: false,
+            handler_id: 999,
+        };
+        assert!(
+            perm_state
+                .upsert_chatbar_button(overflow_btn)
+                .unwrap_err()
+                .contains("quota exceeded")
+        );
+
+        for i in 0..MAX_SETTINGS_SECTIONS_PER_PLUGIN {
+            let spec = sunrise::plugin::types::SettingsSectionSpec {
+                section_id: format!("s{i}"),
+                title: "Sec".to_owned(),
+                description: String::new(),
+                root: None,
+                nodes: Vec::new(),
+            };
+            perm_state
+                .register_settings_section(spec)
+                .expect("within settings section quota");
+        }
+        let overflow_sec = sunrise::plugin::types::SettingsSectionSpec {
+            section_id: "overflow".to_owned(),
+            title: "Sec".to_owned(),
+            description: String::new(),
+            root: None,
+            nodes: Vec::new(),
+        };
+        assert!(
+            perm_state
+                .register_settings_section(overflow_sec)
+                .unwrap_err()
+                .contains("quota exceeded")
+        );
+
+        for i in 0..MAX_ENDPOINT_RULES_PER_PLUGIN {
+            let spec = sunrise::plugin::types::EndpointRuleSpec {
+                rule_id: format!("e{i}"),
+                method: "GET".to_owned(),
+                path_pattern: format!("/api/v9/test/{i}"),
+                action: sunrise::plugin::types::EndpointRuleAction::DropRequest,
+            };
+            perm_state
+                .upsert_endpoint_rule(spec)
+                .expect("within endpoint rule quota");
+        }
+        let overflow_ep = sunrise::plugin::types::EndpointRuleSpec {
+            rule_id: "overflow".to_owned(),
+            method: "GET".to_owned(),
+            path_pattern: "/api/v9/test/overflow".to_owned(),
+            action: sunrise::plugin::types::EndpointRuleAction::DropRequest,
+        };
+        assert!(
+            perm_state
+                .upsert_endpoint_rule(overflow_ep)
+                .unwrap_err()
+                .contains("quota exceeded")
+        );
+
+        for i in 0..MAX_STYLESHEETS_PER_PLUGIN {
+            perm_state
+                .upsert_stylesheet(format!("st{i}"), "/* ok */".to_owned(), 1)
+                .expect("within stylesheet quota");
+        }
+        assert!(
+            perm_state
+                .upsert_stylesheet("overflow".to_owned(), "/* ok */".to_owned(), 1)
+                .unwrap_err()
+                .contains("quota exceeded")
+        );
+
+        for i in 0..MAX_KEYBINDS_PER_PLUGIN {
+            perm_state
+                .register_keybind(
+                    format!("kb{i}"),
+                    "Action".to_owned(),
+                    "Ctrl+Shift+K".to_owned(),
+                    (i + 1) as u32,
+                )
+                .expect("within keybind quota");
+        }
+        assert!(
+            perm_state
+                .register_keybind(
+                    "overflow".to_owned(),
+                    "Action".to_owned(),
+                    "Ctrl+Shift+K".to_owned(),
+                    999,
+                )
+                .unwrap_err()
+                .contains("quota exceeded")
+        );
     }
 }
