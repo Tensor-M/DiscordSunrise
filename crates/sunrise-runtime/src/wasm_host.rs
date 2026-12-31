@@ -17,10 +17,11 @@ use sunrise_abi::ui::{
 use sunrise_abi::{
     BridgeError, ColorValue, CommandDef, CommandInvocation, CommandResult, Edges,
     EndpointRuleAction, EndpointRuleSpec, FlexDir, HostBridge, HttpMethod, IntrinsicSize,
-    KeybindDef, LayerOrder, NoticeLevel, NoticeRequest, PluginPermission, PluginSettingDef,
-    PluginSvgQuotaTracker, RestRequest, ScrollPolicy, SettingOptionType, SettingSelectChoice,
-    SlotCommitBatch, StyleProps, TemplateDef, UiEvent, UiNode, UiOp, WidgetType,
-    normalize_and_validate_plugin_svg_path, validate_plugin_svg_bytes,
+    KeybindDef, LayerOrder, MAX_GUI_MUTATION_NODES_PER_RULE, NoticeLevel, NoticeRequest,
+    PluginGuiMutationQuotaTracker, PluginPermission, PluginSettingDef, PluginSvgQuotaTracker,
+    RestRequest, ScrollPolicy, SettingOptionType, SettingSelectChoice, SlotCommitBatch, StyleProps,
+    TemplateDef, UiEvent, UiNode, UiOp, WidgetType, normalize_and_validate_plugin_svg_path,
+    validate_gui_selector_raw, validate_plugin_svg_bytes,
 };
 use wasmtime::component::{Component, Linker};
 use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder, Trap, UpdateDeadline};
@@ -85,6 +86,7 @@ pub struct WasmPluginState {
     pub external_fetch: Option<Arc<dyn ExternalFetchHandler>>,
     pub registered_styles: Arc<Mutex<Vec<String>>>,
     pub svg_quotas: Arc<Mutex<PluginSvgQuotaTracker>>,
+    pub gui_mutation_quotas: Arc<Mutex<PluginGuiMutationQuotaTracker>>,
     pub limits: StoreLimits,
     is_waiting: Arc<AtomicBool>,
     modal_gesture_armed: bool,
@@ -660,8 +662,16 @@ impl sunrise::plugin::host::Host for WasmPluginState {
         self.broker
             .require(PluginPermission::UI_SLOTS, "upsert-gui-mutation")
             .map_err(|e| e.to_string())?;
+        validate_gui_selector_raw(&rule.selector).map_err(|e| e.to_string())?;
         let selector = GuiSelector::parse(&rule.selector)
             .ok_or_else(|| format!("invalid gui selector: {}", rule.selector))?;
+        if rule.nodes.len() > MAX_GUI_MUTATION_NODES_PER_RULE {
+            return Err(BridgeError::InvalidArgument(format!(
+                "gui mutation rule exceeds maximum node count of {MAX_GUI_MUTATION_NODES_PER_RULE} (got {})",
+                rule.nodes.len()
+            ))
+            .to_string());
+        }
         let nodes: Vec<UiNode> = rule
             .nodes
             .into_iter()
@@ -681,15 +691,24 @@ impl sunrise::plugin::host::Host for WasmPluginState {
             },
             other => return Err(format!("unknown gui mutation mode: {other}")),
         };
+        let rule_id = rule.rule_id;
         let converted = GuiMutationRule {
-            rule_id: rule.rule_id,
+            rule_id: rule_id.clone(),
             plugin_id: self.plugin_id.clone(),
             selector,
             action,
         };
+        self.gui_mutation_quotas
+            .lock()
+            .check_can_upsert(&converted)
+            .map_err(|e| e.to_string())?;
         self.bridge
             .upsert_gui_mutation(converted)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        self.gui_mutation_quotas
+            .lock()
+            .record_upserted(&self.plugin_id, rule_id);
+        Ok(())
     }
 
     fn remove_gui_mutation(&mut self, rule_id: String) -> Result<(), String> {
@@ -698,7 +717,11 @@ impl sunrise::plugin::host::Host for WasmPluginState {
             .map_err(|e| e.to_string())?;
         self.bridge
             .remove_gui_mutation(&self.plugin_id, &rule_id)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        self.gui_mutation_quotas
+            .lock()
+            .record_removed(&self.plugin_id, &rule_id);
+        Ok(())
     }
 
     fn upsert_endpoint_rule(
@@ -1146,6 +1169,7 @@ pub struct WasmHost {
     init_lock: Mutex<()>,
     plugins: Arc<LoadedPlugins>,
     svg_quotas: Arc<Mutex<PluginSvgQuotaTracker>>,
+    gui_mutation_quotas: Arc<Mutex<PluginGuiMutationQuotaTracker>>,
     cache_hits: std::sync::atomic::AtomicU64,
     cache_misses: std::sync::atomic::AtomicU64,
 }
@@ -1170,6 +1194,7 @@ impl WasmHost {
             init_lock: Mutex::new(()),
             plugins: Arc::new(Mutex::new(FxHashMap::default())),
             svg_quotas: Arc::new(Mutex::new(PluginSvgQuotaTracker::new())),
+            gui_mutation_quotas: Arc::new(Mutex::new(PluginGuiMutationQuotaTracker::new())),
             cache_hits: std::sync::atomic::AtomicU64::new(0),
             cache_misses: std::sync::atomic::AtomicU64::new(0),
         }
@@ -1399,6 +1424,7 @@ impl WasmHost {
             external_fetch: self.external_fetch.clone(),
             registered_styles: registered_styles.clone(),
             svg_quotas: self.svg_quotas.clone(),
+            gui_mutation_quotas: self.gui_mutation_quotas.clone(),
             limits,
             is_waiting: is_waiting.clone(),
             modal_gesture_armed: false,
@@ -1500,6 +1526,7 @@ impl WasmHost {
     fn remove_registrations(&self, plugin_id: &str, styles: Vec<String>) {
         self.slots.unmount_plugin(plugin_id);
         let _ = self.bridge.unmount_plugin_slots(plugin_id);
+        self.gui_mutation_quotas.lock().clear_active(plugin_id);
         let _ = self.bridge.clear_plugin_gui_mutations(plugin_id);
         self.svg_quotas.lock().clear_active_paths(plugin_id);
         let _ = self.bridge.unregister_plugin_svg_assets(plugin_id);
@@ -2232,6 +2259,7 @@ mod tests {
             modal_gesture_armed: false,
             registered_styles: Arc::new(Mutex::new(Vec::new())),
             svg_quotas: Arc::new(Mutex::new(PluginSvgQuotaTracker::new())),
+            gui_mutation_quotas: Arc::new(Mutex::new(PluginGuiMutationQuotaTracker::new())),
         }
     }
 
@@ -2517,6 +2545,104 @@ mod tests {
             }
         }
         assert!(quota_hit, "expected lifetime svg byte quota error");
+    }
+
+    #[test]
+    fn wasm_upsert_gui_mutation_enforces_quotas_and_limits() {
+        use sunrise::plugin::host::Host as _;
+
+        let bridge = Arc::new(RecordingBridge::default());
+        let slots = Arc::new(SlotEvaluator::new(Arc::new(crate::FastMetaStore::new())));
+        let mut state = make_wasm_state("evil-wasm", &["ui:slots"], bridge.clone(), slots);
+
+        // Oversized selector rejected before reaching bridge.
+        let err = state
+            .upsert_gui_mutation(sunrise::plugin::types::GuiMutationRule {
+                rule_id: "r-big-sel".into(),
+                selector: format!("#{}", "a".repeat(8192)),
+                mode: "hide".into(),
+                root: None,
+                nodes: Vec::new(),
+                style: None,
+            })
+            .expect_err("oversized selector should be rejected");
+        assert!(err.contains("invalid argument"), "unexpected error: {err}");
+        assert!(bridge.gui_rules.lock().is_empty());
+
+        // Oversized UiNode vector rejected before reaching bridge.
+        let too_many_nodes = (0..=sunrise_abi::MAX_GUI_MUTATION_NODES_PER_RULE)
+            .map(|i| wit_setting_node((i + 1) as u32, "evil-wasm", "k"))
+            .collect();
+        let err = state
+            .upsert_gui_mutation(sunrise::plugin::types::GuiMutationRule {
+                rule_id: "r-big-tree".into(),
+                selector: "#chatbar".into(),
+                mode: "append".into(),
+                root: Some(1),
+                nodes: too_many_nodes,
+                style: None,
+            })
+            .expect_err("oversized node count should be rejected");
+        assert!(err.contains("invalid argument"), "unexpected error: {err}");
+        assert!(bridge.gui_rules.lock().is_empty());
+
+        // Fill per-plugin active rule quota.
+        for i in 0..sunrise_abi::MAX_GUI_MUTATION_RULES_PER_PLUGIN {
+            state
+                .upsert_gui_mutation(sunrise::plugin::types::GuiMutationRule {
+                    rule_id: format!("r-{i}"),
+                    selector: format!("#el-{i}"),
+                    mode: "hide".into(),
+                    root: None,
+                    nodes: Vec::new(),
+                    style: None,
+                })
+                .expect("within quota");
+        }
+        assert_eq!(
+            bridge.gui_rules.lock().len(),
+            sunrise_abi::MAX_GUI_MUTATION_RULES_PER_PLUGIN
+        );
+
+        // Updating an existing rule_id must succeed without consuming a new slot.
+        state
+            .upsert_gui_mutation(sunrise::plugin::types::GuiMutationRule {
+                rule_id: "r-0".into(),
+                selector: "#el-updated".into(),
+                mode: "hide".into(),
+                root: None,
+                nodes: Vec::new(),
+                style: None,
+            })
+            .expect("in-place update should succeed");
+
+        // Adding one more distinct rule_id must fail with quota exceeded.
+        let err = state
+            .upsert_gui_mutation(sunrise::plugin::types::GuiMutationRule {
+                rule_id: "r-overflow".into(),
+                selector: "#el-overflow".into(),
+                mode: "hide".into(),
+                root: None,
+                nodes: Vec::new(),
+                style: None,
+            })
+            .expect_err("overflow rule should be rejected");
+        assert!(err.contains("quota exceeded"), "unexpected error: {err}");
+
+        // Removing a rule frees a quota slot.
+        state
+            .remove_gui_mutation("r-0".into())
+            .expect("remove_gui_mutation");
+        state
+            .upsert_gui_mutation(sunrise::plugin::types::GuiMutationRule {
+                rule_id: "r-overflow".into(),
+                selector: "#el-overflow".into(),
+                mode: "hide".into(),
+                root: None,
+                nodes: Vec::new(),
+                style: None,
+            })
+            .expect("slot should be available after remove");
     }
 
     #[test]

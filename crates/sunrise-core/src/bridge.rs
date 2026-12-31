@@ -24,8 +24,8 @@ use sunrise_abi::{
     SettingOptionType, ShadowStoreReader, ShadowStoreStats, Shortcut, SlotCommitBatch, SlotCommitSink, SlotDiagnostics,
     SlotStatus, Snowflake, StorageProvider, StylesheetRegistry, SyntheticGatewayInjector,
     SyntheticReplayRequest, TemplateDef, TitleBarButtonSpec, TypingRecord, UiNode, UiOp, UserRecord,
-    VoiceStateRecord, normalize_and_validate_plugin_svg_path, validate_plugin_svg_bytes,
-    validate_title_bar_button_spec,
+    VoiceStateRecord, normalize_and_validate_plugin_svg_path, validate_gui_mutation_rule,
+    validate_plugin_svg_bytes, validate_title_bar_button_spec,
 };
 use sunrise_data::{
     DEFAULT_PLUGIN_QUOTA_BYTES, DataError, GatewayPipeline, RateLimitTracker, RestPipeline,
@@ -951,6 +951,7 @@ impl SlotCommitSink for SunriseHostBridge {
     }
 
     fn upsert_gui_mutation(&self, rule: GuiMutationRule) -> Result<(), BridgeError> {
+        validate_gui_mutation_rule(&rule)?;
         let selector = match rule.selector {
             GuiSelector::Exact(s) => GpuiElementSelector::exact(&s),
             GuiSelector::Prefix(s) => GpuiElementSelector::Prefix(s),
@@ -1013,7 +1014,7 @@ impl SlotCommitSink for SunriseHostBridge {
             op,
             priority: 0,
             enabled: true,
-        });
+        })?;
         redraw_with_new_sizes();
         Ok(())
     }

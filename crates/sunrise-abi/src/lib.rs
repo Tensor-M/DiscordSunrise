@@ -154,18 +154,24 @@ pub use store::{
 };
 pub use ui::{
     BindTarget, CANONICAL_SLOTS, ChatbarAnchor, ChatbarButtonSpec, ClockSpec, ColorValue,
-    ContextMenuItemSpec, MenuTarget, MenuType, Edges, ExprValue, FlexDir, GuiMutationAction, GuiMutationRule,
-    GuiSelector, HandlerId, HoverMotion, IntrinsicSize, MAX_ACTIVE_TITLE_BAR_BUTTONS_PER_PLUGIN,
+    ContextMenuItemSpec, MenuTarget, MenuType, Edges, ExprValue, FlexDir, GuiMutationAction,
+    GuiMutationQuotaOp, GuiMutationRule, GuiSelector, HandlerId, HoverMotion, IntrinsicSize,
+    MAX_ACTIVE_TITLE_BAR_BUTTONS_PER_PLUGIN, MAX_GUI_INSERT_BEFORE_NAME_LEN,
+    MAX_GUI_MUTATION_JSON_BYTES, MAX_GUI_MUTATION_NODES_PER_RULE, MAX_GUI_MUTATION_PAYLOAD_BYTES,
+    MAX_GUI_MUTATION_RULES_PER_PLUGIN, MAX_GUI_MUTATION_STYLE_JSON_BYTES,
+    MAX_GUI_MUTATION_TREE_DEPTH, MAX_GUI_RULE_ID_LEN, MAX_GUI_SELECTOR_LEN,
     MAX_LIFETIME_TITLE_BAR_BUTTON_IDS_PER_PLUGIN, MAX_TITLE_BAR_BUTTON_ID_LEN,
     MAX_TITLE_BAR_BUTTON_TOOLTIP_LEN, ModalSize, ModalSpec, MotionPreset, NodeId, OwnedUiEvent,
-    PluginSettingsSectionSpec, PluginTitleBarButtonQuotaTracker, SLOT_CHANNEL_LIST_DECORATOR,
+    PluginGuiMutationQuotaTracker, PluginSettingsSectionSpec, PluginTitleBarButtonQuotaTracker,
+    SLOT_CHANNEL_LIST_DECORATOR,
     SLOT_CHATBAR_BUTTON, SLOT_HEADERBAR_ACTION, SLOT_MEMBER_LIST_DECORATOR,
     SLOT_MESSAGE_ACCESSORY, SLOT_MESSAGE_AUTHOR, SLOT_MESSAGE_HEADER, SLOT_MESSAGE_POPOVER,
     SLOT_MESSAGE_ROW, SLOT_MESSAGE_TIME, SLOT_PROFILE_BADGE, SLOT_SERVER_LIST_ITEM,
     SLOT_SETTINGS_PAGE, SLOT_USER_AREA_BUTTON, SLOT_USER_AREA_PANEL, SLOT_USERNAME_BADGES,
     ScrollPolicy, SlotCommitBatch, SlotDiagnostics, SlotStatus, StyleProps, TabItemSpec,
     TemplateChildSpec, TemplateDef, TemplateExpr, TitleBarButtonQuotaOp, TitleBarButtonSpec,
-    UiEvent, UiNode, UiOp, WidgetType, parse_snowflake_element_id, validate_title_bar_button_id,
+    UiEvent, UiNode, UiOp, WidgetType, parse_snowflake_element_id, validate_gui_mutation_rule,
+    validate_gui_rule_id, validate_gui_selector_raw, validate_title_bar_button_id,
     validate_title_bar_button_spec,
 };
 pub use watchdog::{

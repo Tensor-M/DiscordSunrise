@@ -7080,3 +7080,209 @@ fn js_store_targeted_and_batch_bindings_enforce_permissions_and_caps() {
     );
 }
 
+#[test]
+fn gui_mutation_proof_scenario_and_oversized_inputs_are_rejected_before_bridge() {
+    let (runtime, bridge, _frames) = make_runtime();
+
+    // Proof scenario from issue: 2000 hide rules must be rejected before reaching HostBridge.
+    let rule_flood_script = r##"globalThis.__sunrise_register({
+        start(ctx) {
+            for (let i = 0; i < 2000; i++) {
+                ctx.gui.hide("canary-rule-" + i, "#canary-el-" + i);
+            }
+        }
+    });"##;
+    let err = runtime
+        .load_js_plugin(
+            manifest("canary-flood", false, PluginPermission::UI_SLOTS),
+            rule_flood_script,
+            "index.js",
+        )
+        .expect_err("2000 GUI mutation rules should be rejected");
+    assert!(
+        err.to_string().contains("quota exceeded"),
+        "expected quota exceeded error, got: {err}"
+    );
+    assert!(
+        bridge.gui_rules.lock().is_empty(),
+        "rejected staging plugin must not commit rules to HostBridge"
+    );
+
+    // Proof scenario: oversized selector (8192 bytes) and 2000-node tree must be rejected.
+    let oversized_selector_and_tree_script = r##"globalThis.__sunrise_register({
+        start(ctx) {
+            const nodes = Array.from({ length: 2000 }, (_, i) => ({
+                id: i + 1, widget_type: { Text: "canary" }, style: {}, classes: [],
+                on_click: null, on_change: null, children: []
+            }));
+            ctx.gui.append("canary-large-tree", "#" + "a".repeat(8192), JSON.stringify(nodes));
+        }
+    });"##;
+    let err = runtime
+        .load_js_plugin(
+            manifest("canary-large", false, PluginPermission::UI_SLOTS),
+            oversized_selector_and_tree_script,
+            "index.js",
+        )
+        .expect_err("oversized selector and node tree should be rejected");
+    assert!(
+        err.to_string().contains("invalid argument"),
+        "expected invalid argument error, got: {err}"
+    );
+    assert!(bridge.gui_rules.lock().is_empty());
+
+    // Valid selector with oversized 2000-node payload must also be rejected before HostBridge.
+    let oversized_nodes_script = r##"globalThis.__sunrise_register({
+        start(ctx) {
+            const nodes = Array.from({ length: 2000 }, (_, i) => ({
+                id: i + 1, widget_type: { Text: "canary" }, style: {}, classes: [],
+                on_click: null, on_change: null, children: []
+            }));
+            ctx.gui.append("canary-large-tree", "#chatbar", JSON.stringify(nodes));
+        }
+    });"##;
+    let err = runtime
+        .load_js_plugin(
+            manifest("canary-nodes", false, PluginPermission::UI_SLOTS),
+            oversized_nodes_script,
+            "index.js",
+        )
+        .expect_err("2000 UiNode entries should be rejected");
+    assert!(
+        err.to_string().contains("invalid argument"),
+        "expected invalid argument error, got: {err}"
+    );
+    assert!(bridge.gui_rules.lock().is_empty());
+
+    // Oversized style_json must be rejected before deserialization.
+    let oversized_style_script = r##"globalThis.__sunrise_register({
+        start(ctx) {
+            const pad = " ".repeat(20000);
+            ctx.gui.patchStyle("big-style", "#chatbar", "{" + pad + "}");
+        }
+    });"##;
+    let err = runtime
+        .load_js_plugin(
+            manifest("canary-style", false, PluginPermission::UI_SLOTS),
+            oversized_style_script,
+            "index.js",
+        )
+        .expect_err("oversized style_json should be rejected");
+    assert!(
+        err.to_string().contains("invalid argument"),
+        "expected invalid argument error, got: {err}"
+    );
+    assert!(bridge.gui_rules.lock().is_empty());
+}
+
+#[test]
+fn gui_mutation_quotas_allow_in_place_updates_and_release_on_remove_clear_and_unload() {
+    let (runtime, bridge, _frames) = make_runtime();
+    let max_rules = sunrise_abi::MAX_GUI_MUTATION_RULES_PER_PLUGIN;
+
+    let script = format!(
+        r##"globalThis.__sunrise_register({{
+            start(ctx) {{
+                for (let i = 0; i < {max_rules}; i++) {{
+                    ctx.gui.hide(`rule-${{i}}`, `#el-${{i}}`);
+                }}
+                // Updating an existing rule_id during staging must not consume a new slot.
+                ctx.gui.hide("rule-0", "#el-0-updated");
+                // Removing a staged rule frees a slot for a new rule during staging.
+                ctx.gui.removeRule("rule-0");
+                ctx.gui.hide("rule-replacement", "#el-replacement");
+
+                ctx.slots.onEvent(1, () => {{
+                    // Live in-place update at cap must succeed.
+                    ctx.gui.hide("rule-replacement", "#el-replacement-v2");
+                    // Live overflow must fail with quota exceeded.
+                    let overflowErr = "";
+                    try {{
+                        ctx.gui.hide("rule-overflow", "#el-overflow");
+                    }} catch (e) {{
+                        overflowErr = String(e);
+                    }}
+                    if (!overflowErr.includes("quota exceeded")) {{
+                        throw new Error("expected quota exceeded, got: " + overflowErr);
+                    }}
+                    // Removing a rule live frees a slot.
+                    ctx.gui.removeRule("rule-replacement");
+                    ctx.gui.hide("rule-overflow", "#el-overflow");
+                }});
+
+                ctx.slots.onEvent(2, () => {{
+                    ctx.gui.clearAll();
+                    for (let i = 0; i < {max_rules}; i++) {{
+                        ctx.gui.hide(`after-clear-${{i}}`, `#ac-${{i}}`);
+                    }}
+                }});
+            }}
+        }});"##
+    );
+
+    runtime
+        .load_js_plugin(
+            manifest("gui-quota-plug", false, PluginPermission::UI_SLOTS),
+            &script,
+            "index.js",
+        )
+        .expect("load plugin at exact quota cap");
+    assert_eq!(bridge.gui_rules.lock().len(), max_rules);
+
+    runtime
+        .dispatch_ui_event("gui-quota-plug", 1, UiEvent::Click)
+        .expect("live update, overflow check, and remove+add should succeed");
+    assert_eq!(bridge.gui_rules.lock().len(), max_rules);
+
+    runtime
+        .dispatch_ui_event("gui-quota-plug", 2, UiEvent::Click)
+        .expect("clearAll should release quota slots for fresh rules");
+    assert_eq!(bridge.gui_rules.lock().len(), max_rules);
+
+    // Unloading the plugin must release all active quota slots so reloading succeeds.
+    runtime
+        .unload_plugin("gui-quota-plug")
+        .expect("unload plugin");
+    assert!(bridge.gui_rules.lock().is_empty());
+
+    runtime
+        .load_js_plugin(
+            manifest("gui-quota-plug", false, PluginPermission::UI_SLOTS),
+            &script,
+            "index.js",
+        )
+        .expect("re-loading after unload should succeed with cleared quota");
+    assert_eq!(bridge.gui_rules.lock().len(), max_rules);
+}
+
+#[test]
+fn gui_rule_quota_error_can_run_plugin_code() {
+    let script = format!(
+        r##"globalThis.__sunrise_register({{
+            start(ctx) {{
+                const add = (i) => ctx.gui.hide("r" + i, "#el-" + i);
+                let busy = false;
+                Object.defineProperty(Error.prototype, "message", {{
+                    configurable: true,
+                    set() {{
+                        if (busy) return;
+                        busy = true;
+                        try {{ add(9999); }} catch {{}}
+                    }},
+                }});
+                try {{
+                    for (let i = 0; i <= {}; i++) add(i);
+                }} catch {{}}
+            }}
+        }});"##,
+        sunrise_abi::MAX_GUI_MUTATION_RULES_PER_PLUGIN
+    );
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let (runtime, _bridge, _frames) = make_runtime();
+        let manifest = manifest("quota-setter", false, PluginPermission::UI_SLOTS);
+        let _ = runtime.load_js_plugin(manifest, &script, "index.js");
+        let _ = done.send(());
+    });
+    finished.recv_timeout(Duration::from_secs(20)).expect("the plugin load hung");
+}
