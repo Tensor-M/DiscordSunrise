@@ -359,4 +359,77 @@ describe("@sunrise/vencord-compat start, stop and events", () => {
       host.cleanup();
     }
   });
+
+  test("handles post-teardown stop and cross-host restarts without removing another plugin's listener", async () => {
+    const pluginA = definePlugin({
+      name: "PluginA",
+      description: "Starts on host 1, stops after host 1 cleanup, and restarts on host 2",
+      onBeforeMessageSend: (_channelId, message) => {
+        message.content = `${message.content} [A]`;
+      },
+    });
+
+    const pluginB = definePlugin({
+      name: "PluginB",
+      description: "Starts on host 2 and must stay active",
+      onBeforeMessageSend: (_channelId, message) => {
+        message.content = `${message.content} [B]`;
+      },
+    });
+
+    // Host 1: start Plugin A, then tear down Host 1 before stopping Plugin A.
+    const host1 = createMockHost("vc-host-1");
+    pluginA.start();
+    expect(host1.outgoing.listening).toBe(1);
+    expect(await host1.outgoing.send("hello")).toBe("hello [A]");
+
+    host1.cleanup();
+    // Post-teardown stop must not throw 'sunrise host bridge is not initialized' and must clear MessageEvents.
+    expect(() => pluginA.stop()).not.toThrow();
+    expect(host1.outgoing.listening).toBe(0);
+
+    // Host 2: start Plugin B (claims numeric listener ID 1), then restart Plugin A.
+    const host2 = createMockHost("vc-host-2");
+    try {
+      pluginB.start();
+      expect(host2.outgoing.listening).toBe(1);
+      expect(await host2.outgoing.send("hi")).toBe("hi [B]");
+
+      pluginA.start();
+      expect(host2.outgoing.listening).toBe(2);
+      expect(await host2.outgoing.send("hi")).toBe("hi [B] [A]");
+
+      pluginA.stop();
+      expect(host2.outgoing.listening).toBe(1);
+      expect(await host2.outgoing.send("hi")).toBe("hi [B]");
+
+      pluginB.stop();
+      expect(host2.outgoing.listening).toBe(0);
+    } finally {
+      host2.cleanup();
+    }
+
+    // Even if a plugin from an older host is stopped AFTER a new host is already active,
+    // its host-bound disposer must not delete another plugin's listener with the same ID on the new host.
+    const host3 = createMockHost("vc-host-3");
+    pluginA.start();
+    expect(host3.outgoing.listening).toBe(1);
+    host3.cleanup();
+
+    const host4 = createMockHost("vc-host-4");
+    try {
+      pluginB.start();
+      expect(host4.outgoing.listening).toBe(1);
+
+      expect(() => pluginA.stop()).not.toThrow();
+      expect(host3.outgoing.listening).toBe(0);
+      expect(host4.outgoing.listening).toBe(1);
+      expect(await host4.outgoing.send("still-here")).toBe("still-here [B]");
+
+      pluginB.stop();
+      expect(host4.outgoing.listening).toBe(0);
+    } finally {
+      host4.cleanup();
+    }
+  });
 });

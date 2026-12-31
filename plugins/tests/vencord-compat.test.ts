@@ -560,4 +560,99 @@ describe("@sunrise/vencord-compat", () => {
 
     host.cleanup();
   });
+
+  test("isolates shared send/edit callbacks, ignores stale disposers, and avoids poisoned entries", async () => {
+    resetCompatStoreState();
+    const host = createMockHost("vc-message-events-isolation");
+    try {
+      // Shared callback for both onBeforeMessageSend and onBeforeMessageEdit stays active on both hooks.
+      const events: string[] = [];
+      const sharedHook = (...args: any[]) => {
+        if (args.length === 2) {
+          const [channelId, message] = args as [string, { content: string }];
+          events.push(`send:${channelId}:${message.content}`);
+          message.content = `${message.content} [sent]`;
+        } else {
+          const [channelId, messageId, message] = args as [string, string, { content: string }];
+          events.push(`edit:${channelId}:${messageId}:${message.content}`);
+          message.content = `${message.content} [edited]`;
+        }
+      };
+
+      const plugin = definePlugin({
+        name: "SharedMessageHook",
+        description: "Uses one callback for send and edit hooks",
+        onBeforeMessageSend: sharedHook,
+        onBeforeMessageEdit: sharedHook,
+      });
+
+      plugin.start();
+      expect(host.outgoing.listening).toBe(2);
+      expect(await host.outgoing.send("hello")).toBe("hello [sent]");
+      expect(await host.outgoing.send("hello", { editedId: "900" })).toBe("hello [edited]");
+      expect(events).toEqual(["send:200:hello", "edit:200:900:hello"]);
+
+      // Removing pre-send leaves pre-edit intact.
+      MessageEvents.removePreSendListener(sharedHook);
+      expect(host.outgoing.listening).toBe(1);
+      expect(await host.outgoing.send("plain")).toBe("plain");
+      expect(await host.outgoing.send("plain", { editedId: "901" })).toBe("plain [edited]");
+
+      plugin.stop();
+      expect(host.outgoing.listening).toBe(0);
+
+      // Re-registering a callback and invoking the stale disposer leaves the new listener active.
+      const reRegListener = (_channelId: string, message: { content: string }) => {
+        message.content = `${message.content}!`;
+      };
+      const staleOffSend = MessageEvents.addPreSendListener(reRegListener);
+      const freshOffSend = MessageEvents.addPreSendListener(reRegListener);
+      expect(host.outgoing.listening).toBe(1);
+
+      staleOffSend();
+      expect(host.outgoing.listening).toBe(1);
+      expect(await host.outgoing.send("ping")).toBe("ping!");
+
+      freshOffSend();
+      expect(host.outgoing.listening).toBe(0);
+      expect(await host.outgoing.send("ping")).toBe("ping");
+
+      // Same token-guarded behavior for pre-edit listeners.
+      const reRegEdit = (_channelId: string, _messageId: string, message: { content: string }) => {
+        message.content = `${message.content}?`;
+      };
+      const staleOffEdit = MessageEvents.addPreEditListener(reRegEdit);
+      const freshOffEdit = MessageEvents.addPreEditListener(reRegEdit);
+      staleOffEdit();
+      expect(host.outgoing.listening).toBe(1);
+      expect(await host.outgoing.send("edit", { editedId: "902" })).toBe("edit?");
+      freshOffEdit();
+      expect(host.outgoing.listening).toBe(0);
+
+      // A throwing underlying disposer still removes the map entry so no poisoned entry remains.
+      const origOffSend = host.raw.messages.offSend;
+      let shouldThrow = true;
+      host.raw.messages.offSend = (id) => {
+        origOffSend(id);
+        if (shouldThrow) {
+          shouldThrow = false;
+          throw new Error("offSend failed");
+        }
+      };
+
+      const poisonedCandidate = (_channelId: string, message: { content: string }) => {
+        message.content = `ok:${message.content}`;
+      };
+      MessageEvents.addPreSendListener(poisonedCandidate);
+      expect(() => MessageEvents.removePreSendListener(poisonedCandidate)).toThrow("offSend failed");
+      // Second removal and re-registration succeed cleanly without re-invoking the failed disposer.
+      expect(() => MessageEvents.removePreSendListener(poisonedCandidate)).not.toThrow();
+      MessageEvents.addPreSendListener(poisonedCandidate);
+      expect(await host.outgoing.send("msg")).toBe("ok:msg");
+      MessageEvents.removePreSendListener(poisonedCandidate);
+      expect(host.outgoing.listening).toBe(0);
+    } finally {
+      host.cleanup();
+    }
+  });
 });
