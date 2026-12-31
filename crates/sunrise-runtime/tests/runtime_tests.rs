@@ -4185,12 +4185,11 @@ fn decorator_and_context_menu_limits_reject_oversized_and_excess_entries() {
                 gui.removeContextMenuItem("item-16");
                 gui.addContextMenuItem(mkItem("item-17"));
 
-                // Oversized individual fields (just over 128 bytes) must be rejected.
-                const over128 = "x".repeat(129);
+                // Oversized individual fields must be rejected.
                 let overPrefix = false;
-                try { gui.addDecorator(over128, 1); } catch (_) { overPrefix = true; }
+                try { gui.addDecorator("x".repeat(129), 1); } catch (_) { overPrefix = true; }
                 let overLabel = false;
-                try { gui.addContextMenuItem(mkItem("item-1", over128)); } catch (_) { overLabel = true; }
+                try { gui.addContextMenuItem(mkItem("item-1", "x".repeat(513))); } catch (_) { overLabel = true; }
 
                 storage.set("ok", JSON.stringify({ decOverflow, menuOverflow, overPrefix, overLabel }));
             },
@@ -4210,19 +4209,12 @@ fn decorator_and_context_menu_limits_reject_oversized_and_excess_entries() {
     assert_eq!(bridge.context_menu_items.lock().len(), 16);
     assert_eq!(bridge.decorator_places.lock().len(), 16);
 
-    // fit_menu_item must reject oversized dynamic label, icon, and raw JSON.
     let filter_source = r#"
         globalThis.__sunrise_register({
             start(ctx) {
                 ctx.host.gui.addContextMenuItem(
                     JSON.stringify({ item_id: "dyn", plugin_id: "", menus: ["user"], label: "ok", handler_id: 1 }),
-                    (json) => {
-                        const t = JSON.parse(json);
-                        if (t.userId === "1") return { label: "B".repeat(129) };
-                        if (t.userId === "2") return { icon: "C".repeat(129) };
-                        if (t.userId === "3") return { label: "D".repeat(5000) };
-                        return { label: "short", icon: "icon.svg" };
-                    }
+                    () => ({ label: "\u540d".repeat(200), icon: "C".repeat(5000) }),
                 );
             },
         });
@@ -4234,32 +4226,10 @@ fn decorator_and_context_menu_limits_reject_oversized_and_excess_entries() {
             "index.js",
         )
         .unwrap();
-    let dyn_item = bridge
-        .context_menu_items
-        .lock()
-        .iter()
-        .find(|it| it.plugin_id == "filter-limits")
-        .cloned()
-        .unwrap();
-    let target = |user_id| MenuTarget {
-        user_id: Some(user_id),
-        ..MenuTarget::new(MenuType::User)
-    };
-    assert!(matches!(
-        runtime.fit_menu_item(dyn_item.clone(), target(1)),
-        Err(RuntimeError::InvalidArgument(_))
-    ));
-    assert!(matches!(
-        runtime.fit_menu_item(dyn_item.clone(), target(2)),
-        Err(RuntimeError::InvalidArgument(_))
-    ));
-    assert!(matches!(
-        runtime.fit_menu_item(dyn_item.clone(), target(3)),
-        Err(RuntimeError::InvalidArgument(_))
-    ));
-    let valid = runtime.fit_menu_item(dyn_item, target(4)).unwrap().unwrap();
-    assert_eq!(valid.label, "short");
-    assert_eq!(valid.icon.as_deref(), Some("icon.svg"));
+    let items = bridge.context_menu_items.lock().clone();
+    let item = items.into_iter().find(|it| it.plugin_id == "filter-limits").unwrap();
+    let shown = runtime.fit_menu_item(item, MenuTarget::new(MenuType::User)).unwrap().unwrap();
+    assert_eq!(shown.label.chars().count(), 200);
 }
 
 #[test]

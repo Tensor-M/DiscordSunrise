@@ -1259,9 +1259,8 @@ mod id_text {
 }
 
 pub const MAX_CONTEXT_MENU_ITEMS_PER_PLUGIN: usize = 16;
-pub const MAX_CONTEXT_MENU_STRING_LEN: usize = 128;
+pub const MAX_CONTEXT_MENU_STRING_LEN: usize = 512;
 pub const MAX_CONTEXT_MENU_MENUS: usize = 16;
-pub const MAX_CONTEXT_MENU_SPEC_JSON_BYTES: usize = 4096;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContextMenuItemSpec {
@@ -1301,13 +1300,6 @@ impl ContextMenuItemSpec {
         if self.label.len() > MAX_CONTEXT_MENU_STRING_LEN {
             return Err(format!(
                 "context menu label exceeds maximum length of {MAX_CONTEXT_MENU_STRING_LEN} bytes"
-            ));
-        }
-        if let Some(icon) = &self.icon
-            && icon.len() > MAX_CONTEXT_MENU_STRING_LEN
-        {
-            return Err(format!(
-                "context menu icon exceeds maximum length of {MAX_CONTEXT_MENU_STRING_LEN} bytes"
             ));
         }
         if self.menus.is_empty() {
@@ -1818,7 +1810,6 @@ mod tests {
             ContextMenuItemSpec { plugin_id: too_long.clone(), ..base.clone() },
             ContextMenuItemSpec { label: "  ".to_owned(), ..base.clone() },
             ContextMenuItemSpec { label: too_long.clone(), ..base.clone() },
-            ContextMenuItemSpec { icon: Some(too_long), ..base.clone() },
             ContextMenuItemSpec { menus: Vec::new(), ..base.clone() },
             ContextMenuItemSpec {
                 menus: vec![MenuType::Message; MAX_CONTEXT_MENU_MENUS + 1],

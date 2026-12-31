@@ -4,8 +4,8 @@ use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use sunrise_abi::{
-    ContextMenuItemSpec, LocatorTable, MAX_CONTEXT_MENU_ITEMS_PER_PLUGIN, MenuTarget, MenuType,
-    OFF_MENU_ITEM_COLOR, OFF_MENU_ITEM_DISABLED, Snowflake, UiEvent,
+    ContextMenuItemSpec, LocatorTable, MAX_CONTEXT_MENU_ITEMS_PER_PLUGIN,
+    MAX_CONTEXT_MENU_STRING_LEN, MenuTarget, MenuType, OFF_MENU_ITEM_COLOR, OFF_MENU_ITEM_DISABLED, Snowflake, UiEvent,
 };
 
 use crate::expression_menu::{
@@ -148,8 +148,9 @@ pub fn can_add_items_to(menu: MenuType) -> bool {
     }
 }
 
-pub fn add_context_menu_item(item: ContextMenuItemSpec) -> Result<(), String> {
+pub fn add_context_menu_item(mut item: ContextMenuItemSpec) -> Result<(), String> {
     item.validate()?;
+    item.icon.take_if(|icon| icon.len() > MAX_CONTEXT_MENU_STRING_LEN);
     let mut items = ITEMS.lock();
     let is_same = |it: &Shown| {
         it.item.plugin_id == item.plugin_id && it.item.item_id == item.item_id
@@ -542,13 +543,14 @@ mod tests {
             })
             .is_err()
         );
-        assert!(
-            add_context_menu_item(ContextMenuItemSpec {
-                icon: Some(huge),
-                ..item("oversized", "1")
-            })
-            .is_err()
-        );
+        add_context_menu_item(ContextMenuItemSpec {
+            icon: Some(huge),
+            ..item("oversized", "icon")
+        })
+        .unwrap();
+        let kept = context_menu_items().into_iter().find(|it| it.plugin_id == "oversized");
+        assert_eq!(kept.unwrap().icon, None);
+        remove_context_menu_items("oversized", None);
         assert!(
             add_context_menu_item(ContextMenuItemSpec {
                 menus: Vec::new(),
