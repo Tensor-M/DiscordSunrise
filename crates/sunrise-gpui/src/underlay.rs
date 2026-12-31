@@ -3,6 +3,7 @@ use image::{AnimationDecoder, ImageFormat};
 use std::fs::File;
 use std::io::{Cursor, Read};
 use std::path::{Component, Path, Prefix};
+use std::sync::atomic::{AtomicU64, Ordering};
 use sunrise_abi::WallpaperSpec;
 use windows::Win32::Graphics::Direct3D::D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
 use windows::Win32::Graphics::Direct3D11::{
@@ -23,6 +24,8 @@ use crate::dcomp::create_premultiplied_swapchain_desc;
 use crate::error::GpuiError;
 
 pub const MAX_WALLPAPER_BYTES: usize = 32 * 1024 * 1024;
+
+static LAST_WALLPAPER_ID: AtomicU64 = AtomicU64::new(0);
 
 pub fn is_safe_local_wallpaper_path(raw: &str) -> bool {
     let trimmed = raw.trim();
@@ -100,6 +103,7 @@ struct UnderlayConstants {
 
 #[derive(Debug, Clone, Default)]
 pub struct UnderlayWallpaper {
+    pub id: u64,
     pub source_label: String,
     pub frames: Vec<DecodedWallpaperFrame>,
     pub current_frame: usize,
@@ -113,6 +117,7 @@ pub struct UnderlayWallpaper {
 impl UnderlayWallpaper {
     pub fn empty() -> Self {
         Self {
+            id: 0,
             source_label: String::new(),
             frames: Vec::new(),
             current_frame: 0,
@@ -213,6 +218,7 @@ impl UnderlayWallpaper {
         }
 
         Ok(Self {
+            id: LAST_WALLPAPER_ID.fetch_add(1, Ordering::Relaxed) + 1,
             source_label: spec.url_or_path.clone(),
             frames,
             current_frame: 0,
@@ -338,6 +344,7 @@ pub struct D3D11UnderlayRenderer {
     sampler: ID3D11SamplerState,
     texture: Option<ID3D11Texture2D>,
     srv: Option<ID3D11ShaderResourceView>,
+    uploaded_id: u64,
     uploaded_frame_idx: usize,
     uploaded_dims: (u32, u32),
     width: u32,
@@ -421,6 +428,7 @@ impl D3D11UnderlayRenderer {
             sampler,
             texture: None,
             srv: None,
+            uploaded_id: 0,
             uploaded_frame_idx: usize::MAX,
             uploaded_dims: (0, 0),
             width: width.max(1),
@@ -464,7 +472,12 @@ impl D3D11UnderlayRenderer {
         self.rebuild_rtv()
     }
 
-    fn upload_frame(&mut self, frame: &DecodedWallpaperFrame, frame_idx: usize) -> Result<(), GpuiError> {
+    fn upload_frame(
+        &mut self,
+        frame: &DecodedWallpaperFrame,
+        id: u64,
+        frame_idx: usize,
+    ) -> Result<(), GpuiError> {
         let needs_recreate = self.texture.is_none() || self.uploaded_dims != (frame.width, frame.height);
         if needs_recreate {
             let desc = D3D11_TEXTURE2D_DESC {
@@ -495,8 +508,9 @@ impl D3D11UnderlayRenderer {
             self.texture = Some(tex);
             self.srv = srv;
             self.uploaded_dims = (frame.width, frame.height);
+            self.uploaded_id = id;
             self.uploaded_frame_idx = frame_idx;
-        } else if self.uploaded_frame_idx != frame_idx {
+        } else if self.uploaded_id != id || self.uploaded_frame_idx != frame_idx {
             if let Some(tex) = &self.texture {
                 unsafe {
                     self.context.UpdateSubresource(
@@ -509,6 +523,7 @@ impl D3D11UnderlayRenderer {
                     );
                 }
             }
+            self.uploaded_id = id;
             self.uploaded_frame_idx = frame_idx;
         }
         Ok(())
@@ -526,7 +541,7 @@ impl D3D11UnderlayRenderer {
 
         if let Some(frame) = wallpaper.current() {
             if wallpaper.opacity > 0.001 {
-                self.upload_frame(frame, wallpaper.current_frame)?;
+                self.upload_frame(frame, wallpaper.id, wallpaper.current_frame)?;
                 let (uv_scale, uv_offset) =
                     wallpaper.compute_uv_transform(self.width as f32, self.height as f32);
                 let constants = UnderlayConstants {
