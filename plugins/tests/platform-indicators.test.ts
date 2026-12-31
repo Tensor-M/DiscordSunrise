@@ -316,4 +316,313 @@ describe("PlatformIndicators", () => {
     host.loaded.load([{ id: MSG_UNRESOLVED, channel_id: CHANNEL } as LoadedMessage]);
     expect(refreshes).toEqual([]);
   });
+
+  test("batches presence and user reads on 64-ID message-header- and member-row- batches", () => {
+    const counts = {
+      getMessage: 0,
+      getChannel: 0,
+      getPresence: 0,
+      getUser: 0,
+      listPresences: 0,
+      getUsers: 0,
+    };
+    const origStore = { ...host.raw.store };
+    host.raw.store.getMessage = (id) => {
+      counts.getMessage += 1;
+      return origStore.getMessage(id);
+    };
+    host.raw.store.getChannel = (id) => {
+      counts.getChannel += 1;
+      return origStore.getChannel(id);
+    };
+    host.raw.store.getPresence = (id) => {
+      counts.getPresence += 1;
+      return origStore.getPresence(id);
+    };
+    host.raw.store.getUser = (id) => {
+      counts.getUser += 1;
+      return origStore.getUser(id);
+    };
+    host.raw.store.listPresences = (idsJson) => {
+      counts.listPresences += 1;
+      return origStore.listPresences(idsJson);
+    };
+    host.raw.store.getUsers = (idsJson) => {
+      counts.getUsers += 1;
+      return origStore.getUsers!(idsJson);
+    };
+
+    const handlerByPrefix = new Map<string, number>();
+    const drawnByHandler = new Map<number, { id: string; root?: number | null }[]>();
+    const origAdd = host.raw.gui.addDecorator;
+    const origSet = host.raw.gui.setDecorations;
+    host.raw.gui.addDecorator = (prefix, handlerId, beside, placeJson) => {
+      handlerByPrefix.set(prefix, handlerId);
+      origAdd(prefix, handlerId, beside, placeJson);
+    };
+    host.raw.gui.setDecorations = (handlerId, drawnJson) => {
+      drawnByHandler.set(handlerId, JSON.parse(drawnJson));
+      origSet(handlerId, drawnJson);
+    };
+
+    // 8 unique authors: 6 online humans, 1 online bot (author 6), 1 offline human (author 7)
+    const authors = Array.from({ length: 8 }, (_, i) => String(200000000000000100n + BigInt(i)));
+    for (let i = 0; i < 7; i++) {
+      host.presences.set(authors[i]!, { desktop_status: "online" });
+      host.state.users.set(authors[i]!, { id: authors[i]!, username: `author-${i}`, bot: i === 6 } as any);
+    }
+    const messageIds = Array.from({ length: 64 }, (_, i) => {
+      const id = String(400000000000001000n + BigInt(i));
+      message(id, authors[i % 8]!);
+      return id;
+    });
+
+    // 64 members: all online humans
+    const memberIds = Array.from({ length: 64 }, (_, i) => {
+      const id = String(200000000000001000n + BigInt(i));
+      host.presences.set(id, { web_status: "idle" });
+      host.state.users.set(id, { id, username: `member-${i}`, bot: false } as any);
+      return id;
+    });
+
+    platformIndicators.start();
+    const resetCounts = () => {
+      counts.getMessage = 0;
+      counts.getChannel = 0;
+      counts.getPresence = 0;
+      counts.getUser = 0;
+      counts.listPresences = 0;
+      counts.getUsers = 0;
+    };
+
+    // 64-ID message-header- batch with 8 unique authors -> 64 getMessage + 1 listPresences + 1 getUsers = 66
+    resetCounts();
+    const messageHandler = handlerByPrefix.get("message-header-")!;
+    host.fireUiEvent(messageHandler, { Submit: JSON.stringify(messageIds) });
+    expect(counts).toEqual({
+      getMessage: 64,
+      getChannel: 0,
+      getPresence: 0,
+      getUser: 0,
+      listPresences: 1,
+      getUsers: 1,
+    });
+    const drawnMessages = drawnByHandler.get(messageHandler)!;
+    expect(drawnMessages).toHaveLength(64);
+    expect(drawnMessages.filter((d) => d.root != null)).toHaveLength(48); // 6 online non-bot authors * 8 messages each
+
+    // 64-ID member-row- batch -> 1 listPresences + 1 getUsers = 2
+    resetCounts();
+    const memberHandler = handlerByPrefix.get("member-row-")!;
+    host.fireUiEvent(memberHandler, { Submit: JSON.stringify(memberIds) });
+    expect(counts).toEqual({
+      getMessage: 0,
+      getChannel: 0,
+      getPresence: 0,
+      getUser: 0,
+      listPresences: 1,
+      getUsers: 1,
+    });
+    const drawnMembers = drawnByHandler.get(memberHandler)!;
+    expect(drawnMembers).toHaveLength(64);
+    expect(drawnMembers.filter((d) => d.root != null)).toHaveLength(64);
+  });
+
+  test("batches presence and user reads on 20-user onPresences refresh across 100 tracked slots", () => {
+    const counts = {
+      getMessage: 0,
+      getChannel: 0,
+      getPresence: 0,
+      getUser: 0,
+      listPresences: 0,
+      getUsers: 0,
+    };
+    const origStore = { ...host.raw.store };
+    host.raw.store.getMessage = (id) => {
+      counts.getMessage += 1;
+      return origStore.getMessage(id);
+    };
+    host.raw.store.getChannel = (id) => {
+      counts.getChannel += 1;
+      return origStore.getChannel(id);
+    };
+    host.raw.store.getPresence = (id) => {
+      counts.getPresence += 1;
+      return origStore.getPresence(id);
+    };
+    host.raw.store.getUser = (id) => {
+      counts.getUser += 1;
+      return origStore.getUser(id);
+    };
+    host.raw.store.listPresences = (idsJson) => {
+      counts.listPresences += 1;
+      return origStore.listPresences(idsJson);
+    };
+    host.raw.store.getUsers = (idsJson) => {
+      counts.getUsers += 1;
+      return origStore.getUsers!(idsJson);
+    };
+
+    // 20 users across 100 tracked slots: 60 message-header- + 20 dm-name-box- + 20 member-row-
+    const users = Array.from({ length: 20 }, (_, i) => String(200000000000002000n + BigInt(i)));
+    const messageIds: string[] = [];
+    const dmChannelIds: string[] = [];
+    for (let i = 0; i < users.length; i++) {
+      const userId = users[i]!;
+      host.state.users.set(userId, { id: userId, username: `user-${i}`, bot: false } as any);
+      const dmId = String(300000000000002000n + BigInt(i));
+      dmChannelIds.push(dmId);
+      host.state.channels.set(dmId, { id: dmId, channel_type: 1, recipient_ids: [userId] } as ChannelRecord);
+      for (let j = 0; j < 3; j++) {
+        const msgId = String(400000000000002000n + BigInt(i * 3 + j));
+        messageIds.push(msgId);
+        message(msgId, userId);
+      }
+    }
+
+    platformIndicators.start();
+    for (const userId of users) host.decorate.show(`member-row-${userId}`);
+    for (const dmId of dmChannelIds) host.decorate.show(`dm-name-box-${dmId}`);
+    for (const msgId of messageIds) host.decorate.show(`message-header-${msgId}`);
+
+    counts.getMessage = 0;
+    counts.getChannel = 0;
+    counts.getPresence = 0;
+    counts.getUser = 0;
+    counts.listPresences = 0;
+    counts.getUsers = 0;
+
+    for (const userId of users) {
+      host.presences.set(userId, { mobile_status: "online" });
+    }
+    collect();
+
+    // 60 getMessage + 20 getChannel + 3 places * (1 listPresences + 1 getUsers) = 86 total FFI calls
+    expect(counts).toEqual({
+      getMessage: 60,
+      getChannel: 20,
+      getPresence: 0,
+      getUser: 0,
+      listPresences: 3,
+      getUsers: 3,
+    });
+    const totalCalls =
+      counts.getMessage + counts.getChannel + counts.getPresence + counts.getUser + counts.listPresences + counts.getUsers;
+    expect(totalCalls).toBe(86);
+
+    expect(icons(`member-row-${users[0]!}`).shown).toEqual(["phone icon-status-online"]);
+    expect(icons(`dm-name-box-${dmChannelIds[0]!}`).shown).toEqual(["phone icon-status-online"]);
+    expect(icons(`message-header-${messageIds[0]!}`).shown).toEqual(["phone icon-status-online"]);
+  });
+
+  test("skips getUsers for offline batches, chunks >1000 users, normalizes numeric IDs, and falls back if prepare throws", () => {
+    let listPresencesCalls = 0;
+    let getUsersCalls = 0;
+    let getPresenceCalls = 0;
+    let getUserCalls = 0;
+    let failListPresences = false;
+
+    const origStore = { ...host.raw.store };
+    host.raw.store.listPresences = (idsJson) => {
+      listPresencesCalls += 1;
+      if (failListPresences) throw new Error("transient store failure");
+      return origStore.listPresences(idsJson);
+    };
+    host.raw.store.getUsers = (idsJson) => {
+      getUsersCalls += 1;
+      return origStore.getUsers!(idsJson);
+    };
+    host.raw.store.getPresence = (id) => {
+      getPresenceCalls += 1;
+      return origStore.getPresence(id);
+    };
+    host.raw.store.getUser = (id) => {
+      getUserCalls += 1;
+      return origStore.getUser(id);
+    };
+
+    const handlerByPrefix = new Map<string, number>();
+    const drawnByHandler = new Map<number, { id: string; root?: number | null }[]>();
+    const origAdd = host.raw.gui.addDecorator;
+    const origSet = host.raw.gui.setDecorations;
+    host.raw.gui.addDecorator = (prefix, handlerId, beside, placeJson) => {
+      handlerByPrefix.set(prefix, handlerId);
+      origAdd(prefix, handlerId, beside, placeJson);
+    };
+    host.raw.gui.setDecorations = (handlerId, drawnJson) => {
+      drawnByHandler.set(handlerId, JSON.parse(drawnJson));
+      origSet(handlerId, drawnJson);
+    };
+
+    platformIndicators.start();
+    const memberHandler = handlerByPrefix.get("member-row-")!;
+
+    // 1. Offline-only batch makes 1 listPresences call and 0 getUsers calls
+    host.fireUiEvent(memberHandler, { Submit: JSON.stringify(["7001", "7002", "7003"]) });
+    expect({ listPresencesCalls, getUsersCalls, getPresenceCalls, getUserCalls }).toEqual({
+      listPresencesCalls: 1,
+      getUsersCalls: 0,
+      getPresenceCalls: 0,
+      getUserCalls: 0,
+    });
+
+    // 2. Numeric IDs in PresenceRecord.user_id and UserRecord.id normalize via String(...)
+    listPresencesCalls = 0;
+    getUsersCalls = 0;
+    host.state.presences.set("8001", {
+      user_id: 8001,
+      guild_id: null,
+      status: "online",
+      desktop_status: "online",
+      mobile_status: null,
+      web_status: null,
+      embedded_status: null,
+      vr_status: null,
+      activities: [],
+    } as any);
+    host.state.users.set("8001", { id: 8001, username: "human", bot: false } as any);
+    host.state.presences.set("8002", {
+      user_id: 8002,
+      guild_id: null,
+      status: "online",
+      desktop_status: "online",
+      mobile_status: null,
+      web_status: null,
+      embedded_status: null,
+      vr_status: null,
+      activities: [],
+    } as any);
+    host.state.users.set("8002", { id: 8002, username: "bot", bot: true } as any);
+    host.fireUiEvent(memberHandler, { Submit: JSON.stringify(["8001", "8002"]) });
+    const drawnNumeric = drawnByHandler.get(memberHandler)!;
+    expect(drawnNumeric.find((d) => d.id === "8001")?.root).not.toBeNull();
+    expect(drawnNumeric.find((d) => d.id === "8002")?.root).toBeUndefined();
+
+    // 3. Batch exceeding MAX_BATCH_USERS (1001) chunks getUsers at 1000 IDs
+    listPresencesCalls = 0;
+    getUsersCalls = 0;
+    const manyIds = Array.from({ length: 1050 }, (_, i) => {
+      const id = String(900000 + i);
+      host.presences.set(id, { desktop_status: "online" });
+      host.state.users.set(id, { id, username: `u-${i}`, bot: false } as any);
+      return id;
+    });
+    host.fireUiEvent(memberHandler, { Submit: JSON.stringify(manyIds) });
+    expect({ listPresencesCalls, getUsersCalls, getPresenceCalls, getUserCalls }).toEqual({
+      listPresencesCalls: 1,
+      getUsersCalls: 2,
+      getPresenceCalls: 0,
+      getUserCalls: 0,
+    });
+    expect(drawnByHandler.get(memberHandler)!.filter((d) => d.root != null)).toHaveLength(1050);
+
+    // 4. If prepare throws, error is logged and per-ID draw falls back to single-item reads
+    failListPresences = true;
+    host.state.logs.length = 0;
+    host.fireUiEvent(memberHandler, { Submit: JSON.stringify(["8001"]) });
+    expect(host.state.logs.some((log) => log.level === "error" && log.message.includes("transient store failure"))).toBe(true);
+    expect(getPresenceCalls).toBe(1);
+    expect(getUserCalls).toBe(1);
+    expect(drawnByHandler.get(memberHandler)!.find((d) => d.id === "8001")?.root).not.toBeNull();
+  });
 });
