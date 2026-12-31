@@ -1,6 +1,7 @@
 use serde::Deserialize;
 use sunrise_abi::{
-    Decoration, DecorationPlace, DecoratorSpec, HandlerId, NodeId, StyleProps,
+    BridgeError, Decoration, DecorationPlace, DecoratorQuotaOp, DecoratorSpec, HandlerId,
+    MAX_DECORATIONS_PER_BATCH, NodeId, PluginDecoratorQuotaTracker, StyleProps,
 };
 
 use super::*;
@@ -16,9 +17,13 @@ impl Pending {
         self,
         bridge: &dyn HostBridge,
         plugin_id: &str,
+        quotas: &Mutex<PluginDecoratorQuotaTracker>,
     ) -> Result<(), RuntimeError> {
         for decorator in self.decorators {
+            quotas.lock().check_can_add(&decorator)?;
+            let handler_id = decorator.handler_id;
             bridge.add_decorator(decorator)?;
+            quotas.lock().record_added(plugin_id, handler_id);
         }
         if let Some(handler_id) = self.menu_translate {
             bridge.show_menu_translate(plugin_id, handler_id)?;
@@ -45,6 +50,15 @@ fn parse_id(id: &str) -> Result<Snowflake, RuntimeError> {
 
 fn parse_ids(ids: Option<&str>) -> Result<Option<Vec<Snowflake>>, RuntimeError> {
     let ids: Option<Vec<String>> = ids.map(serde_json::from_str).transpose()?;
+    if let Some(ref ids) = ids
+        && ids.len() > MAX_DECORATIONS_PER_BATCH
+    {
+        return Err(BridgeError::InvalidArgument(format!(
+            "gui.refreshDecorations batch exceeds maximum of {MAX_DECORATIONS_PER_BATCH} IDs (got {})",
+            ids.len()
+        ))
+        .into());
+    }
     ids.map(|ids| ids.iter().map(|id| parse_id(id)).collect()).transpose()
 }
 
@@ -89,12 +103,42 @@ pub(super) fn add_to<'js>(
                     },
                 };
                 if st.is_staging() {
-                    st.pending.lock().decorators.decorators.push(decorator);
+                    let mut pending = st.pending.lock();
+                    st.decorator_quotas
+                        .lock()
+                        .check_staged_add(
+                            &st.plugin_id,
+                            pending
+                                .decorators
+                                .decorators
+                                .iter()
+                                .map(|added| DecoratorQuotaOp::Add(added.handler_id)),
+                            &decorator,
+                        )
+                        .map_err(|e| throw_js(&ctx, e.into()))?;
+                    if let Some(existing) = pending
+                        .decorators
+                        .decorators
+                        .iter_mut()
+                        .find(|added| added.handler_id == decorator.handler_id)
+                    {
+                        *existing = decorator;
+                    } else {
+                        pending.decorators.decorators.push(decorator);
+                    }
                     return Ok(());
                 }
+                st.decorator_quotas
+                    .lock()
+                    .check_can_add(&decorator)
+                    .map_err(|e| throw_js(&ctx, e.into()))?;
                 st.bridge
                     .add_decorator(decorator)
-                    .map_err(|e| throw_js(&ctx, e.into()))
+                    .map_err(|e| throw_js(&ctx, e.into()))?;
+                st.decorator_quotas
+                    .lock()
+                    .record_added(&st.plugin_id, handler_id);
+                Ok(())
             },
         )
         .map_err(make_err)?,
@@ -112,6 +156,13 @@ pub(super) fn add_to<'js>(
                     .map_err(|e| throw_js(&ctx, e))?;
                 let set = || -> Result<(), RuntimeError> {
                     let drawn: Vec<Drawn> = serde_json::from_str(&drawn)?;
+                    if drawn.len() > MAX_DECORATIONS_PER_BATCH {
+                        return Err(BridgeError::InvalidArgument(format!(
+                            "gui.setDecorations batch exceeds maximum of {MAX_DECORATIONS_PER_BATCH} decorations (got {})",
+                            drawn.len()
+                        ))
+                        .into());
+                    }
                     let drawn = drawn
                         .into_iter()
                         .map(|mut drawn| {
@@ -142,14 +193,13 @@ pub(super) fn add_to<'js>(
                 st.broker
                     .require(PluginPermission::UI_SLOTS, "gui.refreshDecorations")
                     .map_err(|e| throw_js(&ctx, e))?;
+                let ids = parse_ids(ids.as_deref()).map_err(|e| throw_js(&ctx, e))?;
                 if st.is_staging() {
                     return Ok(());
                 }
-                let refresh = || -> Result<(), RuntimeError> {
-                    let ids = parse_ids(ids.as_deref())?;
-                    Ok(st.bridge.refresh_decorations(&st.plugin_id, handler_id, ids)?)
-                };
-                refresh().map_err(|e| throw_js(&ctx, e))
+                st.bridge
+                    .refresh_decorations(&st.plugin_id, handler_id, ids)
+                    .map_err(|e| throw_js(&ctx, e.into()))
             },
         )
         .map_err(make_err)?,
@@ -224,7 +274,11 @@ pub(super) fn add_to<'js>(
                 }
                 st.bridge
                     .remove_decorator(&st.plugin_id, handler_id)
-                    .map_err(|e| throw_js(&ctx, e.into()))
+                    .map_err(|e| throw_js(&ctx, e.into()))?;
+                st.decorator_quotas
+                    .lock()
+                    .record_removed(&st.plugin_id, handler_id);
+                Ok(())
             },
         )
         .map_err(make_err)?,

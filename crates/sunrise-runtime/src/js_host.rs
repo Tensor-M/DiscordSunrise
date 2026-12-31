@@ -34,8 +34,9 @@ use sunrise_abi::ui::{
 use sunrise_abi::{
     CommandDef, CommandInvocation, CommandResult, DeleteKey, EndpointRuleSpec,
     GatewayInterceptOutcome, HostBridge, HttpMethod, IntrinsicSize, KeybindDef, LayerOrder,
-    NoticeLevel, NoticeRequest, PluginManifest, PluginPermission, PluginSettingDef,
-    PluginSvgQuotaTracker, PluginTitleBarButtonQuotaTracker, ReplyMove, RestRequest,
+    NoticeLevel, NoticeRequest, PluginDecoratorQuotaTracker, PluginManifest, PluginPermission,
+    PluginSettingDef, PluginSvgQuotaTracker, PluginTitleBarButtonQuotaTracker, ReplyMove,
+    RestRequest,
     ScrollPolicy, SlotCommitBatch,
     Snowflake, StyleProps, TemplateDef, UiEvent, UiNode, UiOp,
     normalize_and_validate_plugin_svg_path, validate_plugin_svg_bytes,
@@ -226,6 +227,7 @@ struct PluginHostState {
     plugin_ref_slot: Weak<Mutex<Option<JsPluginRef>>>,
     svg_quotas: Arc<Mutex<PluginSvgQuotaTracker>>,
     title_bar_quotas: Arc<Mutex<PluginTitleBarButtonQuotaTracker>>,
+    decorator_quotas: Arc<Mutex<PluginDecoratorQuotaTracker>>,
     expression_menu_handler: Mutex<Option<sunrise_abi::HandlerId>>,
 }
 
@@ -245,6 +247,7 @@ impl PluginHostState {
         plugin_ref_slot: Weak<Mutex<Option<JsPluginRef>>>,
         svg_quotas: Arc<Mutex<PluginSvgQuotaTracker>>,
         title_bar_quotas: Arc<Mutex<PluginTitleBarButtonQuotaTracker>>,
+        decorator_quotas: Arc<Mutex<PluginDecoratorQuotaTracker>>,
     ) -> Self {
         Self {
             plugin_id,
@@ -267,6 +270,7 @@ impl PluginHostState {
             plugin_ref_slot,
             svg_quotas,
             title_bar_quotas,
+            decorator_quotas,
             expression_menu_handler: Mutex::new(None),
         }
     }
@@ -416,6 +420,7 @@ impl PluginHostState {
             self.bridge.register_keybind(kb)?;
         }
         if mutations.clear_gui {
+            self.decorator_quotas.lock().clear_active(&self.plugin_id);
             let _ = self.bridge.clear_plugin_gui_mutations(&self.plugin_id);
             let _ = self.bridge.clear_plugin_chatbar_buttons(&self.plugin_id);
             self.title_bar_quotas.lock().clear_active(&self.plugin_id);
@@ -430,7 +435,9 @@ impl PluginHostState {
         for rule in mutations.gui_rules {
             self.bridge.upsert_gui_mutation(rule)?;
         }
-        mutations.decorators.commit(&*self.bridge, &self.plugin_id)?;
+        mutations
+            .decorators
+            .commit(&*self.bridge, &self.plugin_id, &self.decorator_quotas)?;
         if let Some(item) = mutations.expression_menu_item {
             self.bridge.show_expression_menu_item(item)?;
         }
@@ -496,6 +503,7 @@ impl PluginHostState {
     fn cleanup_bridge_registrations(&self) {
         self.slots.unmount_plugin(&self.plugin_id);
         let _ = self.bridge.unmount_plugin_slots(&self.plugin_id);
+        self.decorator_quotas.lock().clear_active(&self.plugin_id);
         let _ = self.bridge.clear_plugin_gui_mutations(&self.plugin_id);
         self.svg_quotas.lock().clear_active_paths(&self.plugin_id);
         let _ = self.bridge.unregister_plugin_svg_assets(&self.plugin_id);
@@ -721,6 +729,7 @@ pub struct JsHost {
     messages_out_of_reach: Arc<AtomicBool>,
     svg_quotas: Arc<Mutex<PluginSvgQuotaTracker>>,
     title_bar_quotas: Arc<Mutex<PluginTitleBarButtonQuotaTracker>>,
+    decorator_quotas: Arc<Mutex<PluginDecoratorQuotaTracker>>,
 }
 
 fn opt_null_string(val: rquickjs::function::Opt<Value<'_>>) -> rquickjs::Result<Option<String>> {
@@ -885,6 +894,7 @@ impl JsHost {
             messages_out_of_reach: Arc::default(),
             svg_quotas: Arc::new(Mutex::new(PluginSvgQuotaTracker::new())),
             title_bar_quotas: Arc::new(Mutex::new(PluginTitleBarButtonQuotaTracker::new())),
+            decorator_quotas: Arc::new(Mutex::new(PluginDecoratorQuotaTracker::new())),
         })
     }
 
@@ -1244,6 +1254,7 @@ impl JsHost {
             Arc::downgrade(&plugin_ref_slot),
             self.svg_quotas.clone(),
             self.title_bar_quotas.clone(),
+            self.decorator_quotas.clone(),
         ));
         let timeout_ms = self.config.load_timeout_ms;
 
@@ -3554,6 +3565,7 @@ fn build_gui_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result<
                 st.pending.lock().clear_gui = true;
                 Ok(())
             } else {
+                st.decorator_quotas.lock().clear_active(&st.plugin_id);
                 let _ = st.bridge.clear_plugin_gui_mutations(&st.plugin_id);
                 let _ = st.bridge.clear_plugin_chatbar_buttons(&st.plugin_id);
                 st.title_bar_quotas.lock().clear_active(&st.plugin_id);

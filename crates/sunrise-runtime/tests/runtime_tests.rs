@@ -7080,3 +7080,170 @@ fn js_store_targeted_and_batch_bindings_enforce_permissions_and_caps() {
     );
 }
 
+#[test]
+fn decorator_quotas_reject_excess_staged_and_live_registrations() {
+    let (runtime, bridge, _frames) = make_runtime();
+
+    // Staged flood: 64 decorators in start() must be rejected above MAX_DECORATORS_PER_PLUGIN (16).
+    let staged_flood = r#"globalThis.__sunrise_register({
+        start(ctx) {
+            for (let i = 1; i <= 64; i++) {
+                ctx.gui.addDecorator("msg-", i);
+            }
+        }
+    });"#;
+    let err = runtime
+        .load_js_plugin(
+            manifest("decorator-staged-flood", true, PluginPermission::UI_SLOTS),
+            staged_flood,
+            "index.js",
+        )
+        .expect_err("64 staged decorators must fail with quota exceeded");
+    assert!(
+        err.to_string().contains("quota exceeded"),
+        "expected quota exceeded error, got: {err}"
+    );
+    assert!(
+        bridge.decorator_calls.lock().is_empty(),
+        "failed staging must not commit any decorators"
+    );
+
+    // Live flood: load within limit (16), then try registering 64 more in an event handler.
+    let live_flood = r#"globalThis.__sunrise_register({
+        start(ctx) {
+            for (let i = 1; i <= 16; i++) {
+                ctx.gui.addDecorator("msg-", i);
+            }
+            ctx.slots.onEvent(9000, () => {
+                for (let i = 1001; i <= 1064; i++) {
+                    ctx.gui.addDecorator("live-", i);
+                }
+            });
+        }
+    });"#;
+    runtime
+        .load_js_plugin(
+            manifest("decorator-live-flood", true, PluginPermission::UI_SLOTS),
+            live_flood,
+            "index.js",
+        )
+        .expect("16 staged decorators should succeed");
+    assert_eq!(bridge.decorator_calls.lock().len(), 16);
+
+    let err = runtime
+        .dispatch_ui_event("decorator-live-flood", 9000, UiEvent::Click)
+        .expect_err("live registrations above 16 must fail with quota exceeded");
+    assert!(
+        err.to_string().contains("quota exceeded"),
+        "expected quota exceeded error on live flood, got: {err}"
+    );
+    assert_eq!(
+        bridge.decorator_calls.lock().len(),
+        16,
+        "live overflow must not forward extra add_decorator calls to bridge"
+    );
+}
+
+#[test]
+fn decorator_quotas_allow_replacement_removal_and_reload_and_bound_batches() {
+    let (runtime, bridge, _frames) = make_runtime();
+
+    let script = r#"globalThis.__sunrise_register({
+        start(ctx) {
+            for (let i = 1; i <= 16; i++) {
+                ctx.gui.addDecorator("msg-", i);
+            }
+            // Replacing an existing staged handler_id must succeed and deduplicate.
+            ctx.gui.addDecorator("msg-updated-", 1);
+
+            // Event 100: live replace + remove + reuse freed slot.
+            ctx.slots.onEvent(100, () => {
+                ctx.gui.addDecorator("msg-live-updated-", 1);
+                ctx.gui.removeDecorator(1);
+                ctx.gui.addDecorator("msg-reused-", 17);
+            });
+
+            // Event 101: oversized setDecorations batch (> 1024) must fail.
+            ctx.slots.onEvent(101, () => {
+                const batch = [];
+                for (let i = 0; i < 1025; i++) {
+                    batch.push({ id: String(100000000000000000 + i) });
+                }
+                ctx.gui.setDecorations(2, JSON.stringify(batch));
+            });
+
+            // Event 102: oversized refreshDecorations batch (> 1024) must fail.
+            ctx.slots.onEvent(102, () => {
+                const ids = [];
+                for (let i = 0; i < 1025; i++) {
+                    ids.push(String(100000000000000000 + i));
+                }
+                ctx.gui.refreshDecorations(2, JSON.stringify(ids));
+            });
+        }
+    });"#;
+
+    runtime
+        .load_js_plugin(
+            manifest("decorator-lifecycle", true, PluginPermission::UI_SLOTS),
+            script,
+            "index.js",
+        )
+        .expect("16 decorators + in-place staged replacement should succeed");
+    // Staged replacement deduplicated handler_id 1, so exactly 16 add calls were committed.
+    assert_eq!(bridge.decorator_calls.lock().len(), 16);
+
+    // Live replacement + removal + reusing freed slot must succeed.
+    runtime
+        .dispatch_ui_event("decorator-lifecycle", 100, UiEvent::Click)
+        .expect("live replace, remove, and reuse of freed slot should succeed");
+
+    // Oversized setDecorations batch must be rejected.
+    let err = runtime
+        .dispatch_ui_event("decorator-lifecycle", 101, UiEvent::Click)
+        .expect_err("1025 setDecorations items must be rejected");
+    assert!(
+        err.to_string().contains("invalid argument") || err.to_string().contains("maximum of 1024"),
+        "expected invalid argument for oversized setDecorations, got: {err}"
+    );
+
+    // Oversized refreshDecorations batch must be rejected.
+    let err = runtime
+        .dispatch_ui_event("decorator-lifecycle", 102, UiEvent::Click)
+        .expect_err("1025 refreshDecorations IDs must be rejected");
+    assert!(
+        err.to_string().contains("invalid argument") || err.to_string().contains("maximum of 1024"),
+        "expected invalid argument for oversized refreshDecorations, got: {err}"
+    );
+
+    // Hot-reloading with 16 brand-new handler IDs must succeed because unload clears active slots.
+    let reload_script = r#"globalThis.__sunrise_register({
+        start(ctx) {
+            for (let i = 201; i <= 216; i++) {
+                ctx.gui.addDecorator("reloaded-", i);
+            }
+        }
+    });"#;
+    runtime
+        .reload_js_plugin("decorator-lifecycle", reload_script, "index.js")
+        .expect("hot-reload should clear prior decorator quota slots");
+
+    // Unloading and re-loading with another 16 handler IDs must also succeed.
+    runtime.unload_plugin("decorator-lifecycle").expect("unload should succeed");
+    let reload_after_unload = r#"globalThis.__sunrise_register({
+        start(ctx) {
+            for (let i = 301; i <= 316; i++) {
+                ctx.gui.addDecorator("after-unload-", i);
+            }
+        }
+    });"#;
+    runtime
+        .load_js_plugin(
+            manifest("decorator-lifecycle", true, PluginPermission::UI_SLOTS),
+            reload_after_unload,
+            "index.js",
+        )
+        .expect("re-loading after unload should succeed with fresh quota");
+}
+
+

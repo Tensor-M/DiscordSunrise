@@ -9,7 +9,8 @@ use parking_lot::Mutex;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use sunrise_abi::{
-    Decoration, DecorationPlace, DecoratorSpec, HandlerId, NodeId, Snowflake, UiEvent, UiNode,
+    BridgeError, Decoration, DecorationPlace, DecoratorSpec, HandlerId, MAX_DECORATIONS_PER_BATCH,
+    MAX_GLOBAL_DECORATORS, NodeId, PluginDecoratorQuotaTracker, Snowflake, UiEvent, UiNode,
     VisualStylePatch, WidgetType,
 };
 
@@ -42,6 +43,7 @@ const MAX_VIEWS_PER_ENTRY: usize = 4;
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(5);
 const MIN_ID_DIGITS: usize = 15;
 const MAX_SHARED_TREES: usize = 1024;
+const MAX_PENDING_CHANGES: usize = 1024;
 
 pub(crate) struct HostTree {
     plugin_id: Arc<str>,
@@ -201,6 +203,186 @@ struct TreePool(FxHashMap<String, Weak<HostTree>>);
 type OwnUser = Box<dyn Fn() -> Option<Snowflake> + Send + Sync>;
 
 #[derive(Default)]
+struct PendingChanges {
+    changes: Vec<Change>,
+    quotas: PluginDecoratorQuotaTracker,
+}
+
+impl PendingChanges {
+    fn is_same_decorator(change: &Change, plugin_id: &str, handler_id: HandlerId) -> bool {
+        match change {
+            Change::Add(spec) => spec.plugin_id == plugin_id && spec.handler_id == handler_id,
+            Change::Drawn {
+                plugin_id: p,
+                handler_id: h,
+                ..
+            }
+            | Change::Refresh {
+                plugin_id: p,
+                handler_id: h,
+                ..
+            }
+            | Change::Remove {
+                plugin_id: p,
+                handler_id: h,
+            } => p == plugin_id && *h == handler_id,
+            Change::RemovePlugin(_) => false,
+        }
+    }
+
+    fn is_same_plugin(change: &Change, plugin_id: &str) -> bool {
+        match change {
+            Change::Add(spec) => spec.plugin_id == plugin_id,
+            Change::Drawn { plugin_id: p, .. }
+            | Change::Refresh { plugin_id: p, .. }
+            | Change::Remove { plugin_id: p, .. }
+            | Change::RemovePlugin(p) => p == plugin_id,
+        }
+    }
+
+    fn push_add(&mut self, decorator: DecoratorSpec) -> Result<(), BridgeError> {
+        self.quotas
+            .check_can_add_with_global_cap(&decorator, MAX_GLOBAL_DECORATORS)?;
+        let plugin_id = decorator.plugin_id.clone();
+        let handler_id = decorator.handler_id;
+        let remaining = self
+            .changes
+            .iter()
+            .filter(|c| !Self::is_same_decorator(c, &plugin_id, handler_id))
+            .count();
+        if remaining >= MAX_PENDING_CHANGES {
+            return Err(BridgeError::QuotaExceeded(format!(
+                "pending decorator change queue reached maximum of {MAX_PENDING_CHANGES} entries"
+            )));
+        }
+        self.changes
+            .retain(|c| !Self::is_same_decorator(c, &plugin_id, handler_id));
+        self.quotas.record_added(&plugin_id, handler_id);
+        self.changes.push(Change::Add(decorator));
+        Ok(())
+    }
+
+    fn push_drawn(
+        &mut self,
+        plugin_id: String,
+        handler_id: HandlerId,
+        mut drawn: Vec<(Snowflake, Look)>,
+    ) {
+        for change in self.changes.iter_mut().rev() {
+            match change {
+                Change::RemovePlugin(p) if *p == plugin_id => break,
+                Change::Add(spec)
+                    if spec.plugin_id == plugin_id && spec.handler_id == handler_id =>
+                {
+                    break;
+                }
+                Change::Remove {
+                    plugin_id: p,
+                    handler_id: h,
+                } if *p == plugin_id && *h == handler_id => break,
+                Change::Drawn {
+                    plugin_id: p,
+                    handler_id: h,
+                    drawn: existing,
+                } if *p == plugin_id && *h == handler_id => {
+                    for (id, look) in drawn {
+                        if let Some((_, prev_look)) =
+                            existing.iter_mut().find(|(prev_id, _)| *prev_id == id)
+                        {
+                            *prev_look = look;
+                        } else if existing.len() < MAX_DECORATIONS_PER_BATCH {
+                            existing.push((id, look));
+                        }
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if self.changes.len() >= MAX_PENDING_CHANGES {
+            return;
+        }
+        drawn.truncate(MAX_DECORATIONS_PER_BATCH);
+        self.changes.push(Change::Drawn {
+            plugin_id,
+            handler_id,
+            drawn,
+        });
+    }
+
+    fn push_refresh(
+        &mut self,
+        plugin_id: String,
+        handler_id: HandlerId,
+        ids: Option<Vec<Snowflake>>,
+    ) {
+        for change in self.changes.iter_mut().rev() {
+            match change {
+                Change::RemovePlugin(p) if *p == plugin_id => break,
+                Change::Add(spec)
+                    if spec.plugin_id == plugin_id && spec.handler_id == handler_id =>
+                {
+                    break;
+                }
+                Change::Remove {
+                    plugin_id: p,
+                    handler_id: h,
+                } if *p == plugin_id && *h == handler_id => break,
+                Change::Refresh {
+                    plugin_id: p,
+                    handler_id: h,
+                    ids: existing,
+                } if *p == plugin_id && *h == handler_id => {
+                    match (existing, ids) {
+                        (existing, None) => *existing = None,
+                        (None, Some(_)) => {}
+                        (Some(existing_ids), Some(new_ids)) => {
+                            for id in new_ids {
+                                if !existing_ids.contains(&id)
+                                    && existing_ids.len() < MAX_DECORATIONS_PER_BATCH
+                                {
+                                    existing_ids.push(id);
+                                }
+                            }
+                        }
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if self.changes.len() >= MAX_PENDING_CHANGES {
+            return;
+        }
+        let ids = ids.map(|mut ids| {
+            ids.truncate(MAX_DECORATIONS_PER_BATCH);
+            ids
+        });
+        self.changes.push(Change::Refresh {
+            plugin_id,
+            handler_id,
+            ids,
+        });
+    }
+
+    fn push_remove(&mut self, plugin_id: String, handler_id: HandlerId) {
+        self.quotas.record_removed(&plugin_id, handler_id);
+        self.changes
+            .retain(|c| !Self::is_same_decorator(c, &plugin_id, handler_id));
+        self.changes.push(Change::Remove {
+            plugin_id,
+            handler_id,
+        });
+    }
+
+    fn push_remove_plugin(&mut self, plugin_id: String) {
+        self.quotas.clear_active(&plugin_id);
+        self.changes.retain(|c| !Self::is_same_plugin(c, &plugin_id));
+        self.changes.push(Change::RemovePlugin(plugin_id));
+    }
+}
+
+#[derive(Default)]
 pub struct Decorations {
     is_active: AtomicBool,
     wants_dots: AtomicBool,
@@ -208,7 +390,7 @@ pub struct Decorations {
     filter: NameFilter,
     has_changes: AtomicBool,
     is_flush_posted: AtomicBool,
-    changes: Mutex<Vec<Change>>,
+    pending: Mutex<PendingChanges>,
     state: Mutex<State>,
     trees: Mutex<TreePool>,
     drawn: AtomicU64,
@@ -266,20 +448,29 @@ impl Decorations {
         decorators.collect()
     }
 
-    pub fn add(&self, decorator: DecoratorSpec) {
-        self.filter.add(&decorator.prefix, false);
-        self.is_active.store(true, Ordering::Release);
-        if decorator.prefix == DOT_PREFIX {
-            self.wants_dots.store(true, Ordering::Release);
+    pub fn add(&self, decorator: DecoratorSpec) -> Result<(), BridgeError> {
+        let prefix = decorator.prefix.clone();
+        let is_dots = prefix == DOT_PREFIX;
+        {
+            let mut pending = self.pending.lock();
+            pending.push_add(decorator)?;
+            self.filter.add(&prefix, false);
+            self.is_active.store(true, Ordering::Release);
+            if is_dots {
+                self.wants_dots.store(true, Ordering::Release);
+            }
+            self.has_changes.store(true, Ordering::Release);
         }
-        self.change(Change::Add(decorator));
+        self.post_flush();
         invalidate_phoenix_window();
+        Ok(())
     }
 
     pub fn set_drawn(&self, plugin_id: &str, handler_id: HandlerId, drawn: Vec<Decoration>) {
         let owner: Arc<str> = plugin_id.into();
         let drawn = drawn
             .into_iter()
+            .take(MAX_DECORATIONS_PER_BATCH)
             .map(|decoration| {
                 let tree = decoration.root.map(|root| {
                     self.trees.lock().share(owner.clone(), root, decoration.nodes)
@@ -288,38 +479,48 @@ impl Decorations {
                 (decoration.id, Look { tree, style })
             })
             .collect();
-        self.change(Change::Drawn {
-            plugin_id: plugin_id.to_owned(),
-            handler_id,
-            drawn,
-        });
+        {
+            let mut pending = self.pending.lock();
+            pending.push_drawn(plugin_id.to_owned(), handler_id, drawn);
+            self.has_changes.store(true, Ordering::Release);
+        }
+        self.post_flush();
     }
 
     pub fn refresh(&self, plugin_id: &str, handler_id: HandlerId, ids: Option<Vec<Snowflake>>) {
-        self.change(Change::Refresh {
-            plugin_id: plugin_id.to_owned(),
-            handler_id,
-            ids,
-        });
+        {
+            let mut pending = self.pending.lock();
+            pending.push_refresh(plugin_id.to_owned(), handler_id, ids);
+            self.has_changes.store(true, Ordering::Release);
+        }
+        self.post_flush();
     }
 
     pub fn remove(&self, plugin_id: &str, handler_id: HandlerId) {
-        self.change(Change::Remove {
-            plugin_id: plugin_id.to_owned(),
-            handler_id,
-        });
+        {
+            let mut pending = self.pending.lock();
+            pending.push_remove(plugin_id.to_owned(), handler_id);
+            self.has_changes.store(true, Ordering::Release);
+        }
+        self.post_flush();
     }
 
     pub fn remove_plugin(&self, plugin_id: &str) {
-        if self.is_active() {
-            self.change(Change::RemovePlugin(plugin_id.to_owned()));
+        let should_flush = {
+            let mut pending = self.pending.lock();
+            let had_tracked = pending.quotas.active_count(plugin_id) > 0;
+            if self.is_active() || had_tracked {
+                pending.push_remove_plugin(plugin_id.to_owned());
+                self.has_changes.store(true, Ordering::Release);
+                true
+            } else {
+                pending.quotas.clear_active(plugin_id);
+                false
+            }
+        };
+        if should_flush {
+            self.post_flush();
         }
-    }
-
-    fn change(&self, change: Change) {
-        self.changes.lock().push(change);
-        self.has_changes.store(true, Ordering::Release);
-        self.post_flush();
     }
 
     fn post_flush(&self) {
@@ -356,13 +557,14 @@ impl Decorations {
         if !self.has_changes.load(Ordering::Acquire) {
             return;
         }
-        let Some(mut changes) = self.changes.try_lock() else {
+        let Some(mut pending) = self.pending.try_lock() else {
             return;
         };
         let changes = {
             self.has_changes.store(false, Ordering::Release);
-            std::mem::take(&mut *changes)
+            std::mem::take(&mut pending.changes)
         };
+        drop(pending);
         for change in changes {
             state.apply(change);
         }
@@ -846,12 +1048,14 @@ mod tests {
     #[test]
     fn non_matching_plan_div_skips_state_lock_and_leaves_has_changes_true() {
         let decorations = Decorations::default();
-        decorations.add(DecoratorSpec {
-            plugin_id: "test".to_owned(),
-            handler_id: 1,
-            prefix: "message-username-".to_owned(),
-            place: DecorationPlace::End,
-        });
+        decorations
+            .add(DecoratorSpec {
+                plugin_id: "test".to_owned(),
+                handler_id: 1,
+                prefix: "message-username-".to_owned(),
+                place: DecorationPlace::End,
+            })
+            .unwrap();
 
         let non_matching = "unrelated-sidebar-item";
         assert!(
@@ -894,12 +1098,14 @@ mod tests {
     #[test]
     fn short_prefix_decorator_falls_back_safely_in_plan_div() {
         let decorations = Decorations::default();
-        decorations.add(DecoratorSpec {
-            plugin_id: "test".to_owned(),
-            handler_id: 2,
-            prefix: "dm-".to_owned(),
-            place: DecorationPlace::End,
-        });
+        decorations
+            .add(DecoratorSpec {
+                plugin_id: "test".to_owned(),
+                handler_id: 2,
+                prefix: "dm-".to_owned(),
+                place: DecorationPlace::End,
+            })
+            .unwrap();
 
         assert!(decorations.filter().may_have(b"dm-123456789012345"));
         assert!(decorations.filter().may_have(b"unrelated-sidebar-item"));
@@ -927,5 +1133,103 @@ mod tests {
                 .plan_div("unrelated-sidebar-item", 0x3002, std::ptr::null_mut())
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn enforces_per_plugin_global_quotas_and_coalesces_pending_changes() {
+        use sunrise_abi::MAX_DECORATORS_PER_PLUGIN;
+
+        let decorations = Decorations::default();
+
+        // Register MAX_DECORATORS_PER_PLUGIN distinct decorators for plugin-a.
+        for i in 1..=(MAX_DECORATORS_PER_PLUGIN as HandlerId) {
+            decorations
+                .add(DecoratorSpec {
+                    plugin_id: "plugin-a".to_owned(),
+                    handler_id: i,
+                    prefix: format!("msg-{i}-"),
+                    place: DecorationPlace::End,
+                })
+                .unwrap();
+        }
+
+        // Updating an existing handler_id must succeed and coalesce pending Change::Add entries.
+        for _ in 0..32 {
+            decorations
+                .add(DecoratorSpec {
+                    plugin_id: "plugin-a".to_owned(),
+                    handler_id: 1,
+                    prefix: "msg-1-updated-".to_owned(),
+                    place: DecorationPlace::End,
+                })
+                .unwrap();
+        }
+        assert_eq!(decorations.pending.lock().changes.len(), MAX_DECORATORS_PER_PLUGIN);
+
+        // Registering a 17th distinct handler_id for plugin-a must fail with QuotaExceeded.
+        let err = decorations
+            .add(DecoratorSpec {
+                plugin_id: "plugin-a".to_owned(),
+                handler_id: 999,
+                prefix: "msg-overflow-".to_owned(),
+                place: DecorationPlace::End,
+            })
+            .expect_err("17th decorator should fail");
+        assert!(matches!(err, BridgeError::QuotaExceeded(_)));
+
+        // Removing a decorator frees its slot.
+        decorations.remove("plugin-a", 1);
+        decorations
+            .add(DecoratorSpec {
+                plugin_id: "plugin-a".to_owned(),
+                handler_id: 999,
+                prefix: "msg-999-".to_owned(),
+                place: DecorationPlace::End,
+            })
+            .unwrap();
+
+        // Rapid set_drawn and refresh calls coalesce per (plugin_id, handler_id).
+        decorations.flush();
+        for n in 0..64u64 {
+            decorations.set_drawn(
+                "plugin-a",
+                999,
+                vec![Decoration {
+                    id: 100_000_000_000_000_000 + n,
+                    style: Some(sunrise_abi::StyleProps::default()),
+                    ..Default::default()
+                }],
+            );
+            decorations.refresh("plugin-a", 999, Some(vec![100_000_000_000_000_000 + n]));
+        }
+        assert_eq!(decorations.pending.lock().changes.len(), 2);
+
+        // remove_plugin clears all active slots for plugin-a.
+        decorations.remove_plugin("plugin-a");
+        assert_eq!(decorations.pending.lock().quotas.active_count("plugin-a"), 0);
+
+        // Global cap (MAX_GLOBAL_DECORATORS = 256) rejects excess across plugins.
+        let plugins_needed = MAX_GLOBAL_DECORATORS / MAX_DECORATORS_PER_PLUGIN;
+        for p in 0..plugins_needed {
+            for h in 1..=(MAX_DECORATORS_PER_PLUGIN as HandlerId) {
+                decorations
+                    .add(DecoratorSpec {
+                        plugin_id: format!("plug-{p}"),
+                        handler_id: h,
+                        prefix: format!("p{p}-h{h}-"),
+                        place: DecorationPlace::End,
+                    })
+                    .unwrap();
+            }
+        }
+        let global_err = decorations
+            .add(DecoratorSpec {
+                plugin_id: "plug-overflow".to_owned(),
+                handler_id: 1,
+                prefix: "overflow-".to_owned(),
+                place: DecorationPlace::End,
+            })
+            .expect_err("257th global decorator should fail");
+        assert!(matches!(global_err, BridgeError::QuotaExceeded(_)));
     }
 }
