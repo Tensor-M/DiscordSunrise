@@ -217,6 +217,42 @@ const TELL_REMOVED_TIMEOUT: Duration = Duration::from_millis(100);
 const EXIT_FLUSH_TIMEOUT: Duration = Duration::from_millis(1500);
 const LAUNCHER_SAVES_WITHIN: Duration = Duration::from_millis(EARLY_CRASH_WINDOW_MS + 1000);
 
+struct UpdateCandidatesGuard<'a> {
+    session: &'a SunriseCoreSession,
+    candidates: Vec<(String, String, u64)>,
+    next_idx: AtomicUsize,
+}
+
+impl<'a> UpdateCandidatesGuard<'a> {
+    fn new(session: &'a SunriseCoreSession) -> Self {
+        Self {
+            session,
+            candidates: Vec::new(),
+            next_idx: AtomicUsize::new(0),
+        }
+    }
+
+    fn push(&mut self, plugin_id: String, version: String, request: u64) {
+        self.candidates.push((plugin_id, version, request));
+    }
+
+    fn claim_next(&self) -> Option<&(String, String, u64)> {
+        let idx = self.next_idx.fetch_add(1, Ordering::AcqRel);
+        self.candidates.get(idx)
+    }
+}
+
+impl Drop for UpdateCandidatesGuard<'_> {
+    fn drop(&mut self) {
+        let start = self.next_idx.load(Ordering::Acquire);
+        if let Some(remaining) = self.candidates.get(start..) {
+            for (plugin_id, _, request) in remaining {
+                self.session.cancel_marketplace_install(plugin_id, *request);
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct CatalogRefreshState {
     checked_at: Option<Instant>,
@@ -588,6 +624,10 @@ impl SunriseCoreSession {
 
     /// Runs on each start, so also after an update of Sunrise.
     pub fn update_plugins(&self) {
+        self.update_plugins_with_spawn_gate(|_| Ok(()));
+    }
+
+    fn update_plugins_with_spawn_gate(&self, mut allow_spawn: impl FnMut(usize) -> std::io::Result<()>) {
         if !self.updates_plugins() {
             return;
         }
@@ -607,7 +647,7 @@ impl SunriseCoreSession {
             .map(|entry| (entry.id.as_str(), entry))
             .collect();
 
-        let mut candidates = Vec::new();
+        let mut guard = UpdateCandidatesGuard::new(self);
         for installed in self.marketplace.list_installed().unwrap_or_default() {
             let Some(entry) = catalog_by_id
                 .get(installed.id.as_str())
@@ -621,30 +661,43 @@ impl SunriseCoreSession {
                 continue;
             }
             let request = self.begin_marketplace_install(&entry.id, &[]);
-            candidates.push((entry.id.clone(), entry.version.clone(), request));
+            guard.push(entry.id.clone(), entry.version.clone(), request);
         }
 
-        if candidates.is_empty() {
+        if guard.candidates.is_empty() {
             return;
         }
 
-        let worker_count = candidates.len().min(PLUGIN_UPDATE_CONCURRENCY);
-        let next_idx = AtomicUsize::new(0);
+        let drain_work = || {
+            while let Some((plugin_id, version, request)) = guard.claim_next() {
+                self.fetch_update_candidate(plugin_id, version, *request);
+            }
+        };
 
+        let worker_count = guard.candidates.len().min(PLUGIN_UPDATE_CONCURRENCY);
         if worker_count == 1 {
-            let (plugin_id, version, request) = &candidates[0];
-            self.fetch_update_candidate(plugin_id, version, *request);
+            drain_work();
         } else {
+            let helper_count = worker_count - 1;
             std::thread::scope(|scope| {
-                for _ in 0..worker_count {
-                    scope.spawn(|| loop {
-                        let idx = next_idx.fetch_add(1, Ordering::Relaxed);
-                        let Some((plugin_id, version, request)) = candidates.get(idx) else {
-                            break;
-                        };
-                        self.fetch_update_candidate(plugin_id, version, *request);
+                for helper_idx in 0..helper_count {
+                    let spawn_result = allow_spawn(helper_idx).and_then(|()| {
+                        std::thread::Builder::new()
+                            .name(format!("sunrise-plugin-update-{}", helper_idx + 1))
+                            .spawn_scoped(scope, drain_work)
+                            .map(|_| ())
                     });
+                    if let Err(err) = spawn_result {
+                        tracing::warn!(
+                            error = %err,
+                            spawned_helpers = helper_idx,
+                            requested_helpers = helper_count,
+                            "failed to spawn plugin update worker thread; continuing with available workers"
+                        );
+                        break;
+                    }
                 }
+                drain_work();
             });
         }
     }
@@ -3902,5 +3955,192 @@ mod tests {
         let installed = session.marketplace.list_installed().unwrap();
         let kept = installed.iter().find(|r| r.id == "keep-me").unwrap();
         assert_eq!(kept.version, "2.0.0");
+    }
+
+    #[test]
+    fn update_plugins_falls_back_to_calling_thread_when_helper_spawn_fails() {
+        let server = MockRegistryServer::start();
+        let ids = ["fallback-1", "fallback-2", "fallback-3", "fallback-4"];
+        let v1_bundle = b"export default { v: 1 };";
+        let v2_bundle = b"export default { v: 2 };";
+
+        let publish = |version: &str, bundle: &[u8]| {
+            let entries: Vec<MarketplaceEntry> = ids
+                .iter()
+                .map(|id| {
+                    make_test_entry(
+                        id,
+                        version,
+                        bundle,
+                        vec!["UI_SLOTS".to_owned()],
+                        &format!("packages/{id}.js"),
+                    )
+                })
+                .collect();
+            let files: Vec<(String, &[u8])> = ids
+                .iter()
+                .map(|id| (format!("/packages/{id}.js"), bundle))
+                .collect();
+            let file_refs: Vec<(&str, &[u8])> =
+                files.iter().map(|(p, b)| (p.as_str(), *b)).collect();
+            server.set_catalog(entries, &file_refs);
+        };
+
+        publish("1.0.0", v1_bundle);
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = SunriseSessionConfig::headless(tmp.path());
+        config.registry_url = Some(server.registry_url());
+        let session = SunriseCoreSession::new(config).unwrap();
+        session.refresh_marketplace().unwrap();
+        for id in ids {
+            session.install_marketplace_plugin(id).unwrap();
+        }
+
+        publish("2.0.0", v2_bundle);
+        session.refresh_marketplace().unwrap();
+
+        let worker = UiWorker::start(Arc::downgrade(&session)).unwrap();
+        let _ = session.ui_worker.set(worker);
+
+        let mut attempts = 0usize;
+        session.update_plugins_with_spawn_gate(|_| {
+            attempts += 1;
+            Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "simulated OS thread creation failure",
+            ))
+        });
+        assert_eq!(attempts, 1, "should stop spawning helpers after first failure");
+        assert!(session.wait_for_ui_jobs(Duration::from_secs(10)));
+
+        let installed = session.marketplace.list_installed().unwrap();
+        for id in ids {
+            let rec = installed.iter().find(|r| r.id == id).unwrap();
+            assert_eq!(rec.version, "2.0.0");
+            assert!(
+                !session.has_pending_marketplace_install(id),
+                "fallback update must not leave dangling wanted_installs entry for {id}"
+            );
+        }
+    }
+
+    #[test]
+    fn update_plugins_continues_with_partial_helper_spawn_failure() {
+        let server = MockRegistryServer::start();
+        let ids = ["partial-1", "partial-2", "partial-3", "partial-4"];
+        let v1_bundle = b"export default { v: 1 };";
+        let v2_bundle = b"export default { v: 2 };";
+
+        let publish = |version: &str, bundle: &[u8]| {
+            let entries: Vec<MarketplaceEntry> = ids
+                .iter()
+                .map(|id| {
+                    make_test_entry(
+                        id,
+                        version,
+                        bundle,
+                        vec!["UI_SLOTS".to_owned()],
+                        &format!("packages/{id}.js"),
+                    )
+                })
+                .collect();
+            let files: Vec<(String, &[u8])> = ids
+                .iter()
+                .map(|id| (format!("/packages/{id}.js"), bundle))
+                .collect();
+            let file_refs: Vec<(&str, &[u8])> =
+                files.iter().map(|(p, b)| (p.as_str(), *b)).collect();
+            server.set_catalog(entries, &file_refs);
+        };
+
+        publish("1.0.0", v1_bundle);
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = SunriseSessionConfig::headless(tmp.path());
+        config.registry_url = Some(server.registry_url());
+        let session = SunriseCoreSession::new(config).unwrap();
+        session.refresh_marketplace().unwrap();
+        for id in ids {
+            session.install_marketplace_plugin(id).unwrap();
+        }
+
+        publish("2.0.0", v2_bundle);
+        session.refresh_marketplace().unwrap();
+
+        let worker = UiWorker::start(Arc::downgrade(&session)).unwrap();
+        let _ = session.ui_worker.set(worker);
+
+        let mut attempts = 0usize;
+        session.update_plugins_with_spawn_gate(|helper_idx| {
+            attempts += 1;
+            if helper_idx == 0 {
+                Ok(())
+            } else {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "simulated OS thread limit",
+                ))
+            }
+        });
+        assert_eq!(attempts, 2, "should stop spawning after the second helper fails");
+        assert!(session.wait_for_ui_jobs(Duration::from_secs(10)));
+
+        let installed = session.marketplace.list_installed().unwrap();
+        for id in ids {
+            let rec = installed.iter().find(|r| r.id == id).unwrap();
+            assert_eq!(rec.version, "2.0.0");
+            assert!(
+                !session.has_pending_marketplace_install(id),
+                "partial helper update must not leave dangling wanted_installs entry for {id}"
+            );
+        }
+    }
+
+    #[test]
+    fn update_candidates_guard_cancels_unclaimed_entries_on_unwind() {
+        let tmp = tempfile::tempdir().unwrap();
+        let session =
+            SunriseCoreSession::new(SunriseSessionConfig::headless(tmp.path())).unwrap();
+
+        let claimed_req = session.begin_marketplace_install("claimed-plugin", &[]);
+        let unclaimed_req = session.begin_marketplace_install("unclaimed-plugin", &[]);
+        let superseded_req = session.begin_marketplace_install("superseded-plugin", &[]);
+
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let mut guard = UpdateCandidatesGuard::new(&session);
+            guard.push("claimed-plugin".to_owned(), "2.0.0".to_owned(), claimed_req);
+            guard.push(
+                "unclaimed-plugin".to_owned(),
+                "2.0.0".to_owned(),
+                unclaimed_req,
+            );
+            guard.push(
+                "superseded-plugin".to_owned(),
+                "2.0.0".to_owned(),
+                superseded_req,
+            );
+
+            // Claim the first candidate, leaving the rest unclaimed.
+            let first = guard.claim_next().expect("first candidate");
+            assert_eq!(first.0, "claimed-plugin");
+
+            // Simulate a user starting a newer manual install for `superseded-plugin`.
+            let _manual_req = session.begin_marketplace_install("superseded-plugin", &[]);
+
+            panic!("simulated unwind during update_plugins");
+        }));
+
+        assert!(result.is_err());
+        assert!(
+            session.has_pending_marketplace_install("claimed-plugin"),
+            "guard must not cancel already-claimed candidates"
+        );
+        assert!(
+            !session.has_pending_marketplace_install("unclaimed-plugin"),
+            "guard must cancel unclaimed candidates on unwind"
+        );
+        assert!(
+            session.has_pending_marketplace_install("superseded-plugin"),
+            "guard must preserve newer user install requests with a newer token"
+        );
     }
 }
