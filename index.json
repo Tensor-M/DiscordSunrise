@@ -128,7 +128,7 @@
     {
       "id": "platform-indicators",
       "name": "PlatformIndicators",
-      "version": "2.2.1",
+      "version": "2.2.2",
       "author": "Sunrise Team",
       "authors": [
         {
@@ -144,10 +144,10 @@
         "UI_SLOTS"
       ],
       "subscribed_events": [],
-      "sha256": "a6218e014f2ef8fbb86bc1d92fa8fb1c64562347d9104a9334a228be193458af",
+      "sha256": "6efd78a2b6afc18b81f1e9843b2f4ef6116650485f648194810c1a2c96d58f71",
       "source_path": "plugins/builtin/platform-indicators.ts",
       "discord_server": null,
-      "bundle_path_or_url": "packages/platform-indicators/a6218e014f2ef8fb.js",
+      "bundle_path_or_url": "packages/platform-indicators/6efd78a2b6afc18b.js",
       "assets": [],
       "min_sunrise_version": "0.3.0",
       "released_at": "2026-12-23T21:27:38Z"
