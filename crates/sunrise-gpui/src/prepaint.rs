@@ -17,6 +17,8 @@ use crate::native_settings::is_sunrise_settings_page_active;
 pub const DRAWABLE_DIV_STATE_READY: u8 = 3;
 pub const DRAWABLE_DIV_BOUNDS_OFFSET: usize = 0x28;
 pub const DRAWABLE_DIV_INTERACTIVITY_OFFSET: usize = 0x90;
+const DRAWABLE_DIV_MIN_SPAN: usize =
+    DRAWABLE_DIV_INTERACTIVITY_OFFSET + std::mem::size_of::<*const u8>();
 
 const MAX_TRACKED_HITBOXES: usize = 512;
 const MAX_TRACKED_PICKER_ELEMENTS: usize = 4096;
@@ -898,6 +900,9 @@ unsafe fn record_drawable_div_hitbox(
         return;
     }
     let drawable_addr = drawable_div as usize;
+    if checked_user_add(drawable_addr, DRAWABLE_DIV_MIN_SPAN - 1).is_none() {
+        return;
+    }
     let Some(state_tag) = (unsafe { checked_read_at::<u8>(drawable_addr, 0) }) else {
         return;
     };
@@ -1018,6 +1023,9 @@ unsafe fn measure_scroll_box(drawable_div: *const u8) {
         return;
     }
     let drawable_addr = drawable_div as usize;
+    if checked_user_add(drawable_addr, DRAWABLE_DIV_MIN_SPAN - 1).is_none() {
+        return;
+    }
     if (unsafe { checked_read_at::<u8>(drawable_addr, 0) }) != Some(DRAWABLE_DIV_STATE_READY) {
         return;
     }

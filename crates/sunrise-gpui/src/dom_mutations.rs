@@ -1074,11 +1074,16 @@ pub unsafe extern "C" fn sunrise_div_layout_core_detour(
                 sunrise_page || crate::native_settings::is_window_dialog_shown();
             // Until its content is laid out.
             let mut in_sidebar = None;
-            if (sunrise_page || dom_active) && is_valid_user_ptr(ctx) {
-                let ctx_addr = ctx as usize;
+            const LAYOUT_CTX_APP_OFFSET: usize = 0x20;
+            const LAYOUT_CTX_MIN_SPAN: usize =
+                LAYOUT_CTX_APP_OFFSET + std::mem::size_of::<*mut c_void>();
+            let ctx_addr = ctx as usize;
+            if (sunrise_page || dom_active)
+                && checked_user_add(ctx_addr, LAYOUT_CTX_MIN_SPAN - 1).is_some()
+            {
                 if let (Some(div_ptr), Some(app_ptr)) = (
                     unsafe { checked_read_at::<*mut u8>(ctx_addr, 0) },
-                    unsafe { checked_read_at::<*mut c_void>(ctx_addr, 0x20) },
+                    unsafe { checked_read_at::<*mut c_void>(ctx_addr, LAYOUT_CTX_APP_OFFSET) },
                 ) {
                     if let Some(inter_ptr) =
                         unsafe { checked_read_at::<*const u8>(div_ptr as usize, 8) }
@@ -1721,21 +1726,34 @@ mod tests {
         LAYOUT_CORE_CALLS.store(0, Ordering::SeqCst);
         REQUEST_LAYOUT_CALLS.store(0, Ordering::SeqCst);
 
-        let bad_ptrs: [*mut u8; 6] = [
+        let bad_ctx_ptrs: [*mut u8; 6] = [
+            std::ptr::null_mut(),
+            (MIN_VALID_USER_PTR - 1) as *mut u8,
+            (MAX_VALID_USER_PTR + 1) as *mut u8,
+            usize::MAX as *mut u8,
+            (MAX_VALID_USER_PTR - 8) as *mut u8,
+            (MAX_VALID_USER_PTR - 0x20) as *mut u8,
+        ];
+
+        for bad in bad_ctx_ptrs {
+            let ret = unsafe {
+                sunrise_div_layout_core_detour(std::ptr::null_mut(), bad as *const u8, bad)
+            };
+            assert_eq!(ret, 0xCAFE_BABE);
+        }
+        assert_eq!(LAYOUT_CORE_CALLS.load(Ordering::SeqCst), bad_ctx_ptrs.len());
+
+        let bad_drawable_ptrs: [*mut u8; 7] = [
             std::ptr::null_mut(),
             (MIN_VALID_USER_PTR - 1) as *mut u8,
             (MAX_VALID_USER_PTR + 1) as *mut u8,
             usize::MAX as *mut u8,
             (MAX_VALID_USER_PTR - 8) as *mut u8,
             (MAX_VALID_USER_PTR - DRAWABLE_DIV_INNER_OFFSET + 1) as *mut u8,
+            (MAX_VALID_USER_PTR - DRAWABLE_DIV_INNER_OFFSET) as *mut u8,
         ];
 
-        for bad in bad_ptrs {
-            let ret = unsafe {
-                sunrise_div_layout_core_detour(std::ptr::null_mut(), bad as *const u8, bad)
-            };
-            assert_eq!(ret, 0xCAFE_BABE);
-
+        for bad in bad_drawable_ptrs {
             unsafe {
                 sunrise_div_request_layout_detour(
                     bad,
@@ -1746,8 +1764,10 @@ mod tests {
                 draw_additions_on_div(bad, "snr-r1", std::ptr::null_mut(), std::ptr::null_mut());
             }
         }
-        assert_eq!(LAYOUT_CORE_CALLS.load(Ordering::SeqCst), bad_ptrs.len());
-        assert_eq!(REQUEST_LAYOUT_CALLS.load(Ordering::SeqCst), bad_ptrs.len());
+        assert_eq!(
+            REQUEST_LAYOUT_CALLS.load(Ordering::SeqCst),
+            bad_drawable_ptrs.len()
+        );
 
         // Valid misaligned ctx/div/drawable_div buffers should be read via unaligned
         // checked_read_at without UB and still forward to the original trampolines.
@@ -1787,7 +1807,10 @@ mod tests {
             )
         };
         assert_eq!(ret, 0xCAFE_BABE);
-        assert_eq!(LAYOUT_CORE_CALLS.load(Ordering::SeqCst), bad_ptrs.len() + 1);
+        assert_eq!(
+            LAYOUT_CORE_CALLS.load(Ordering::SeqCst),
+            bad_ctx_ptrs.len() + 1
+        );
 
         let mut drawable_backing = vec![0u8; DRAWABLE_DIV_INNER_OFFSET + PHOENIX_DIV_SIZE + 1];
         let drawable_unaligned = unsafe { drawable_backing.as_mut_ptr().add(1) };
@@ -1805,7 +1828,7 @@ mod tests {
         }
         assert_eq!(
             REQUEST_LAYOUT_CALLS.load(Ordering::SeqCst),
-            bad_ptrs.len() + 1
+            bad_drawable_ptrs.len() + 1
         );
 
         ORIG_DIV_LAYOUT_CORE.store(prev_core, Ordering::SeqCst);
