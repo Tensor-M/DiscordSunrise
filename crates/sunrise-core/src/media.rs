@@ -6,7 +6,9 @@ mod window;
 use parking_lot::Mutex;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
-use sunrise_abi::{MediaApp, MediaCommand, MediaState, UiEvent};
+use sunrise_abi::{
+    BridgeError, MAX_MEDIA_WATCHERS_PER_PLUGIN, MediaApp, MediaCommand, MediaState, UiEvent,
+};
 use sunrise_gpui::interaction::emit_owned_ui_event;
 use sunrise_gpui::pictures::add_picture;
 
@@ -101,8 +103,27 @@ static HUB: Mutex<Hub> = Mutex::new(Hub {
     generation: 0,
 });
 
-pub(crate) fn watch(app: MediaApp, plugin_id: &str, id: u32) -> std::io::Result<()> {
+fn stop_worker_if_empty(hub: &mut Hub) {
+    if hub.watches.is_empty() {
+        send(hub, Wake::Look);
+        hub.worker = None;
+        hub.states.clear();
+        hub.generation += 1;
+    }
+}
+
+pub(crate) fn watch(app: MediaApp, plugin_id: &str, id: u32) -> Result<(), BridgeError> {
     let mut hub = HUB.lock();
+    let active_for_plugin = hub
+        .watches
+        .iter()
+        .filter(|watch| watch.plugin_id == plugin_id)
+        .count();
+    if active_for_plugin >= MAX_MEDIA_WATCHERS_PER_PLUGIN {
+        return Err(BridgeError::QuotaExceeded(format!(
+            "plugin {plugin_id} exceeded max media watcher count of {MAX_MEDIA_WATCHERS_PER_PLUGIN}"
+        )));
+    }
     if hub.worker.is_none() {
         let (wake, wakes) = channel();
         let generation = hub.generation + 1;
@@ -112,7 +133,8 @@ pub(crate) fn watch(app: MediaApp, plugin_id: &str, id: u32) -> std::io::Result<
             .spawn(move || {
                 let _com = Com::enter();
                 worker.run(&wakes);
-            })?;
+            })
+            .map_err(|err| BridgeError::Io(err.to_string()))?;
         hub.generation = generation;
         hub.worker = Some(wake);
     }
@@ -129,12 +151,13 @@ pub(crate) fn watch(app: MediaApp, plugin_id: &str, id: u32) -> std::io::Result<
 pub(crate) fn unwatch(id: u32) {
     let mut hub = HUB.lock();
     hub.watches.retain(|watch| watch.id != id);
-    if hub.watches.is_empty() {
-        send(&hub, Wake::Look);
-        hub.worker = None;
-        hub.states.clear();
-        hub.generation += 1;
-    }
+    stop_worker_if_empty(&mut hub);
+}
+
+pub(crate) fn remove_plugin(plugin_id: &str) {
+    let mut hub = HUB.lock();
+    hub.watches.retain(|watch| watch.plugin_id != plugin_id);
+    stop_worker_if_empty(&mut hub);
 }
 
 pub(crate) fn heard(plugin_id: &str, id: u32) {
@@ -452,5 +475,49 @@ mod tests {
             assert_eq!(watch.news, News::default());
             hub.watches.retain(|w| w.id != watch_id);
         }
+    }
+
+    #[test]
+    fn watch_enforces_per_plugin_quota_and_cleans_up_on_unwatch_and_remove() {
+        let plugin_a = "media-quota-plugin-a";
+        let plugin_b = "media-quota-plugin-b";
+        let base_a = 0x7FFF_1000u32;
+        let base_b = 0x7FFF_2000u32;
+
+        remove_plugin(plugin_a);
+        remove_plugin(plugin_b);
+
+        for offset in 0..MAX_MEDIA_WATCHERS_PER_PLUGIN as u32 {
+            watch(MediaApp::Spotify, plugin_a, base_a + offset).expect("within quota");
+        }
+        let err = watch(
+            MediaApp::Spotify,
+            plugin_a,
+            base_a + MAX_MEDIA_WATCHERS_PER_PLUGIN as u32,
+        )
+        .expect_err("over quota");
+        assert!(matches!(err, BridgeError::QuotaExceeded(_)), "got {err:?}");
+
+        // Another plugin has its own independent quota.
+        watch(MediaApp::Spotify, plugin_b, base_b).expect("other plugin within quota");
+
+        // Unwatching one watch frees a slot.
+        unwatch(base_a);
+        watch(
+            MediaApp::Spotify,
+            plugin_a,
+            base_a + MAX_MEDIA_WATCHERS_PER_PLUGIN as u32,
+        )
+        .expect("slot freed by unwatch");
+
+        // remove_plugin removes all watches for plugin_a without removing plugin_b.
+        remove_plugin(plugin_a);
+        {
+            let hub = HUB.lock();
+            assert!(hub.watches.iter().all(|w| w.plugin_id != plugin_a));
+            assert!(hub.watches.iter().any(|w| w.plugin_id == plugin_b));
+        }
+
+        remove_plugin(plugin_b);
     }
 }

@@ -9,7 +9,10 @@ use sunrise_abi::ui::{
     ChatbarButtonSpec, ContextMenuItemSpec, GuiMutationRule, PluginSettingsSectionSpec,
     TitleBarButtonSpec,
 };
-use sunrise_abi::{MediaAbilities, MediaApp, MediaCommand, MediaState, RepeatMode};
+use sunrise_abi::{
+    MAX_MEDIA_WATCHERS_PER_PLUGIN, MAX_PRESENCE_WATCHERS_PER_PLUGIN, MediaAbilities, MediaApp,
+    MediaCommand, MediaState, RepeatMode,
+};
 use sunrise_abi::{
     ActivityRecord, BindTarget, BridgeError, ChannelRecord, CommandDef, CommandOption,
     CommandOptionType, CompiledStylesheet, EndpointRuleAction, EndpointRuleSpec, ExprValue,
@@ -81,8 +84,12 @@ struct TestBridge {
     account_actions: Mutex<Vec<sunrise_abi::AccountAction>>,
     shows_activity: Mutex<Option<bool>>,
     media_watches: Mutex<Vec<u32>>,
+    media_watch_calls: Mutex<Vec<(String, u32)>>,
+    fail_media_watch: std::sync::atomic::AtomicBool,
     media_commands: Mutex<Vec<MediaCommand>>,
     media_heard: Mutex<Vec<u32>>,
+    presence_watch_calls: Mutex<Vec<(String, u32)>>,
+    presence_unwatch_calls: Mutex<Vec<(String, u32)>>,
     read_requests: Mutex<Vec<sunrise_abi::MarkAllRead>>,
     expression_menu: Mutex<Option<sunrise_abi::ExpressionMenuItem>>,
     added_expressions: Mutex<Vec<sunrise_abi::AddExpression>>,
@@ -132,8 +139,12 @@ impl Default for TestBridge {
             account_actions: Mutex::new(Vec::new()),
             shows_activity: Mutex::new(None),
             media_watches: Mutex::new(Vec::new()),
+            media_watch_calls: Mutex::new(Vec::new()),
+            fail_media_watch: std::sync::atomic::AtomicBool::new(false),
             media_commands: Mutex::new(Vec::new()),
             media_heard: Mutex::new(Vec::new()),
+            presence_watch_calls: Mutex::new(Vec::new()),
+            presence_unwatch_calls: Mutex::new(Vec::new()),
             read_requests: Mutex::new(Vec::new()),
             expression_menu: Mutex::new(None),
             added_expressions: Mutex::new(Vec::new()),
@@ -717,7 +728,20 @@ impl sunrise_abi::RowDecorator for TestBridge {
     }
 }
 
-impl sunrise_abi::PresenceFeed for TestBridge {}
+impl sunrise_abi::PresenceFeed for TestBridge {
+    fn watch_presences(&self, plugin_id: &str, handler_id: u32) -> Result<(), BridgeError> {
+        self.presence_watch_calls
+            .lock()
+            .push((plugin_id.to_owned(), handler_id));
+        Ok(())
+    }
+
+    fn unwatch_presences(&self, plugin_id: &str, handler_id: u32) {
+        self.presence_unwatch_calls
+            .lock()
+            .push((plugin_id.to_owned(), handler_id));
+    }
+}
 
 impl sunrise_abi::LoadedMessages for TestBridge {
     fn loaded_messages(&self, channel_id: Option<Snowflake>) -> Result<Vec<Arc<str>>, BridgeError> {
@@ -741,7 +765,16 @@ impl sunrise_abi::LoadedMessages for TestBridge {
 }
 
 impl sunrise_abi::MediaControl for TestBridge {
-    fn watch_media(&self, _app: MediaApp, _plugin_id: &str, watch: u32) -> Result<(), BridgeError> {
+    fn watch_media(&self, _app: MediaApp, plugin_id: &str, watch: u32) -> Result<(), BridgeError> {
+        self.media_watch_calls
+            .lock()
+            .push((plugin_id.to_owned(), watch));
+        if self
+            .fail_media_watch
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err(BridgeError::QuotaExceeded("injected media watch failure".to_owned()));
+        }
         self.media_watches.lock().push(watch);
         Ok(())
     }
@@ -7682,4 +7715,259 @@ globalThis.__sunrise_register({
     runtime.unload_plugin("tpl-meta-plugin").expect("unload");
     assert_eq!(runtime.slots().meta_store().scope_entry_count("tpl-meta-plugin"), 0);
     assert_eq!(runtime.slots().meta_store().scope_interned_key_count("tpl-meta-plugin"), 0);
+}
+
+#[test]
+fn presence_watchers_deduplicate_and_enforce_quota_across_staging_and_post_staging() {
+    let (runtime, bridge, _) = make_runtime();
+    let max = MAX_PRESENCE_WATCHERS_PER_PLUGIN;
+    let source = format!(
+        r#"
+export default {{
+    start(ctx) {{
+        // Repeated calls for handler 1 during staging must deduplicate to 1.
+        for (let i = 0; i < 500; i++) {{
+            ctx.host.store.watchPresences(1);
+        }}
+        // Fill remaining staging slots up to quota.
+        for (let h = 2; h <= {max}; h++) {{
+            ctx.host.store.watchPresences(h);
+        }}
+        // Duplicate at quota stays idempotent.
+        ctx.host.store.watchPresences(1);
+
+        // Next distinct handler during staging must fail with quota exceeded.
+        let stagingErr = "";
+        try {{
+            ctx.host.store.watchPresences({max} + 1);
+        }} catch (e) {{
+            stagingErr = String(e);
+        }}
+        ctx.storage.set("staging_err", stagingErr);
+
+        // Unwatching during staging frees a slot.
+        ctx.host.store.unwatchPresences(2);
+        ctx.host.store.watchPresences({max} + 1);
+
+        // Post-staging UI event handler tests.
+        ctx.slots.onEvent(100, () => {{
+            // Duplicate of already-active handler 1 must NOT forward to bridge.
+            for (let i = 0; i < 100; i++) {{
+                ctx.host.store.watchPresences(1);
+            }}
+            // Over-quota distinct handler post-staging must fail with quota exceeded.
+            let postErr = "";
+            try {{
+                ctx.host.store.watchPresences({max} + 2);
+            }} catch (e) {{
+                postErr = String(e);
+            }}
+            ctx.storage.set("post_err", postErr);
+
+            // Unwatching post-staging frees a slot and allows a new registration.
+            ctx.host.store.unwatchPresences(3);
+            ctx.host.store.watchPresences({max} + 2);
+            ctx.storage.set("post_ok", "1");
+        }});
+    }}
+}};
+"#
+    );
+
+    let perms = PluginPermission::STORE_READ
+        | PluginPermission::STORAGE_KV
+        | PluginPermission::UI_SLOTS;
+    runtime
+        .load_js_plugin(manifest("presence-quota", false, perms), &source, "presence_quota.js")
+        .expect("load presence-quota plugin");
+
+    let staging_err = bridge
+        .kv
+        .lock()
+        .get(&("presence-quota".to_owned(), "staging_err".to_owned()))
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        staging_err.contains("quota exceeded"),
+        "expected quota exceeded during staging, got: {staging_err}"
+    );
+
+    {
+        let calls = bridge.presence_watch_calls.lock();
+        assert_eq!(calls.len(), max, "expected exactly {max} committed presence watchers");
+        let handler_1_count = calls.iter().filter(|(p, h)| p == "presence-quota" && *h == 1).count();
+        assert_eq!(handler_1_count, 1, "handler 1 must be forwarded at most once");
+    }
+
+    runtime
+        .dispatch_ui_event("presence-quota", 100, UiEvent::Click)
+        .expect("dispatch post-staging event");
+
+    let post_err = bridge
+        .kv
+        .lock()
+        .get(&("presence-quota".to_owned(), "post_err".to_owned()))
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        post_err.contains("quota exceeded"),
+        "expected quota exceeded post-staging, got: {post_err}"
+    );
+    assert_eq!(
+        bridge
+            .kv
+            .lock()
+            .get(&("presence-quota".to_owned(), "post_ok".to_owned()))
+            .map(String::as_str),
+        Some("1")
+    );
+
+    {
+        let calls = bridge.presence_watch_calls.lock();
+        let handler_1_count = calls.iter().filter(|(p, h)| p == "presence-quota" && *h == 1).count();
+        assert_eq!(handler_1_count, 1, "post-staging duplicate watchPresences(1) must not forward");
+        assert_eq!(calls.len(), max + 1, "expected 1 additional forwarded watch after unwatch");
+    }
+
+    runtime.unload_plugin("presence-quota").expect("unload");
+    let unwatches = bridge.presence_unwatch_calls.lock();
+    assert!(
+        unwatches.len() >= max,
+        "expected unload to unwatch active presence handlers, got {}",
+        unwatches.len()
+    );
+}
+
+#[test]
+fn media_watchers_enforce_quota_and_clean_up_js_handlers_on_error() {
+    let (runtime, bridge, _) = make_runtime();
+    let max = MAX_MEDIA_WATCHERS_PER_PLUGIN;
+    let source = format!(
+        r#"
+export default {{
+    start(ctx) {{
+        // Verification scenario: 500 loops deleting __sunrise_ui_handlers must still be bounded.
+        let stagingSuccess = 0;
+        let stagingQuotaErrs = 0;
+        const ids = [];
+        for (let i = 0; i < 500; i++) {{
+            try {{
+                const id = ctx.host.media.watch("spotify", () => {{}});
+                ids.push(id);
+                delete globalThis.__sunrise_ui_handlers[String(id)];
+                stagingSuccess++;
+            }} catch (e) {{
+                if (String(e).includes("quota exceeded")) {{
+                    stagingQuotaErrs++;
+                }}
+            }}
+        }}
+        ctx.storage.set("staging_success", String(stagingSuccess));
+        ctx.storage.set("staging_quota_errs", String(stagingQuotaErrs));
+        ctx.storage.set("staging_handlers_after", String(Object.keys(globalThis.__sunrise_ui_handlers).length));
+
+        // Unwatch one staged watch and verify a new one can be registered.
+        ctx.host.media.unwatch(ids[0]);
+        const replacement = ctx.host.media.watch("spotify", () => {{}});
+        ids[0] = replacement;
+        ctx.storage.set("staging_replaced", String(replacement));
+
+        // Post-staging event: verify quota rejection does not insert into __sunrise_ui_handlers,
+        // unwatch frees a slot, and bridge failure removes the JS handler entry.
+        ctx.slots.onEvent(200, () => {{
+            const beforeKeys = Object.keys(globalThis.__sunrise_ui_handlers).length;
+            let overErr = "";
+            try {{
+                ctx.host.media.watch("spotify", () => {{}});
+            }} catch (e) {{
+                overErr = String(e);
+            }}
+            const afterOverKeys = Object.keys(globalThis.__sunrise_ui_handlers).length;
+            ctx.storage.set("post_over_err", overErr);
+            ctx.storage.set("post_over_keys_unchanged", String(beforeKeys === afterOverKeys));
+
+            // Free a slot and register post-staging.
+            ctx.host.media.unwatch(ids[1]);
+            const freshId = ctx.host.media.watch("spotify", () => {{}});
+            ids[1] = freshId;
+            ctx.storage.set("post_fresh_registered", String(freshId > 0));
+        }});
+
+        // Event 201: free a slot while bridge.watch_media is configured to fail; handler must be removed.
+        ctx.slots.onEvent(201, () => {{
+            ctx.host.media.unwatch(ids[2]);
+            const beforeFailKeys = Object.keys(globalThis.__sunrise_ui_handlers).length;
+            let failErr = "";
+            try {{
+                ctx.host.media.watch("spotify", () => {{}});
+            }} catch (e) {{
+                failErr = String(e);
+            }}
+            const afterFailKeys = Object.keys(globalThis.__sunrise_ui_handlers).length;
+            ctx.storage.set("bridge_fail_err", failErr);
+            ctx.storage.set("bridge_fail_keys_cleaned", String(beforeFailKeys === afterFailKeys));
+        }});
+    }}
+}};
+"#
+    );
+
+    let perms = PluginPermission::MEDIA_CONTROL
+        | PluginPermission::STORAGE_KV
+        | PluginPermission::UI_SLOTS;
+    runtime
+        .load_js_plugin(manifest("media-quota", false, perms), &source, "media_quota.js")
+        .expect("load media-quota plugin");
+
+    let kv = |key: &str| {
+        bridge
+            .kv
+            .lock()
+            .get(&("media-quota".to_owned(), key.to_owned()))
+            .cloned()
+            .unwrap_or_default()
+    };
+
+    assert_eq!(kv("staging_success"), max.to_string());
+    assert_eq!(kv("staging_quota_errs"), (500 - max).to_string());
+    assert_eq!(kv("staging_handlers_after"), "0");
+    assert_eq!(
+        bridge.media_watch_calls.lock().len(),
+        max,
+        "bridge must receive at most MAX_MEDIA_WATCHERS_PER_PLUGIN calls from staging"
+    );
+
+    runtime
+        .dispatch_ui_event("media-quota", 200, UiEvent::Click)
+        .expect("dispatch event 200");
+    assert!(
+        kv("post_over_err").contains("quota exceeded"),
+        "got: {}",
+        kv("post_over_err")
+    );
+    assert_eq!(kv("post_over_keys_unchanged"), "true");
+    assert_eq!(kv("post_fresh_registered"), "true");
+
+    bridge
+        .fail_media_watch
+        .store(true, std::sync::atomic::Ordering::Release);
+    runtime
+        .dispatch_ui_event("media-quota", 201, UiEvent::Click)
+        .expect("dispatch event 201");
+    assert!(
+        kv("bridge_fail_err").contains("injected media watch failure"),
+        "got: {}",
+        kv("bridge_fail_err")
+    );
+    assert_eq!(
+        kv("bridge_fail_keys_cleaned"),
+        "true",
+        "JS handler entry must be removed when bridge.watch_media fails"
+    );
+
+    runtime.unload_plugin("media-quota").expect("unload");
+    assert!(
+        bridge.media_watches.lock().is_empty(),
+        "unloading plugin must remove all plugin-owned media watches"
+    );
 }

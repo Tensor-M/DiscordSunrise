@@ -5,7 +5,7 @@ use crate::media;
 
 impl MediaControl for SunriseHostBridge {
     fn watch_media(&self, app: MediaApp, plugin_id: &str, watch: u32) -> Result<(), BridgeError> {
-        media::watch(app, plugin_id, watch).map_err(|err| BridgeError::Io(err.to_string()))
+        media::watch(app, plugin_id, watch)
     }
 
     fn unwatch_media(&self, watch: u32) {

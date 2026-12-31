@@ -1055,6 +1055,7 @@ impl SlotCommitSink for SunriseHostBridge {
 
     fn unmount_plugin_slots(&self, plugin_id: &str) -> Result<(), BridgeError> {
         self.clear_plugin_handlers(plugin_id);
+        crate::media::remove_plugin(plugin_id);
         self.gpui.unmount_plugin_slots(plugin_id)
     }
 
