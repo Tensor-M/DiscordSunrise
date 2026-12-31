@@ -598,7 +598,7 @@ pub struct GuiMutationRule {
     pub action: GuiMutationAction,
 }
 
-pub const MAX_GUI_MUTATION_RULES_PER_PLUGIN: usize = 64;
+pub const MAX_GUI_MUTATION_RULES_PER_PLUGIN: usize = 256;
 pub const MAX_GUI_RULE_ID_LEN: usize = 128;
 pub const MAX_GUI_SELECTOR_LEN: usize = 256;
 pub const MAX_GUI_INSERT_BEFORE_NAME_LEN: usize = 256;

@@ -7255,4 +7255,34 @@ fn gui_mutation_quotas_allow_in_place_updates_and_release_on_remove_clear_and_un
     assert_eq!(bridge.gui_rules.lock().len(), max_rules);
 }
 
-
+#[test]
+fn gui_rule_quota_error_can_run_plugin_code() {
+    let script = format!(
+        r##"globalThis.__sunrise_register({{
+            start(ctx) {{
+                const add = (i) => ctx.gui.hide("r" + i, "#el-" + i);
+                let busy = false;
+                Object.defineProperty(Error.prototype, "message", {{
+                    configurable: true,
+                    set() {{
+                        if (busy) return;
+                        busy = true;
+                        try {{ add(9999); }} catch {{}}
+                    }},
+                }});
+                try {{
+                    for (let i = 0; i <= {}; i++) add(i);
+                }} catch {{}}
+            }}
+        }});"##,
+        sunrise_abi::MAX_GUI_MUTATION_RULES_PER_PLUGIN
+    );
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let (runtime, _bridge, _frames) = make_runtime();
+        let manifest = manifest("quota-setter", false, PluginPermission::UI_SLOTS);
+        let _ = runtime.load_js_plugin(manifest, &script, "index.js");
+        let _ = done.send(());
+    });
+    finished.recv_timeout(Duration::from_secs(20)).expect("the plugin load hung");
+}

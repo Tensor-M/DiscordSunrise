@@ -356,6 +356,18 @@ impl PluginHostState {
         Ok(asset_path)
     }
 
+    fn stage_gui_rule_change(&self, change: GuiRuleChange) -> Result<(), sunrise_abi::BridgeError> {
+        let mut pending = self.pending.lock();
+        if let GuiRuleChange::Upsert(ref rule) = change {
+            let staged = pending.gui_rule_changes.iter().map(GuiRuleChange::quota_op);
+            self.gui_mutation_quotas
+                .lock()
+                .check_staged_upsert(&self.plugin_id, staged, rule)?;
+        }
+        pending.gui_rule_changes.push(change);
+        Ok(())
+    }
+
     fn is_staging(&self) -> bool {
         self.staging.load(Ordering::Acquire)
     }
@@ -3231,19 +3243,7 @@ fn stage_or_apply_gui_rule_change<'js>(
     change: GuiRuleChange,
 ) -> rquickjs::Result<()> {
     if st.is_staging() {
-        let mut pending = st.pending.lock();
-        if let GuiRuleChange::Upsert(ref rule) = change {
-            st.gui_mutation_quotas
-                .lock()
-                .check_staged_upsert(
-                    &st.plugin_id,
-                    pending.gui_rule_changes.iter().map(GuiRuleChange::quota_op),
-                    rule,
-                )
-                .map_err(|e| throw_js(ctx, e.into()))?;
-        }
-        pending.gui_rule_changes.push(change);
-        return Ok(());
+        return st.stage_gui_rule_change(change).map_err(|e| throw_js(ctx, e.into()));
     }
     change
         .apply(&*st.bridge, &st.plugin_id, &st.gui_mutation_quotas)
