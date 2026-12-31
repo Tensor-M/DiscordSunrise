@@ -235,6 +235,32 @@ pub unsafe fn bounded_typed_slice_mut<'a, T>(
     Some(unsafe { std::slice::from_raw_parts_mut(ptr, len) })
 }
 
+/// Validates that `ptr` and `[ptr, ptr + N - 1]` fall within user-mode address
+/// bounds without overflow before returning a mutable reference to `[u8; N]`.
+///
+/// # Safety
+/// When `ptr` passes user-space range validation, the caller must ensure `[ptr, ptr + N)`
+/// points to `N` initialized bytes with exclusive access for lifetime `'a`.
+#[inline]
+pub unsafe fn checked_mut_byte_array<'a, const N: usize>(
+    ptr: *mut u8,
+) -> Option<&'a mut [u8; N]> {
+    if N > isize::MAX as usize {
+        return None;
+    }
+    let start = ptr as usize;
+    if !is_valid_user_addr(start) {
+        return None;
+    }
+    if N > 0 {
+        let end = start.checked_add(N - 1)?;
+        if !is_valid_user_addr(end) {
+            return None;
+        }
+    }
+    Some(unsafe { &mut *(ptr as *mut [u8; N]) })
+}
+
 /// Reads the raw UTF-8 byte slice of a 24-byte Phoenix `SharedString` using
 /// `checked_read_at` and `bounded_raw_slice`.
 ///
@@ -698,5 +724,54 @@ mod tests {
         assert!(unsafe { checked_atomic_usize(MIN_VALID_USER_PTR - 8) }.is_none());
         assert!(unsafe { checked_atomic_usize(last_aligned + 8) }.is_none());
         assert!(unsafe { checked_atomic_usize(addr + 1) }.is_none());
+    }
+
+    #[test]
+    fn checked_mut_byte_array_validates_bounds_overflow_and_mutates_valid_buffers() {
+        // Valid aligned buffer.
+        let mut aligned = [0u8; 32];
+        let arr = unsafe { checked_mut_byte_array::<32>(aligned.as_mut_ptr()) }
+            .expect("valid aligned buffer should succeed");
+        arr[0] = 0xAA;
+        arr[31] = 0x55;
+        assert_eq!(aligned[0], 0xAA);
+        assert_eq!(aligned[31], 0x55);
+
+        // Valid unaligned byte buffer (offset by 1 byte; [u8; N] has alignment 1).
+        let mut backing = [0u8; 33];
+        let unaligned_ptr = unsafe { backing.as_mut_ptr().add(1) };
+        let unaligned_arr = unsafe { checked_mut_byte_array::<32>(unaligned_ptr) }
+            .expect("valid unaligned byte buffer should succeed");
+        unaligned_arr[0] = 0x11;
+        unaligned_arr[31] = 0x22;
+        assert_eq!(backing[1], 0x11);
+        assert_eq!(backing[32], 0x22);
+
+        // Zero-length array succeeds for a valid pointer and rejects invalid pointers.
+        assert!(unsafe { checked_mut_byte_array::<0>(aligned.as_mut_ptr()) }.is_some());
+        assert!(unsafe { checked_mut_byte_array::<0>(std::ptr::null_mut()) }.is_none());
+        assert!(
+            unsafe { checked_mut_byte_array::<0>((MIN_VALID_USER_PTR - 1) as *mut u8) }.is_none()
+        );
+        assert!(
+            unsafe { checked_mut_byte_array::<0>((MAX_VALID_USER_PTR + 1) as *mut u8) }.is_none()
+        );
+
+        // Null, below MIN_VALID_USER_PTR, above MAX_VALID_USER_PTR, and overflowing end.
+        assert!(unsafe { checked_mut_byte_array::<64>(std::ptr::null_mut()) }.is_none());
+        assert!(
+            unsafe { checked_mut_byte_array::<64>((MIN_VALID_USER_PTR - 1) as *mut u8) }.is_none()
+        );
+        assert!(
+            unsafe { checked_mut_byte_array::<64>((MAX_VALID_USER_PTR + 1) as *mut u8) }.is_none()
+        );
+        assert!(unsafe { checked_mut_byte_array::<64>(usize::MAX as *mut u8) }.is_none());
+        // ptr + 64 - 1 == MAX_VALID_USER_PTR + 1 -> must be rejected.
+        assert!(
+            unsafe { checked_mut_byte_array::<64>((MAX_VALID_USER_PTR - 62) as *mut u8) }.is_none()
+        );
+        // ptr + 64 - 1 == MAX_VALID_USER_PTR -> passes bounds validation (do not dereference).
+        let exact_upper = MAX_VALID_USER_PTR - 63;
+        assert_eq!(checked_user_add(exact_upper, 63), Some(MAX_VALID_USER_PTR));
     }
 }

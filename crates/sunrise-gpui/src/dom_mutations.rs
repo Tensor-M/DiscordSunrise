@@ -12,7 +12,8 @@ use sunrise_abi::{DisplayValue, NodeId, StyleProps, TaffyPatch, UiNode, VisualSt
 
 use crate::decorate::{HostTree, fill_host_div, global_decorations};
 use crate::ffi_guard::{
-    MAX_PHOENIX_SHARED_STRING_LEN, bounded_typed_slice, bounded_typed_slice_mut, checked_read_at,
+    MAX_PHOENIX_SHARED_STRING_LEN, bounded_typed_slice, bounded_typed_slice_mut,
+    checked_mut_byte_array, checked_read_at, checked_user_add, is_valid_user_ptr,
     read_phoenix_shared_string, read_phoenix_shared_string_bytes,
 };
 use crate::narrow::{fill_ruler, is_too_narrow, lay_flat, needed_width};
@@ -28,7 +29,6 @@ use crate::splicer::{
 
 pub const DRAWABLE_DIV_INNER_OFFSET: usize = 0x88;
 pub const INTERACTIVITY_ELEMENT_ID_OFFSET: usize = 0x3C8;
-const MIN_VALID_USER_PTR: usize = 0x10000;
 /// Discord's element around everything in a window.
 const WINDOW_ROOT: &str = "root";
 
@@ -939,8 +939,10 @@ unsafe fn draw_on_div(div_ptr: *mut u8, name: &str, window: *mut c_void, app: *m
         note_main_window(window);
     }
     if name == WINDOW_ROOT && crate::native_settings::is_window_dialog_in(window) {
-        if let Some(materializer) = global_materializer() {
-            let div = unsafe { &mut *(div_ptr as *mut [u8; PHOENIX_DIV_SIZE]) };
+        if let (Some(materializer), Some(div)) = (
+            global_materializer(),
+            unsafe { checked_mut_byte_array::<PHOENIX_DIV_SIZE>(div_ptr) },
+        ) {
             let host = materializer.host().as_ref();
             crate::native_settings::draw_window_dialog(host, div, window, app);
         }
@@ -992,8 +994,10 @@ unsafe fn draw_additions_on_div(
     else {
         return;
     };
+    let Some(div_buf) = (unsafe { checked_mut_byte_array::<PHOENIX_DIV_SIZE>(div_ptr) }) else {
+        return;
+    };
     let host = materializer.host().as_ref();
-    let div_buf = unsafe { &mut *(div_ptr as *mut [u8; PHOENIX_DIV_SIZE]) };
     if let Some(id) = added {
         if !read_div_children(host, div_buf).is_empty() {
             return;
@@ -1070,64 +1074,75 @@ pub unsafe extern "C" fn sunrise_div_layout_core_detour(
                 sunrise_page || crate::native_settings::is_window_dialog_shown();
             // Until its content is laid out.
             let mut in_sidebar = None;
-            if (sunrise_page || dom_active) && (ctx as usize) >= MIN_VALID_USER_PTR {
-                let div_ptr = unsafe { *(ctx as *const *mut u8) };
-                let app_ptr = unsafe { *(ctx.add(0x20) as *const *mut c_void) };
-                if (div_ptr as usize) >= MIN_VALID_USER_PTR {
-                    let inter_ptr = unsafe { *(div_ptr.add(8) as *const *const u8) };
-                    let id_opt = if (inter_ptr as usize) >= MIN_VALID_USER_PTR {
-                        unsafe {
-                            read_phoenix_element_id_borrowed(
-                                inter_ptr.add(INTERACTIVITY_ELEMENT_ID_OFFSET),
-                            )
-                        }
-                    } else {
-                        None
-                    }
-                    .or_else(|| {
-                        if (elem_id_opt as usize) >= MIN_VALID_USER_PTR {
-                            unsafe { read_phoenix_element_id_borrowed(elem_id_opt) }
-                        } else {
-                            None
-                        }
-                    });
+            if (sunrise_page || dom_active) && is_valid_user_ptr(ctx) {
+                let ctx_addr = ctx as usize;
+                if let (Some(div_ptr), Some(app_ptr)) = (
+                    unsafe { checked_read_at::<*mut u8>(ctx_addr, 0) },
+                    unsafe { checked_read_at::<*mut c_void>(ctx_addr, 0x20) },
+                ) {
+                    if let Some(inter_ptr) =
+                        unsafe { checked_read_at::<*const u8>(div_ptr as usize, 8) }
+                    {
+                        let elem_id_from_inter = checked_user_add(
+                            inter_ptr as usize,
+                            INTERACTIVITY_ELEMENT_ID_OFFSET,
+                        );
+                        let id_opt = elem_id_from_inter
+                            .and_then(|addr| unsafe {
+                                read_phoenix_element_id_borrowed(addr as *const u8)
+                            })
+                            .or_else(|| {
+                                is_valid_user_ptr(elem_id_opt)
+                                    .then(|| unsafe {
+                                        read_phoenix_element_id_borrowed(elem_id_opt)
+                                    })
+                                    .flatten()
+                            });
 
-                    if let Some(id_str) = id_opt {
-                        if sunrise_page
-                            && id_str
-                                .contains(crate::native_settings::SUNRISE_NATIVE_PAGE_HOST_ID)
-                        {
-                            let div_buf =
-                                unsafe { &mut *(div_ptr as *mut [u8; PHOENIX_DIV_SIZE]) };
-                            unsafe {
-                                crate::native_settings::populate_sunrise_native_page_div(
-                                    div_buf, window, app_ptr,
-                                );
+                        if let Some(id_str) = id_opt {
+                            if sunrise_page
+                                && id_str
+                                    .contains(crate::native_settings::SUNRISE_NATIVE_PAGE_HOST_ID)
+                            {
+                                if let Some(div_buf) =
+                                    unsafe { checked_mut_byte_array::<PHOENIX_DIV_SIZE>(div_ptr) }
+                                {
+                                    unsafe {
+                                        crate::native_settings::populate_sunrise_native_page_div(
+                                            div_buf, window, app_ptr,
+                                        );
+                                    }
+                                }
+                            } else if sunrise_page
+                                && (id_str == "us-page"
+                                    || id_str.contains("us-panel-room")
+                                    || id_str.contains("user-settings-content-anchor"))
+                            {
+                                if let Some(div_buf) =
+                                    unsafe { checked_mut_byte_array::<PHOENIX_DIV_SIZE>(div_ptr) }
+                                {
+                                    unsafe {
+                                        crate::native_settings::neutralize_settings_frame_div(
+                                            div_buf,
+                                        );
+                                    }
+                                }
+                            } else if dom_active {
+                                unsafe { draw_on_div(div_ptr, id_str, window, app_ptr) };
                             }
-                        } else if sunrise_page
-                            && (id_str == "us-page"
-                                || id_str.contains("us-panel-room")
-                                || id_str.contains("user-settings-content-anchor"))
-                        {
-                            let div_buf =
-                                unsafe { &mut *(div_ptr as *mut [u8; PHOENIX_DIV_SIZE]) };
-                            unsafe {
-                                crate::native_settings::neutralize_settings_frame_div(div_buf);
-                            }
+                            in_sidebar = Some(crate::sidebar::enter(id_str));
                         } else if dom_active {
-                            unsafe { draw_on_div(div_ptr, id_str, window, app_ptr) };
-                        }
-                        in_sidebar = Some(crate::sidebar::enter(id_str));
-                    } else if dom_active && (inter_ptr as usize) >= MIN_VALID_USER_PTR {
-                        unsafe {
-                            let elem_id_ptr = inter_ptr.add(INTERACTIVITY_ELEMENT_ID_OFFSET);
-                            if let Some(name) = numbered_name(elem_id_ptr) {
-                                draw_on_div(div_ptr, &name, window, app_ptr);
+                            if let Some(elem_id_addr) = elem_id_from_inter {
+                                if let Some(name) =
+                                    unsafe { numbered_name(elem_id_addr as *const u8) }
+                                {
+                                    unsafe { draw_on_div(div_ptr, &name, window, app_ptr) };
+                                }
                             }
                         }
-                    }
-                    if let Some(name) = in_sidebar.as_ref().and_then(|it| it.also_named) {
-                        unsafe { draw_on_div(div_ptr, name, window, app_ptr) };
+                        if let Some(name) = in_sidebar.as_ref().and_then(|it| it.also_named) {
+                            unsafe { draw_on_div(div_ptr, name, window, app_ptr) };
+                        }
                     }
                 }
             }
@@ -1135,17 +1150,21 @@ pub unsafe extern "C" fn sunrise_div_layout_core_detour(
             let orig_raw = ORIG_DIV_LAYOUT_CORE.load(Ordering::Acquire);
             if !orig_raw.is_null() {
                 let orig: FnDivLayoutCore = unsafe { std::mem::transmute(orig_raw) };
-                let div_ptr = if has_sunrise_boxes && (ctx as usize) >= MIN_VALID_USER_PTR {
-                    unsafe { *(ctx as *const *const u8) }
+                let div_ptr = if has_sunrise_boxes && is_valid_user_ptr(ctx) {
+                    unsafe { checked_read_at::<*const u8>(ctx as usize, 0) }
+                        .unwrap_or(std::ptr::null())
                 } else {
                     std::ptr::null()
                 };
                 let out = unsafe { orig(window, elem_id_opt, ctx) };
                 done.set(Some(out));
-                if crate::smooth_scroll::has_boxes() && (div_ptr as usize) >= MIN_VALID_USER_PTR {
-                    unsafe {
-                        let inter_ptr = *(div_ptr.add(8) as *const *const u8);
-                        crate::smooth_scroll::place_box(inter_ptr, window);
+                if crate::smooth_scroll::has_boxes() {
+                    if let Some(inter_ptr) =
+                        unsafe { checked_read_at::<*const u8>(div_ptr as usize, 8) }
+                    {
+                        if is_valid_user_ptr(inter_ptr) {
+                            unsafe { crate::smooth_scroll::place_box(inter_ptr, window) };
+                        }
                     }
                 }
                 return out;
@@ -1173,16 +1192,25 @@ pub unsafe extern "C" fn sunrise_div_request_layout_detour(
         "sunrise_div_request_layout_detour",
         {
             crate::seams::note_gpui_app(app);
-            if are_dom_mutations_active() && (drawable_div as usize) >= MIN_VALID_USER_PTR {
-                let div_ptr = unsafe { drawable_div.add(DRAWABLE_DIV_INNER_OFFSET) };
-                let inter_ptr = unsafe { *(div_ptr.add(8) as *const *const u8) };
-                if (inter_ptr as usize) >= MIN_VALID_USER_PTR {
-                    let elem_id_ptr = unsafe { inter_ptr.add(INTERACTIVITY_ELEMENT_ID_OFFSET) };
-                    unsafe {
-                        if let Some(id_str) = read_phoenix_element_id_borrowed(elem_id_ptr) {
-                            draw_on_div(div_ptr, id_str, window, app);
-                        } else if let Some(name) = numbered_name(elem_id_ptr) {
-                            draw_on_div(div_ptr, &name, window, app);
+            if are_dom_mutations_active() {
+                if let Some(div_addr) =
+                    checked_user_add(drawable_div as usize, DRAWABLE_DIV_INNER_OFFSET)
+                {
+                    if let Some(inter_ptr) = unsafe { checked_read_at::<*const u8>(div_addr, 8) } {
+                        if let Some(elem_id_addr) = checked_user_add(
+                            inter_ptr as usize,
+                            INTERACTIVITY_ELEMENT_ID_OFFSET,
+                        ) {
+                            let div_ptr = div_addr as *mut u8;
+                            let elem_id_ptr = elem_id_addr as *const u8;
+                            unsafe {
+                                if let Some(id_str) = read_phoenix_element_id_borrowed(elem_id_ptr)
+                                {
+                                    draw_on_div(div_ptr, id_str, window, app);
+                                } else if let Some(name) = numbered_name(elem_id_ptr) {
+                                    draw_on_div(div_ptr, &name, window, app);
+                                }
+                            }
                         }
                     }
                 }
@@ -1652,5 +1680,136 @@ mod tests {
         ));
         assert!(!may_have_div_additions("unrelated-sidebar-item", Some(&engine), &decorations));
         assert!(HostId::parse("snr-r1").is_some());
+    }
+
+    #[test]
+    fn layout_detours_fail_closed_on_invalid_pointers_and_forward_to_trampolines() {
+        use crate::ffi_guard::{MAX_VALID_USER_PTR, MIN_VALID_USER_PTR};
+        use std::sync::atomic::AtomicUsize;
+
+        static DETOUR_TEST_LOCK: Mutex<()> = Mutex::new(());
+        static LAYOUT_CORE_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static REQUEST_LAYOUT_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+        unsafe extern "C" fn stub_layout_core(
+            _window: *mut c_void,
+            _elem_id_opt: *const u8,
+            _ctx: *mut u8,
+        ) -> u64 {
+            LAYOUT_CORE_CALLS.fetch_add(1, Ordering::SeqCst);
+            0xCAFE_BABE
+        }
+
+        unsafe extern "C" fn stub_request_layout(
+            _drawable_div: *mut u8,
+            _window: *mut c_void,
+            _app: *mut c_void,
+        ) {
+            REQUEST_LAYOUT_CALLS.fetch_add(1, Ordering::SeqCst);
+        }
+
+        let _guard = DETOUR_TEST_LOCK.lock();
+        let prev_active = DOM_MUTATIONS_ACTIVE.swap(true, Ordering::SeqCst);
+        let prev_core = ORIG_DIV_LAYOUT_CORE.swap(
+            stub_layout_core as *const () as *mut c_void,
+            Ordering::SeqCst,
+        );
+        let prev_req = ORIG_DIV_REQUEST_LAYOUT.swap(
+            stub_request_layout as *const () as *mut c_void,
+            Ordering::SeqCst,
+        );
+        LAYOUT_CORE_CALLS.store(0, Ordering::SeqCst);
+        REQUEST_LAYOUT_CALLS.store(0, Ordering::SeqCst);
+
+        let bad_ptrs: [*mut u8; 6] = [
+            std::ptr::null_mut(),
+            (MIN_VALID_USER_PTR - 1) as *mut u8,
+            (MAX_VALID_USER_PTR + 1) as *mut u8,
+            usize::MAX as *mut u8,
+            (MAX_VALID_USER_PTR - 8) as *mut u8,
+            (MAX_VALID_USER_PTR - DRAWABLE_DIV_INNER_OFFSET + 1) as *mut u8,
+        ];
+
+        for bad in bad_ptrs {
+            let ret = unsafe {
+                sunrise_div_layout_core_detour(std::ptr::null_mut(), bad as *const u8, bad)
+            };
+            assert_eq!(ret, 0xCAFE_BABE);
+
+            unsafe {
+                sunrise_div_request_layout_detour(
+                    bad,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                );
+                draw_on_div(bad, "root", std::ptr::null_mut(), std::ptr::null_mut());
+                draw_additions_on_div(bad, "snr-r1", std::ptr::null_mut(), std::ptr::null_mut());
+            }
+        }
+        assert_eq!(LAYOUT_CORE_CALLS.load(Ordering::SeqCst), bad_ptrs.len());
+        assert_eq!(REQUEST_LAYOUT_CALLS.load(Ordering::SeqCst), bad_ptrs.len());
+
+        // Valid misaligned ctx/div/drawable_div buffers should be read via unaligned
+        // checked_read_at without UB and still forward to the original trampolines.
+        let mut inter_backing = vec![0u8; INTERACTIVITY_ELEMENT_ID_OFFSET + 41];
+        let inter_unaligned = unsafe { inter_backing.as_mut_ptr().add(1) };
+        unsafe {
+            let elem = inter_unaligned.add(INTERACTIVITY_ELEMENT_ID_OFFSET);
+            *elem = PHOENIX_ELEMENT_ID_TAG_NAME;
+            *elem.add(8) = 4;
+            std::ptr::copy_nonoverlapping(b"chat".as_ptr(), elem.add(9), 4);
+        }
+
+        let mut div_backing = vec![0u8; PHOENIX_DIV_SIZE + 1];
+        let div_unaligned = unsafe { div_backing.as_mut_ptr().add(1) };
+        unsafe {
+            std::ptr::write_unaligned(
+                div_unaligned.add(8) as *mut *const u8,
+                inter_unaligned as *const u8,
+            );
+        }
+
+        let mut ctx_backing = [0u8; 0x31];
+        let ctx_unaligned = unsafe { ctx_backing.as_mut_ptr().add(1) };
+        unsafe {
+            std::ptr::write_unaligned(ctx_unaligned as *mut *mut u8, div_unaligned);
+            std::ptr::write_unaligned(
+                ctx_unaligned.add(0x20) as *mut *mut c_void,
+                std::ptr::null_mut(),
+            );
+        }
+
+        let ret = unsafe {
+            sunrise_div_layout_core_detour(
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                ctx_unaligned,
+            )
+        };
+        assert_eq!(ret, 0xCAFE_BABE);
+        assert_eq!(LAYOUT_CORE_CALLS.load(Ordering::SeqCst), bad_ptrs.len() + 1);
+
+        let mut drawable_backing = vec![0u8; DRAWABLE_DIV_INNER_OFFSET + PHOENIX_DIV_SIZE + 1];
+        let drawable_unaligned = unsafe { drawable_backing.as_mut_ptr().add(1) };
+        unsafe {
+            let inner = drawable_unaligned.add(DRAWABLE_DIV_INNER_OFFSET);
+            std::ptr::write_unaligned(
+                inner.add(8) as *mut *const u8,
+                inter_unaligned as *const u8,
+            );
+            sunrise_div_request_layout_detour(
+                drawable_unaligned,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+        }
+        assert_eq!(
+            REQUEST_LAYOUT_CALLS.load(Ordering::SeqCst),
+            bad_ptrs.len() + 1
+        );
+
+        ORIG_DIV_LAYOUT_CORE.store(prev_core, Ordering::SeqCst);
+        ORIG_DIV_REQUEST_LAYOUT.store(prev_req, Ordering::SeqCst);
+        DOM_MUTATIONS_ACTIVE.store(prev_active, Ordering::SeqCst);
     }
 }

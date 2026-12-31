@@ -11,13 +11,13 @@ use crate::dcomp::ClipRectF;
 use crate::dom_mutations::{
     INTERACTIVITY_ELEMENT_ID_OFFSET, are_dom_mutations_active, read_phoenix_element_id_borrowed,
 };
+use crate::ffi_guard::{checked_read_at, checked_user_add};
 use crate::native_settings::is_sunrise_settings_page_active;
 
 pub const DRAWABLE_DIV_STATE_READY: u8 = 3;
 pub const DRAWABLE_DIV_BOUNDS_OFFSET: usize = 0x28;
 pub const DRAWABLE_DIV_INTERACTIVITY_OFFSET: usize = 0x90;
 
-const MIN_VALID_USER_PTR: usize = 0x10000;
 const MAX_TRACKED_HITBOXES: usize = 512;
 const MAX_TRACKED_PICKER_ELEMENTS: usize = 4096;
 const STALE_ENTRY_FRAME_WINDOW: u64 = 120;
@@ -894,26 +894,37 @@ unsafe fn record_drawable_div_hitbox(
         || are_chatbar_buttons_active()
         || are_dom_mutations_active();
 
-    if !any_active || (drawable_div as usize) < MIN_VALID_USER_PTR {
+    if !any_active {
         return;
     }
-    let state_tag = unsafe { *drawable_div };
+    let drawable_addr = drawable_div as usize;
+    let Some(state_tag) = (unsafe { checked_read_at::<u8>(drawable_addr, 0) }) else {
+        return;
+    };
     if state_tag != DRAWABLE_DIV_STATE_READY {
         return;
     }
     ALL_PAINTED_DIVS.fetch_add(1, Ordering::Relaxed);
     FRAME_WINDOW.store(window as usize, Ordering::Relaxed);
     finish_awaited_render_after_paint();
-    let inter_ptr =
-        unsafe { *(drawable_div.add(DRAWABLE_DIV_INTERACTIVITY_OFFSET) as *const *const u8) };
-    if (inter_ptr as usize) < MIN_VALID_USER_PTR {
-        return;
-    }
-    let elem_id_ptr = unsafe { inter_ptr.add(INTERACTIVITY_ELEMENT_ID_OFFSET) };
-    let Some(id_str) = (unsafe { read_phoenix_element_id_borrowed(elem_id_ptr) }) else {
+    let Some(inter_ptr) = (unsafe {
+        checked_read_at::<*const u8>(drawable_addr, DRAWABLE_DIV_INTERACTIVITY_OFFSET)
+    }) else {
         return;
     };
-    let width = unsafe { *(drawable_div.add(DRAWABLE_DIV_BOUNDS_OFFSET + 8) as *const f32) };
+    let Some(elem_id_addr) = checked_user_add(inter_ptr as usize, INTERACTIVITY_ELEMENT_ID_OFFSET)
+    else {
+        return;
+    };
+    let Some(id_str) = (unsafe { read_phoenix_element_id_borrowed(elem_id_addr as *const u8) })
+    else {
+        return;
+    };
+    let Some(width) =
+        (unsafe { checked_read_at::<f32>(drawable_addr, DRAWABLE_DIV_BOUNDS_OFFSET + 8) })
+    else {
+        return;
+    };
     if crate::narrow::measure(id_str, width, window) {
         return;
     }
@@ -942,11 +953,25 @@ unsafe fn record_drawable_div_hitbox(
     {
         return;
     }
-    let bounds_ptr = unsafe { drawable_div.add(DRAWABLE_DIV_BOUNDS_OFFSET) as *const f32 };
-    let x = unsafe { *bounds_ptr };
-    let y = unsafe { *bounds_ptr.add(1) };
-    let w = unsafe { *bounds_ptr.add(2) };
-    let h = unsafe { *bounds_ptr.add(3) };
+    let Some(x) = (unsafe { checked_read_at::<f32>(drawable_addr, DRAWABLE_DIV_BOUNDS_OFFSET) })
+    else {
+        return;
+    };
+    let Some(y) =
+        (unsafe { checked_read_at::<f32>(drawable_addr, DRAWABLE_DIV_BOUNDS_OFFSET + 4) })
+    else {
+        return;
+    };
+    let Some(w) =
+        (unsafe { checked_read_at::<f32>(drawable_addr, DRAWABLE_DIV_BOUNDS_OFFSET + 8) })
+    else {
+        return;
+    };
+    let Some(h) =
+        (unsafe { checked_read_at::<f32>(drawable_addr, DRAWABLE_DIV_BOUNDS_OFFSET + 12) })
+    else {
+        return;
+    };
     if x.is_finite()
         && y.is_finite()
         && w.is_finite()
@@ -989,15 +1014,24 @@ unsafe fn record_drawable_div_hitbox(
 }
 
 unsafe fn measure_scroll_box(drawable_div: *const u8) {
-    if !crate::smooth_scroll::has_boxes()
-        || (drawable_div as usize) < MIN_VALID_USER_PTR
-        || unsafe { *drawable_div } != DRAWABLE_DIV_STATE_READY
-    {
+    if !crate::smooth_scroll::has_boxes() {
         return;
     }
+    let drawable_addr = drawable_div as usize;
+    if (unsafe { checked_read_at::<u8>(drawable_addr, 0) }) != Some(DRAWABLE_DIV_STATE_READY) {
+        return;
+    }
+    let Some(inter_ptr) = (unsafe {
+        checked_read_at::<*const u8>(drawable_addr, DRAWABLE_DIV_INTERACTIVITY_OFFSET)
+    }) else {
+        return;
+    };
+    let Some(height) =
+        (unsafe { checked_read_at::<f32>(drawable_addr, DRAWABLE_DIV_BOUNDS_OFFSET + 12) })
+    else {
+        return;
+    };
     unsafe {
-        let inter_ptr = *(drawable_div.add(DRAWABLE_DIV_INTERACTIVITY_OFFSET) as *const *const u8);
-        let height = *(drawable_div.add(DRAWABLE_DIV_BOUNDS_OFFSET + 12) as *const f32);
         crate::smooth_scroll::measure_box(inter_ptr, height);
     }
 }
@@ -1061,4 +1095,152 @@ pub unsafe extern "C" fn sunrise_stateful_div_paint_detour(
             }
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ffi_guard::{MAX_VALID_USER_PTR, MIN_VALID_USER_PTR};
+    use crate::scope_tree::PHOENIX_ELEMENT_ID_TAG_NAME;
+
+    #[test]
+    fn prepaint_hooks_reject_invalid_pointers_and_handle_valid_buffers() {
+        static TEST_LOCK: Mutex<()> = Mutex::new(());
+        static PREPAINT_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static STATEFUL_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+        unsafe extern "C" fn stub_prepaint(
+            sret: *mut u8,
+            _drawable_div: *mut u8,
+            _window: *mut c_void,
+            _app: *mut c_void,
+        ) -> *mut u8 {
+            PREPAINT_CALLS.fetch_add(1, Ordering::SeqCst);
+            sret
+        }
+
+        unsafe extern "C" fn stub_stateful(
+            sret: *mut u8,
+            _drawable_div: *mut u8,
+            _window: *mut c_void,
+            _app: *mut c_void,
+        ) -> *mut u8 {
+            STATEFUL_CALLS.fetch_add(1, Ordering::SeqCst);
+            sret
+        }
+
+        let _guard = TEST_LOCK.lock();
+        let prev_picker = PICKER_ACTIVE_FAST.swap(true, Ordering::SeqCst);
+        let prev_prepaint =
+            ORIG_DIV_PREPAINT.swap(stub_prepaint as *const () as *mut c_void, Ordering::SeqCst);
+        let prev_stateful = ORIG_STATEFUL_DIV_PAINT
+            .swap(stub_stateful as *const () as *mut c_void, Ordering::SeqCst);
+        PREPAINT_CALLS.store(0, Ordering::SeqCst);
+        STATEFUL_CALLS.store(0, Ordering::SeqCst);
+
+        let mut sret_buf = [0u8; 8];
+        let sret_ptr = sret_buf.as_mut_ptr();
+
+        let bad_ptrs: [*mut u8; 6] = [
+            std::ptr::null_mut(),
+            (MIN_VALID_USER_PTR - 1) as *mut u8,
+            (MAX_VALID_USER_PTR + 1) as *mut u8,
+            usize::MAX as *mut u8,
+            (MAX_VALID_USER_PTR - DRAWABLE_DIV_INTERACTIVITY_OFFSET + 1) as *mut u8,
+            (MAX_VALID_USER_PTR - DRAWABLE_DIV_BOUNDS_OFFSET) as *mut u8,
+        ];
+
+        for bad in bad_ptrs {
+            let r1 = unsafe {
+                sunrise_div_prepaint_detour(
+                    sret_ptr,
+                    bad,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            };
+            assert_eq!(r1, sret_ptr);
+
+            let r2 = unsafe {
+                sunrise_stateful_div_paint_detour(
+                    sret_ptr,
+                    bad,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            };
+            assert_eq!(r2, sret_ptr);
+
+            unsafe { measure_scroll_box(bad as *const u8) };
+        }
+        assert_eq!(PREPAINT_CALLS.load(Ordering::SeqCst), bad_ptrs.len());
+        assert_eq!(STATEFUL_CALLS.load(Ordering::SeqCst), bad_ptrs.len());
+
+        // Valid buffer with both aligned and misaligned (offset +1) layouts.
+        for offset in [0usize, 1usize] {
+            let mut inter_backing = vec![0u8; INTERACTIVITY_ELEMENT_ID_OFFSET + 40 + offset];
+            let inter_ptr = unsafe { inter_backing.as_mut_ptr().add(offset) };
+            let name = if offset == 0 {
+                b"sunrise-test-al"
+            } else {
+                b"sunrise-test-un"
+            };
+            unsafe {
+                let elem = inter_ptr.add(INTERACTIVITY_ELEMENT_ID_OFFSET);
+                *elem = PHOENIX_ELEMENT_ID_TAG_NAME;
+                *elem.add(8) = name.len() as u8;
+                std::ptr::copy_nonoverlapping(name.as_ptr(), elem.add(9), name.len());
+            }
+
+            let mut drawable_backing =
+                vec![0u8; DRAWABLE_DIV_INTERACTIVITY_OFFSET + 16 + offset];
+            let drawable_ptr = unsafe { drawable_backing.as_mut_ptr().add(offset) };
+            unsafe {
+                *drawable_ptr = DRAWABLE_DIV_STATE_READY;
+                std::ptr::write_unaligned(
+                    drawable_ptr.add(DRAWABLE_DIV_INTERACTIVITY_OFFSET) as *mut *const u8,
+                    inter_ptr as *const u8,
+                );
+                std::ptr::write_unaligned(
+                    drawable_ptr.add(DRAWABLE_DIV_BOUNDS_OFFSET) as *mut f32,
+                    10.0f32,
+                );
+                std::ptr::write_unaligned(
+                    drawable_ptr.add(DRAWABLE_DIV_BOUNDS_OFFSET + 4) as *mut f32,
+                    20.0f32,
+                );
+                std::ptr::write_unaligned(
+                    drawable_ptr.add(DRAWABLE_DIV_BOUNDS_OFFSET + 8) as *mut f32,
+                    100.0f32,
+                );
+                std::ptr::write_unaligned(
+                    drawable_ptr.add(DRAWABLE_DIV_BOUNDS_OFFSET + 12) as *mut f32,
+                    40.0f32,
+                );
+
+                let ret = sunrise_div_prepaint_detour(
+                    sret_ptr,
+                    drawable_ptr,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                );
+                assert_eq!(ret, sret_ptr);
+                measure_scroll_box(drawable_ptr as *const u8);
+            }
+
+            let key = std::str::from_utf8(name).expect("valid utf8");
+            let guard = store().read();
+            let hitbox = guard
+                .hitboxes
+                .get(key)
+                .expect("valid drawable_div should record hitbox");
+            assert_eq!(hitbox.rect, ClipRectF::new(10.0, 20.0, 110.0, 60.0));
+        }
+
+        assert_eq!(PREPAINT_CALLS.load(Ordering::SeqCst), bad_ptrs.len() + 2);
+
+        ORIG_DIV_PREPAINT.store(prev_prepaint, Ordering::SeqCst);
+        ORIG_STATEFUL_DIV_PAINT.store(prev_stateful, Ordering::SeqCst);
+        PICKER_ACTIVE_FAST.store(prev_picker, Ordering::SeqCst);
+    }
 }
