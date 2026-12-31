@@ -12,11 +12,12 @@ use sunrise_abi::css::{
 use sunrise_abi::ui::{ColorValue, Edges, FlexDir};
 use sunrise_css::{
     AliasMap, CompileOptions, CssError, FontFormat, INFINITE_ITERATIONS,
-    MAX_DECOMPRESSED_FONT_BYTES, MatchNode, SelectorIndex, StylesheetWatcher, WatchSource,
-    compile_stylesheet, compile_stylesheet_with_options, decode_font_spec, decode_font_to_sfnt,
-    eval_calc, eval_color_mix, extract_theme_metadata, import_legacy_theme, is_variable_used,
-    load_font_src, merge_stylesheets, page_variables, parse_nth_child, parse_stylesheet,
-    state_flags, what_does_nothing,
+    MAX_DECOMPRESSED_FONT_BYTES, MAX_STYLESHEET_BYTES, MatchNode, SelectorIndex,
+    StylesheetWatcher, WatchSource, compile_stylesheet, compile_stylesheet_with_options,
+    decode_data_uri, decode_font_spec, decode_font_to_sfnt, eval_calc, eval_color_mix,
+    extract_theme_metadata, import_legacy_theme, is_variable_used, load_font_src,
+    merge_stylesheets, page_variables, parse_nth_child, parse_stylesheet, state_flags,
+    what_does_nothing,
 };
 use tempfile::TempDir;
 use ttf_parser::Face;
@@ -1897,4 +1898,55 @@ fn what_does_nothing_is_said_with_its_line() {
     let used: Vec<&str> =
         names.into_iter().filter(|name| is_variable_used(&ast, name)).collect();
     assert_eq!(used, ["--a", "--b"]);
+}
+
+#[test]
+fn decode_data_uri_bounds_allocations_and_decoded_size() {
+    let uri_b64 = format!("data:font/ttf;base64,{}", "A".repeat(48 * 1024 * 1024));
+    assert!(matches!(decode_data_uri(&uri_b64), Err(CssError::FontDecode(_))));
+
+    let uri_ws = format!("data:font/ttf;base64,{}", " ".repeat(48 * 1024 * 1024));
+    let ws_bytes = decode_data_uri(&uri_ws).expect("whitespace-only base64 decodes to empty");
+    assert!(ws_bytes.is_empty());
+    assert!(ws_bytes.capacity() <= MAX_DECOMPRESSED_FONT_BYTES);
+
+    let wrapped = decode_data_uri("data:font/ttf;base64, U3Vu\r\n cmlzZQ== \n")
+        .expect("whitespace-wrapped base64 still decodes");
+    assert_eq!(wrapped, b"Sunrise");
+
+    let uri_pct = format!("data:font/ttf,{}", "A".repeat(36 * 1024 * 1024));
+    assert!(matches!(decode_data_uri(&uri_pct), Err(CssError::FontDecode(_))));
+}
+
+#[test]
+fn stylesheet_watcher_rejects_oversized_css_files() {
+    let dir = TempDir::new().expect("temp dir");
+    let oversized_path = dir.path().join("huge.sunrise.css");
+    {
+        let file = fs::File::create(&oversized_path).expect("create huge css");
+        file.set_len((MAX_STYLESHEET_BYTES as u64) + 1)
+            .expect("set oversized length");
+    }
+
+    let watch_src = WatchSource {
+        id: "huge".to_owned(),
+        path: oversized_path.clone(),
+        layer: LayerOrder::User,
+        is_legacy_theme: false,
+        alias_map: None,
+    };
+    assert!(matches!(
+        StylesheetWatcher::start(vec![watch_src.clone()], Duration::from_millis(25), None),
+        Err(CssError::Io(_))
+    ));
+
+    {
+        let file = fs::File::create(&oversized_path).expect("recreate 40 MiB css");
+        file.set_len(40 * 1024 * 1024)
+            .expect("set 40 MiB length");
+    }
+    assert!(matches!(
+        StylesheetWatcher::start(vec![watch_src], Duration::from_millis(25), None),
+        Err(CssError::Io(_))
+    ));
 }

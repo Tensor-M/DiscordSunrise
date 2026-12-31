@@ -1,5 +1,6 @@
 use std::collections::HashSet;
-use std::fs;
+use std::fs::{self, File};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -16,6 +17,40 @@ use crate::error::CssError;
 use crate::legacy_theme::{AliasMap, import_legacy_theme};
 use crate::matcher::SelectorIndex;
 use crate::parser::ParseOptions;
+
+pub const MAX_STYLESHEET_BYTES: usize = 16 * 1024 * 1024;
+
+pub fn read_stylesheet_bytes(path: &Path) -> io::Result<Vec<u8>> {
+    let max_bytes = MAX_STYLESHEET_BYTES as u64;
+    let file = File::open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "stylesheet path is not a regular file",
+        ));
+    }
+    if meta.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("stylesheet exceeds maximum size of {MAX_STYLESHEET_BYTES} bytes"),
+        ));
+    }
+    let mut bytes = Vec::with_capacity((meta.len() as usize).min(MAX_STYLESHEET_BYTES));
+    file.take(max_bytes + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_STYLESHEET_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("stylesheet exceeds maximum size of {MAX_STYLESHEET_BYTES} bytes"),
+        ));
+    }
+    Ok(bytes)
+}
+
+pub fn read_stylesheet_string(path: &Path) -> io::Result<String> {
+    let bytes = read_stylesheet_bytes(path)?;
+    String::from_utf8(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
 
 #[derive(Debug, Clone)]
 pub struct WatchSource {
@@ -295,7 +330,7 @@ fn compile_sources(
     let start = Instant::now();
     let mut compiled = Vec::with_capacity(sources.len());
     for src in sources {
-        let content = fs::read_to_string(&src.path)
+        let content = read_stylesheet_string(&src.path)
             .map_err(|e| CssError::Io(format!("failed to read '{}': {e}", src.path.display())))?;
         let base_dir = src.path.parent();
         let sheet = if src.is_legacy_theme {

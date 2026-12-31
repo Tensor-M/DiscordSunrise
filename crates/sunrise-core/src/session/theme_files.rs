@@ -53,7 +53,7 @@ pub(super) fn css_files(folder: &Path) -> std::io::Result<Vec<PathBuf>> {
 }
 
 pub(super) fn read_css(file: &Path) -> std::io::Result<String> {
-    let bytes = std::fs::read(file)?;
+    let bytes = sunrise_css::read_stylesheet_bytes(file)?;
     Ok(String::from_utf8_lossy(&bytes).trim_start_matches('\u{feff}').to_owned())
 }
 
@@ -290,5 +290,20 @@ mod tests {
         wait_for("the included one is back", || color() == slate);
         turn("slate", false);
         assert_eq!(color(), None);
+    }
+
+    #[test]
+    fn read_css_rejects_oversized_files_and_strips_bom() {
+        let tmp = tempfile::tempdir().unwrap();
+        let valid = tmp.path().join("bom.css");
+        std::fs::write(&valid, "\u{feff}:root { --bg: #111111; }").unwrap();
+        assert_eq!(read_css(&valid).unwrap(), ":root { --bg: #111111; }");
+
+        let oversized = tmp.path().join("oversized.css");
+        let f = std::fs::File::create(&oversized).unwrap();
+        f.set_len((sunrise_css::MAX_STYLESHEET_BYTES as u64) + 1).unwrap();
+        drop(f);
+        let err = read_css(&oversized).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
     }
 }

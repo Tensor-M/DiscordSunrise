@@ -242,7 +242,7 @@ pub fn decode_data_uri(uri: &str) -> Result<Vec<u8>, CssError> {
 }
 
 fn decode_base64(input: &str) -> Result<Vec<u8>, CssError> {
-    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut out = Vec::new();
     let mut buf = [0u8; 4];
     let mut count = 0usize;
     let mut pad = 0usize;
@@ -268,6 +268,12 @@ fn decode_base64(input: &str) -> Result<Vec<u8>, CssError> {
         buf[count] = val;
         count += 1;
         if count == 4 {
+            let needed = 1 + usize::from(pad < 2) + usize::from(pad == 0);
+            if out.len() + needed > MAX_DECOMPRESSED_FONT_BYTES {
+                return Err(CssError::FontDecode(
+                    "data URI font exceeds maximum size".to_owned(),
+                ));
+            }
             out.push((buf[0] << 2) | (buf[1] >> 4));
             if pad < 2 {
                 out.push((buf[1] << 4) | (buf[2] >> 2));
@@ -281,8 +287,18 @@ fn decode_base64(input: &str) -> Result<Vec<u8>, CssError> {
     }
 
     if count == 2 {
+        if out.len() + 1 > MAX_DECOMPRESSED_FONT_BYTES {
+            return Err(CssError::FontDecode(
+                "data URI font exceeds maximum size".to_owned(),
+            ));
+        }
         out.push((buf[0] << 2) | (buf[1] >> 4));
     } else if count == 3 {
+        if out.len() + 2 > MAX_DECOMPRESSED_FONT_BYTES {
+            return Err(CssError::FontDecode(
+                "data URI font exceeds maximum size".to_owned(),
+            ));
+        }
         out.push((buf[0] << 2) | (buf[1] >> 4));
         out.push((buf[1] << 4) | (buf[2] >> 2));
     } else if count == 1 {
@@ -294,9 +310,14 @@ fn decode_base64(input: &str) -> Result<Vec<u8>, CssError> {
 
 fn decode_percent(input: &str) -> Result<Vec<u8>, CssError> {
     let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
+    let mut out = Vec::new();
     let mut i = 0usize;
     while i < bytes.len() {
+        if out.len() >= MAX_DECOMPRESSED_FONT_BYTES {
+            return Err(CssError::FontDecode(
+                "data URI font exceeds maximum size".to_owned(),
+            ));
+        }
         if bytes[i] == b'%' && i + 2 < bytes.len() {
             let hi = hex_nibble(bytes[i + 1])
                 .ok_or_else(|| CssError::FontDecode("invalid percent escape".to_owned()))?;

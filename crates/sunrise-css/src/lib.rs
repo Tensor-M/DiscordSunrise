@@ -30,7 +30,10 @@ pub use parser::{
     parse_single_selector, parse_stylesheet, parse_stylesheet_with_options,
 };
 pub use unused::{is_variable_used, page_variables, what_does_nothing};
-pub use watcher::{FolderWatcher, ReloadEvent, StylesheetWatcher, WatchSource, watch_folder};
+pub use watcher::{
+    FolderWatcher, MAX_STYLESHEET_BYTES, ReloadEvent, StylesheetWatcher, WatchSource,
+    read_stylesheet_bytes, read_stylesheet_string, watch_folder,
+};
 
 pub fn crate_name() -> &'static str {
     "sunrise-css"
