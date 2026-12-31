@@ -15,6 +15,7 @@ export interface DecorateOptions {
   beside?: "name";
   before?: string[];
   without?: string;
+  prepare?: (ids: Snowflake[]) => (() => void) | void;
 }
 
 export interface MessageMenuItemOptions {
@@ -159,7 +160,27 @@ export function createDecorate(host: DecorateHost): DecorateClient {
         const ids = [...new Set(parseJsonOrNull<Snowflake[]>(event.Submit) ?? [])];
         if (ids.length === 0) return;
         const own = new Map(ids.map((id): [Snowflake, Iterable<HandlerId>] => [id, []]));
-        host.raw()?.setDecorations(handlerId, JSON.stringify(ids.map((id) => drawOne(id, own))));
+        let cleanup: (() => void) | void = undefined;
+        if (options?.prepare) {
+          try {
+            cleanup = options.prepare(ids);
+          } catch (error) {
+            host.logError(`could not prepare ${prefix}*: ${error}`);
+          }
+        }
+        let drawn: DrawnDecoration[];
+        try {
+          drawn = ids.map((id) => drawOne(id, own));
+        } finally {
+          if (typeof cleanup === "function") {
+            try {
+              cleanup();
+            } catch (error) {
+              host.logError(`could not clean up ${prefix}*: ${error}`);
+            }
+          }
+        }
+        host.raw()?.setDecorations(handlerId, JSON.stringify(drawn));
         keepHandlers(own);
         if (isStopped) rows.dropAll();
       });
