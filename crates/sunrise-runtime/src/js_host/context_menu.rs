@@ -86,22 +86,27 @@ fn add_functions<'js>(
                 .map_err(|e| throw_js(&ctx, RuntimeError::InvalidArgument(e)))?;
             let item_id = item.item_id.clone();
             if st.is_staging() {
-                let mut pending = st.pending.lock();
-                if let Some(existing) = pending
-                    .context_menu_items
-                    .iter_mut()
-                    .find(|existing| existing.item_id == item.item_id)
-                {
-                    *existing = item;
-                } else if pending.context_menu_items.len() >= MAX_CONTEXT_MENU_ITEMS_PER_PLUGIN {
+                let is_full = {
+                    let mut pending = st.pending.lock();
+                    let items = &mut pending.context_menu_items;
+                    let existing = items.iter_mut().find(|existing| existing.item_id == item.item_id);
+                    if let Some(existing) = existing {
+                        *existing = item;
+                        false
+                    } else if items.len() < MAX_CONTEXT_MENU_ITEMS_PER_PLUGIN {
+                        items.push(item);
+                        false
+                    } else {
+                        true
+                    }
+                };
+                if is_full {
                     return Err(throw_js(
                         &ctx,
                         RuntimeError::InvalidArgument(format!(
                             "a plugin can have {MAX_CONTEXT_MENU_ITEMS_PER_PLUGIN} menu items"
                         )),
                     ));
-                } else {
-                    pending.context_menu_items.push(item);
                 }
             } else {
                 st.bridge

@@ -102,24 +102,26 @@ pub(super) fn add_to<'js>(
                     .validate()
                     .map_err(|e| throw_js(&ctx, RuntimeError::InvalidArgument(e)))?;
                 if st.is_staging() {
-                    let mut pending = st.pending.lock();
-                    let decorators = &mut pending.decorators.decorators;
-                    if let Some(existing) =
-                        decorators.iter_mut().find(|d| d.handler_id == decorator.handler_id)
                     {
-                        *existing = decorator;
-                        return Ok(());
+                        let mut pending = st.pending.lock();
+                        let decorators = &mut pending.decorators.decorators;
+                        if let Some(existing) =
+                            decorators.iter_mut().find(|d| d.handler_id == decorator.handler_id)
+                        {
+                            *existing = decorator;
+                            return Ok(());
+                        }
+                        if decorators.len() < MAX_DECORATORS_PER_PLUGIN {
+                            decorators.push(decorator);
+                            return Ok(());
+                        }
                     }
-                    if decorators.len() >= MAX_DECORATORS_PER_PLUGIN {
-                        return Err(throw_js(
-                            &ctx,
-                            RuntimeError::InvalidArgument(format!(
-                                "a plugin can have {MAX_DECORATORS_PER_PLUGIN} decorators"
-                            )),
-                        ));
-                    }
-                    decorators.push(decorator);
-                    return Ok(());
+                    return Err(throw_js(
+                        &ctx,
+                        RuntimeError::InvalidArgument(format!(
+                            "a plugin can have {MAX_DECORATORS_PER_PLUGIN} decorators"
+                        )),
+                    ));
                 }
                 st.bridge
                     .add_decorator(decorator)
