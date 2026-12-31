@@ -489,11 +489,16 @@ fn run_entrypoint_bootstrap() {
     let bg_session = session.clone();
     let bg_boot = boot_state.clone();
     let bg_data = data_dir;
-    let _ = std::thread::Builder::new()
+    if let Err(err) = std::thread::Builder::new()
         .name("sunrise-runtime-boot".to_owned())
         .spawn(move || {
-            boot_plugins_and_themes_background(&bg_session, &bg_data, bg_boot.as_ref());
-        });
+            run_guarded("boot_plugins_and_themes_background", || {
+                boot_plugins_and_themes_background(&bg_session, &bg_data, bg_boot.as_ref());
+            });
+        })
+    {
+        tracing::error!(error = %err, "failed to spawn sunrise-runtime-boot thread");
+    }
 
     let qa_pipe = if should_enable_qa_pipe() {
         // A sandboxed Discord runs next to the real one, so it gets a pipe of its own.
@@ -620,8 +625,29 @@ fn boot_plugins_and_themes_background(
         });
     }
     // Last, because GitHub can take a while to answer.
-    session.refresh_old_marketplace();
-    session.update_plugins();
+    run_guarded("refresh_old_marketplace", || {
+        session.refresh_old_marketplace();
+    });
+    run_guarded("update_plugins", || {
+        session.update_plugins();
+    });
+}
+
+fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(msg) = payload.downcast_ref::<&str>() {
+        (*msg).to_owned()
+    } else if let Some(msg) = payload.downcast_ref::<String>() {
+        msg.clone()
+    } else {
+        "non-string panic payload".to_owned()
+    }
+}
+
+fn run_guarded(step: &'static str, f: impl FnOnce()) {
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        let panic = panic_payload_message(payload.as_ref());
+        tracing::error!(step, panic = %panic, "sunrise-runtime-boot panicked");
+    }
 }
 
 fn store_live_runtime(live: LiveCoreRuntime) {
@@ -851,4 +877,30 @@ unsafe fn read_pe_image_size(module_base: usize) -> usize {
         return 0;
     }
     u32::from_le_bytes([nt[24 + 56], nt[24 + 57], nt[24 + 58], nt[24 + 59]]) as usize
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{panic_payload_message, run_guarded};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn run_guarded_catches_panics_and_continues() {
+        let ran_after = AtomicBool::new(false);
+        run_guarded("str_panic", || panic!("boom str"));
+        run_guarded("string_panic", || panic!("{}", "boom string"));
+        run_guarded("non_string_panic", || std::panic::panic_any(42usize));
+        run_guarded("after", || ran_after.store(true, Ordering::SeqCst));
+        assert!(ran_after.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn panic_payload_message_formats_known_and_unknown_payloads() {
+        assert_eq!(panic_payload_message(&"static msg"), "static msg");
+        assert_eq!(
+            panic_payload_message(&"owned msg".to_owned()),
+            "owned msg"
+        );
+        assert_eq!(panic_payload_message(&123u32), "non-string panic payload");
+    }
 }
