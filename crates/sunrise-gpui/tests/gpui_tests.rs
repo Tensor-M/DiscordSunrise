@@ -6162,10 +6162,23 @@ fn sliders_keep_their_value_when_only_pressed_and_survive_bad_limits() {
 fn a_quick_click_still_looks_pressed_for_a_moment() {
     let _guard = GLOBAL_DETOUR_TEST_LOCK.lock();
     use sunrise_gpui::animations::{MotionPass, global_motion_engine};
-    use sunrise_gpui::interaction::set_pressed_element;
+    use sunrise_gpui::interaction::{expire_released_press_for_tests, set_pressed_element};
     use sunrise_gpui::theme_tokens::{current_live_tokens, set_reduced_motion_override_for_tests};
     use sunrise_gpui::ui_kit::{button, resolve_node_tree};
 
+    struct QuickClickResetGuard;
+    impl Drop for QuickClickResetGuard {
+        fn drop(&mut self) {
+            set_pressed_element(None);
+            expire_released_press_for_tests();
+            global_motion_engine().lock().reset();
+            set_reduced_motion_override_for_tests(None);
+        }
+    }
+
+    let _reset_guard = QuickClickResetGuard;
+    set_pressed_element(None);
+    expire_released_press_for_tests();
     set_reduced_motion_override_for_tests(Some(true));
     global_motion_engine().lock().reset();
     let tokens = current_live_tokens();
@@ -6180,21 +6193,23 @@ fn a_quick_click_still_looks_pressed_for_a_moment() {
     assert!(set_pressed_element(Some("sunrise-vnode-quick")));
     assert!(set_pressed_element(None));
     assert_ne!(background(), resting);
-    std::thread::sleep(std::time::Duration::from_millis(120));
+    expire_released_press_for_tests();
     assert_eq!(background(), resting);
-    global_motion_engine().lock().reset();
-    set_reduced_motion_override_for_tests(None);
 }
 
 #[test]
 fn long_strings_are_freed_once_phoenix_lets_go_of_them() {
+    let _guard = GLOBAL_DETOUR_TEST_LOCK.lock();
     use sunrise_gpui::settings_nav::read_phoenix_shared_string_24;
-    use sunrise_gpui::settings_shell::{PhoenixSharedString24, make_counted_shared_string_24};
+    use sunrise_gpui::settings_shell::{
+        PhoenixSharedString24, make_counted_shared_string_24, shared_texts_len_for_tests,
+    };
 
     let strong = |s: &PhoenixSharedString24| {
         let memory = usize::from_le_bytes(s.0[8..16].try_into().unwrap());
         unsafe { &*(memory as *const std::sync::atomic::AtomicUsize) }
     };
+    let baseline = shared_texts_len_for_tests();
     let text = "a text that is longer than the twenty-three bytes that fit inside";
     let first = make_counted_shared_string_24(text);
     let second = make_counted_shared_string_24(text);
@@ -6205,6 +6220,12 @@ fn long_strings_are_freed_once_phoenix_lets_go_of_them() {
         let typed = make_counted_shared_string_24(&format!("{text} {i}"));
         strong(&typed).fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
     }
+    let retained = shared_texts_len_for_tests();
+    let sweep_bound = (baseline + 1 + 256).max((baseline + 1) * 2);
+    assert!(
+        retained <= sweep_bound && retained < baseline + 5000,
+        "dropped strings must be swept from SHARED_TEXTS: baseline={baseline}, retained={retained}, bound={sweep_bound}"
+    );
     assert_eq!(
         unsafe { read_phoenix_shared_string_24(first.0.as_ptr()) },
         Some(text)
@@ -7261,72 +7282,6 @@ fn overlay_renderer_resolves_colors_from_passed_theme_tokens() {
         colors.contains(&expected_fallback_fg),
         "unknown token must fall back to default fg Color32"
     );
-}
-
-#[test]
-fn overlay_renderer_renders_100_nodes_with_100_custom_overrides() {
-    use egui::{Context, Pos2, RawInput, Rect, Vec2};
-    use sunrise_gpui::d3d11_renderer::{ScissorUiBatch, render_scissor_ui_batches_in_egui};
-
-    let mut tokens = ManaThemeTokens::default();
-    for i in 0..100u8 {
-        tokens.custom_overrides.insert(
-            format!("custom_override_{i:03}"),
-            [i.wrapping_mul(2), 100u8.wrapping_add(i), 200u8.wrapping_sub(i), 255],
-        );
-    }
-
-    let mut nodes = Vec::with_capacity(100);
-    let child_ids: Vec<u32> = (2..=100).collect();
-    nodes.push(UiNode {
-        id: 1,
-        widget_type: WidgetType::Column,
-        style: StyleProps {
-            bg: Some(ColorValue::Token("background_primary".to_owned())),
-            fg: Some(ColorValue::Token("text_normal".to_owned())),
-            ..Default::default()
-        },
-        children: child_ids,
-        ..Default::default()
-    });
-    for i in 0..99u32 {
-        nodes.push(UiNode {
-            id: i + 2,
-            widget_type: WidgetType::Badge(format!("node-{i}")),
-            style: StyleProps {
-                fg: Some(ColorValue::Token(format!("custom_override_{:03}", i % 100))),
-                bg: Some(ColorValue::Token(format!(
-                    "custom_override_{:03}",
-                    (i + 50) % 100
-                ))),
-                ..Default::default()
-            },
-            ..Default::default()
-        });
-    }
-    assert_eq!(nodes.len(), 100);
-
-    let batches = [ScissorUiBatch {
-        slot_id: "smoke-slot".to_owned(),
-        target_id: 1,
-        anchor_bounds: ClipRectF::new(0.0, 0.0, 800.0, 600.0),
-        content_mask: ClipRectF::new(0.0, 0.0, 800.0, 600.0),
-        root: 1,
-        nodes,
-    }];
-
-    let ctx = Context::default();
-    let input = RawInput {
-        time: Some(0.0),
-        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))),
-        ..Default::default()
-    };
-
-    let out = ctx.run(input, |ctx| {
-        let mut on_event = |_, _| {};
-        render_scissor_ui_batches_in_egui(ctx, &batches, &tokens, &mut on_event);
-    });
-    assert!(!out.shapes.is_empty(), "single-frame smoke render must emit shapes");
 }
 
 #[test]

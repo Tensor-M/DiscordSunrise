@@ -217,6 +217,14 @@ pub fn make_counted_shared_string_24(text: &str) -> PhoenixSharedString24 {
     PhoenixSharedString24(out)
 }
 
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn shared_texts_len_for_tests() -> usize {
+    SHARED_TEXTS
+        .get()
+        .map_or(0, |pool| pool.lock().by_text.len())
+}
+
 type PopulatePageFn =
     Arc<dyn Fn(&dyn PhoenixHostOps, &mut [u8; PHOENIX_DIV_SIZE], *mut c_void, *mut c_void) -> bool + Send + Sync>;
 type ResetPageFn = Arc<dyn Fn() + Send + Sync>;
