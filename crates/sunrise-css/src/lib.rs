@@ -23,7 +23,7 @@ pub use fonts::{
 pub use legacy_theme::{
     AliasMap, discord_colors_for, extract_theme_metadata, import_legacy_theme, map_legacy_token,
 };
-pub use matcher::{MatchNode, SelectorIndex, state_flags};
+pub use matcher::{MatchNode, SelectorIndex, selector_index_build_call_count, state_flags};
 pub use parser::{
     AstItem, CompoundAst, DeclarationAst, FontFaceAst, KeyframeStopAst, KeyframesAst, ParseOptions,
     PredicateAst, RuleAst, SelectorAst, StylesheetAst, WallpaperAst, parse_nth_child,
