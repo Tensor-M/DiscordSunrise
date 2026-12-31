@@ -328,7 +328,7 @@
     {
       "id": "volume-booster",
       "name": "VolumeBooster",
-      "version": "1.0.1",
+      "version": "1.0.2",
       "author": "Sunrise Team",
       "authors": [
         {
@@ -344,10 +344,10 @@
         "STORAGE_KV"
       ],
       "subscribed_events": [],
-      "sha256": "257fff5a732d6139e0c9a1d7d8e052b7113bc45c001b113ef4974d318ab762e1",
+      "sha256": "ae4ed369f30c08865389ee973f2319ab59d27cbb2f315af3e3060f8ee9381b66",
       "source_path": "plugins/builtin/volume-booster.ts",
       "discord_server": null,
-      "bundle_path_or_url": "packages/volume-booster/257fff5a732d6139.js",
+      "bundle_path_or_url": "packages/volume-booster/ae4ed369f30c0886.js",
       "assets": [],
       "min_sunrise_version": "0.3.0",
       "released_at": "2026-12-23T21:27:38Z"
