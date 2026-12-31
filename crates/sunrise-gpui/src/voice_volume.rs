@@ -27,7 +27,6 @@ const SAVED_FOR_PERSON: f32 = 199.9;
 const SAVED_FOR_STREAM: f32 = 199.8;
 const SAVED_TOLERANCE: f32 = 0.02;
 const HIGHEST_SAVED: f32 = 200.0;
-const MAX_SAVED_BOOSTS: usize = 1024;
 
 type FnGet = unsafe extern "C" fn(client: *const usize, user_id: u64) -> f32;
 type FnSet = unsafe extern "C" fn(client: *const usize, commit: u8, user_id: u64, volume: f32);
@@ -318,11 +317,7 @@ impl State {
             let was_boosted = self.boosts_of(source).remove(&user_id).is_some();
             return (volume, was_boosted);
         }
-        let boosts = self.boosts_of(source);
-        if !boosts.contains_key(&user_id) && boosts.len() >= MAX_SAVED_BOOSTS {
-            return (volume, false);
-        }
-        let old = boosts.insert(user_id, percent);
+        let old = self.boosts_of(source).insert(user_id, percent);
         (saved_volume(source), old != Some(percent))
     }
 
@@ -617,9 +612,6 @@ pub fn raise_limit(
     }
     for boosts in [&mut saved.people, &mut saved.streams] {
         boosts.retain(|_, percent| is_boost(*percent, HIGHEST_MAX_VOLUME));
-        if let Some(&cutoff) = boosts.keys().nth(MAX_SAVED_BOOSTS) {
-            let _ = boosts.split_off(&cutoff);
-        }
     }
     let (id, changed) = {
         let mut state = STATE.write();
@@ -1202,26 +1194,6 @@ mod tests {
 
         restore_limit(id_b, None);
         assert!(STATE.read().limit.is_none());
-    }
-
-    #[test]
-    fn saved_boosts_are_capped_at_max_saved_boosts() {
-        let _guard = TEST_LOCK.lock();
-        reset_globals();
-        install_fakes();
-        set_slider_max(|max| *MAX.lock() = max);
-
-        let mut saved = VoiceBoosts::default();
-        for i in 0..(MAX_SAVED_BOOSTS as u64 + 50) {
-            saved.people.insert(ID + i, 300.0);
-            saved.streams.insert(ID + i, 350.0);
-        }
-        let id = raise_limit("plugin-a", 1, VolumeLimit { max: 400.0, saved }, None)
-            .expect("capped boosts succeed");
-        let stored = boosts();
-        assert_eq!(stored.people.len(), MAX_SAVED_BOOSTS);
-        assert_eq!(stored.streams.len(), MAX_SAVED_BOOSTS);
-        restore_limit(id, None);
     }
 
     #[test]
