@@ -23,7 +23,7 @@ use rquickjs::{
 };
 use rustc_hash::FxHashMap;
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Weak};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
@@ -154,6 +154,7 @@ struct PendingHostMutations {
     expression_menu_item: Option<sunrise_abi::ExpressionMenuItem>,
     delete_key: Option<DeleteKey>,
     presence_handlers: Vec<sunrise_abi::HandlerId>,
+    media_watches: Vec<(sunrise_abi::MediaApp, u32)>,
     svg_assets: Vec<(String, Vec<u8>)>,
     chatbar_buttons: Vec<ChatbarButtonSpec>,
     removed_chatbar_buttons: Vec<String>,
@@ -188,6 +189,7 @@ impl Default for PendingHostMutations {
             expression_menu_item: None,
             delete_key: None,
             presence_handlers: Vec::new(),
+            media_watches: Vec::new(),
             svg_assets: Vec::new(),
             chatbar_buttons: Vec::new(),
             removed_chatbar_buttons: Vec::new(),
@@ -227,6 +229,7 @@ struct PluginHostState {
     svg_quotas: Arc<Mutex<PluginSvgQuotaTracker>>,
     title_bar_quotas: Arc<Mutex<PluginTitleBarButtonQuotaTracker>>,
     expression_menu_handler: Mutex<Option<sunrise_abi::HandlerId>>,
+    presence_handlers: Mutex<BTreeSet<sunrise_abi::HandlerId>>,
 }
 
 impl PluginHostState {
@@ -268,6 +271,7 @@ impl PluginHostState {
             svg_quotas,
             title_bar_quotas,
             expression_menu_handler: Mutex::new(None),
+            presence_handlers: Mutex::new(BTreeSet::new()),
         }
     }
 
@@ -416,6 +420,7 @@ impl PluginHostState {
             self.bridge.register_keybind(kb)?;
         }
         if mutations.clear_gui {
+            self.presence_handlers.lock().clear();
             let _ = self.bridge.clear_plugin_gui_mutations(&self.plugin_id);
             let _ = self.bridge.clear_plugin_chatbar_buttons(&self.plugin_id);
             self.title_bar_quotas.lock().clear_active(&self.plugin_id);
@@ -439,6 +444,10 @@ impl PluginHostState {
         }
         for handler_id in mutations.presence_handlers {
             self.bridge.watch_presences(&self.plugin_id, handler_id)?;
+            self.presence_handlers.lock().insert(handler_id);
+        }
+        for (app, watch) in mutations.media_watches {
+            self.bridge.watch_media(app, &self.plugin_id, watch)?;
         }
         for (asset_path, bytes) in mutations.svg_assets {
             let normalized = normalize_and_validate_plugin_svg_path(&self.plugin_id, &asset_path)?;
@@ -509,6 +518,10 @@ impl PluginHostState {
         *self.expression_menu_handler.lock() = None;
         let _ = self.bridge.delete_on_click(&self.plugin_id, None);
         let _ = self.bridge.clear_plugin_endpoint_rules(&self.plugin_id);
+        let presence_handlers = std::mem::take(&mut *self.presence_handlers.lock());
+        for handler_id in presence_handlers {
+            self.bridge.unwatch_presences(&self.plugin_id, handler_id);
+        }
         self.bridge.forget_messages(&self.plugin_id, None);
         self.commands.unregister_plugin(&self.plugin_id);
         let _ = self.bridge.unregister_plugin_commands(&self.plugin_id);
@@ -3554,6 +3567,7 @@ fn build_gui_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result<
                 st.pending.lock().clear_gui = true;
                 Ok(())
             } else {
+                st.presence_handlers.lock().clear();
                 let _ = st.bridge.clear_plugin_gui_mutations(&st.plugin_id);
                 let _ = st.bridge.clear_plugin_chatbar_buttons(&st.plugin_id);
                 st.title_bar_quotas.lock().clear_active(&st.plugin_id);
