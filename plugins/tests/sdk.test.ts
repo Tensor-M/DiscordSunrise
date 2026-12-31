@@ -3,6 +3,7 @@ import {
   DISCORD_EPOCH,
   Fragment,
   OptionType,
+  allocateHandlerId,
   bindLocal,
   bindSetting,
   createSunriseClient,
@@ -15,12 +16,14 @@ import {
   parseColor,
   replaceTreeOp,
   resetHandlerIds,
+  setSunriseHost,
   snowflakeDeltaMs,
   snowflakeTimestampMs,
   toPluginSettingDefs,
   ui,
 } from "@sunrise/sdk";
 import { jsx } from "@sunrise/sdk/jsx-runtime";
+import { menuTarget } from "./mock-api/context-menu.ts";
 import { createMockHost } from "./mock-host.ts";
 
 describe("@sunrise/sdk", () => {
@@ -1111,5 +1114,220 @@ describe("@sunrise/sdk", () => {
     expect(flat.nodes.length).toBeGreaterThan(20);
     expect(replaceTreeOp(flat)).toEqual({ ReplaceTree: { root: flat.root, nodes: flat.nodes } });
     expect(flattenTree(null)).toEqual({ root: null, nodes: [], handlers: new Map() });
+  });
+
+  test("addContextMenuItem rolls back handler on throw, guards post-stop clicks/filters, handles bad JSON, and avoids stale disposer clobbers", () => {
+    const host = createMockHost("ctx-menu-hardening");
+    const ctx = createSunriseClient("ctx-menu-hardening");
+    const other = createSunriseClient("ctx-menu-hardening");
+
+    const clicks: string[] = [];
+    let filterCalls = 0;
+    const stopFirst = ctx.gui.addContextMenuItem({
+      id: "shared-item",
+      label: "First",
+      show: (target) => {
+        filterCalls += 1;
+        return Boolean(target.messageId);
+      },
+      onClick: (target) => clicks.push(`first:${target.messageId}`),
+    });
+    const firstItem = host.contextMenu.state.items.find((it) => it.item_id === "shared-item")!;
+    expect(firstItem).toBeDefined();
+
+    // Malformed JSON in filter returns false without throwing or calling show()
+    const callsBeforeBadJson = filterCalls;
+    expect(firstItem.filter?.("{bad json")).toBe(false);
+    expect(filterCalls).toBe(callsBeforeBadJson);
+
+    // Failed re-registration releases newly bound handler without dropping the existing active item
+    const origAdd = host.raw.gui!.addContextMenuItem;
+    host.raw.gui!.addContextMenuItem = () => {
+      throw new Error("addContextMenuItem failed");
+    };
+    const beforeThrowId = allocateHandlerId();
+    expect(() =>
+      ctx.gui.addContextMenuItem({
+        id: "shared-item",
+        label: "Broken",
+        onClick: () => clicks.push("broken"),
+      }),
+    ).toThrow("addContextMenuItem failed");
+    host.raw.gui!.addContextMenuItem = origAdd;
+
+    // Drain 2200 handler allocations so any released handler is evicted while active item stays clickable
+    const drainStart = allocateHandlerId();
+    for (let i = 0; i < 2200; i++) {
+      ctx.gui.append("place", ui.row({ onClick: () => {} }, ui.text("x")), "drain");
+    }
+    const leakedFromThrow = [...host.state.uiHandlers.keys()].filter((id) => id > beforeThrowId && id < drainStart);
+    expect(leakedFromThrow).toEqual([]);
+    expect(host.state.uiHandlers.has(firstItem.handler_id)).toBe(true);
+
+    // Re-registering with the same id supersedes the first disposer
+    const stopSecond = other.gui.addContextMenuItem({
+      id: "shared-item",
+      label: "Second",
+      onClick: (target) => clicks.push(`second:${target.messageId}`),
+    });
+    const secondItem = host.contextMenu.state.items.find((it) => it.item_id === "shared-item")!;
+    expect(secondItem.label).toBe("Second");
+
+    // Calling the stale first disposer must not remove the second item or throw on repeat calls
+    stopFirst();
+    stopFirst();
+    expect(host.contextMenu.state.items).toHaveLength(1);
+    expect(host.contextMenu.state.items[0]?.label).toBe("Second");
+
+    // Queued post-stop MenuClick and filter calls on the stopped first item are ignored
+    const callsBeforeStoppedFilter = filterCalls;
+    expect(firstItem.filter?.(JSON.stringify(menuTarget("message", { messageId: "42" })))).toBe(false);
+    expect(filterCalls).toBe(callsBeforeStoppedFilter);
+    host.fireUiEvent(firstItem.handler_id, { MenuClick: menuTarget("message", { messageId: "42" }) });
+    expect(clicks).toEqual([]);
+
+    // Active second item still works
+    host.fireUiEvent(secondItem.handler_id, { MenuClick: menuTarget("message", { messageId: "99" }) });
+    expect(clicks).toEqual(["second:99"]);
+
+    // Disposing after setSunriseHost(null) must not throw and stops future clicks
+    setSunriseHost(null);
+    expect(() => stopSecond()).not.toThrow();
+    expect(host.contextMenu.state.items).toHaveLength(0);
+    host.fireUiEvent(secondItem.handler_id, { MenuClick: menuTarget("message", { messageId: "100" }) });
+    expect(clicks).toEqual(["second:99"]);
+
+    host.cleanup();
+  });
+
+  test("showMenuTranslate and addMessageMenuItem guard repeat stops, post-stop mutations, bad JSON, and post-teardown disposal", () => {
+    const host = createMockHost("decorate-hardening");
+    const ctx = createSunriseClient("decorate-hardening");
+
+    let hideCalls = 0;
+    const origHide = host.raw.gui!.hideMenuTranslate!;
+    host.raw.gui!.hideMenuTranslate = (id) => {
+      hideCalls += 1;
+      origHide(id);
+    };
+
+    const stopTranslate = ctx.gui.showMenuTranslate(() => {})!;
+    expect(host.decorate.isMenuTranslateShown).toBe(true);
+    setSunriseHost(null);
+    expect(() => stopTranslate()).not.toThrow();
+    expect(() => stopTranslate()).not.toThrow();
+    expect(hideCalls).toBe(1);
+    expect(host.decorate.isMenuTranslateShown).toBe(false);
+
+    // Re-attach host to test addMessageMenuItem
+    setSunriseHost(host.raw);
+    const clicked: string[] = [];
+    const item = ctx.gui.addMessageMenuItem({
+      label: "Inspect",
+      onClick: (id) => clicked.push(id),
+    })!;
+    item.show("555");
+    const rawItem = host.contextMenu.state.items[0]!;
+    expect(rawItem.filter?.(JSON.stringify(menuTarget("message", { messageId: "555" })))).toBe(true);
+    expect(rawItem.filter?.("{invalid")).toBe(false);
+    expect(rawItem.filter?.(JSON.stringify(menuTarget("message", { messageId: null })))).toBe(false);
+
+    // Stop clears shown, ignores post-stop show/hide/click/filter, is idempotent, and works after setSunriseHost(null)
+    setSunriseHost(null);
+    expect(() => item.stop()).not.toThrow();
+    expect(() => item.stop()).not.toThrow();
+    item.show("555");
+    item.hide("555");
+    item.hide();
+    expect(rawItem.filter?.(JSON.stringify(menuTarget("message", { messageId: "555" })))).toBe(false);
+    host.fireUiEvent(rawItem.handler_id, { MenuClick: menuTarget("message", { messageId: "555" }) });
+    expect(clicked).toEqual([]);
+
+    host.cleanup();
+  });
+
+  test("gui.openModal releases newly bound handlers on throw without affecting an existing modal", () => {
+    const host = createMockHost("modal-hardening");
+    const ctx = createSunriseClient("modal-hardening");
+
+    let existingClicks = 0;
+    const closeExisting = ctx.gui.openModal({
+      id: "m1",
+      title: "Existing",
+      body: ui.button({ label: "Body", onClick: () => { existingClicks += 1; } }),
+      footer: ui.button({ label: "Footer", onClick: () => { existingClicks += 1; } }),
+      onClose: () => { existingClicks += 1; },
+    });
+    const existingSpec = host.state.modals.get("m1")!;
+    const existingBodyId = existingSpec.body_nodes.find((n: any) => n.on_click !== null).on_click as number;
+    const existingFooterId = existingSpec.footer_nodes.find((n: any) => n.on_click !== null).on_click as number;
+    const existingCloseId = existingSpec.on_close as number;
+
+    const origOpenModal = host.raw.gui!.openModal!;
+    host.raw.gui!.openModal = () => {
+      throw new Error("openModal failed");
+    };
+    const beforeThrowId = allocateHandlerId();
+    expect(() =>
+      ctx.gui.openModal({
+        id: "m1",
+        title: "Broken",
+        body: ui.button({ label: "B", onClick: () => {} }),
+        footer: ui.button({ label: "F", onClick: () => {} }),
+        onClose: () => {},
+      }),
+    ).toThrow("openModal failed");
+    host.raw.gui!.openModal = origOpenModal;
+
+    const drainStart = allocateHandlerId();
+    for (let i = 0; i < 2200; i++) {
+      ctx.gui.append("place", ui.row({ onClick: () => {} }, ui.text("x")), "drain");
+    }
+    const leaked = [...host.state.uiHandlers.keys()].filter((id) => id > beforeThrowId && id < drainStart);
+    expect(leaked).toEqual([]);
+
+    // Existing modal handlers remain intact and clickable
+    host.fireUiEvent(existingBodyId, "Click");
+    host.fireUiEvent(existingFooterId, "Click");
+    host.fireUiEvent(existingCloseId, "Click");
+    expect(existingClicks).toBe(3);
+
+    closeExisting();
+    host.cleanup();
+  });
+
+  test("chat.deleteOnClick prevents stale disposer clobbers, is idempotent, and disposes safely after host teardown", () => {
+    const host = createMockHost("delete-on-click-hardening");
+    const ctx = createSunriseClient("delete-on-click-hardening");
+    const other = createSunriseClient("delete-on-click-hardening");
+
+    let clearCalls = 0;
+    const origDeleteOnClick = host.raw.chat.deleteOnClick;
+    host.raw.chat.deleteOnClick = (key) => {
+      if (key === null) clearCalls += 1;
+      origDeleteOnClick(key);
+    };
+
+    const stopFirst = ctx.chat.deleteOnClick("backspace");
+    expect(host.state.deleteKey).toBe("backspace");
+
+    const stopSecond = other.chat.deleteOnClick("delete");
+    expect(host.state.deleteKey).toBe("delete");
+
+    // Stale disposer must not clobber the active key
+    stopFirst();
+    expect(host.state.deleteKey).toBe("delete");
+    expect(clearCalls).toBe(0);
+
+    // Active disposer works even after setSunriseHost(null) and is idempotent
+    setSunriseHost(null);
+    expect(() => stopSecond()).not.toThrow();
+    expect(host.state.deleteKey).toBeNull();
+    expect(clearCalls).toBe(1);
+
+    expect(() => stopSecond()).not.toThrow();
+    expect(clearCalls).toBe(1);
+
+    host.cleanup();
   });
 });

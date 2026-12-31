@@ -23,7 +23,8 @@ export interface RawOutgoing {
 export function createOutgoing(raw: () => RawOutgoing): OutgoingClient {
   return {
     onSend(handler) {
-      const id = raw().onSend((messageJson) => {
+      const host = raw();
+      const id = host.onSend((messageJson) => {
         const message = parseJsonOrNull<OutgoingMessage>(messageJson);
         if (!message) return null;
         const toRaw = (answer: OutgoingAnswer): RawOutgoingAnswer =>
@@ -31,7 +32,12 @@ export function createOutgoing(raw: () => RawOutgoing): OutgoingClient {
         const answer = handler(message);
         return answer instanceof Promise ? answer.then(toRaw) : toRaw(answer);
       });
-      return () => raw().offSend(id);
+      let disposed = false;
+      return () => {
+        if (disposed) return;
+        disposed = true;
+        host.offSend(id);
+      };
     },
   };
 }

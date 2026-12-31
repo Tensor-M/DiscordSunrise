@@ -15,6 +15,7 @@ export interface DecorateOptions {
   beside?: "name";
   before?: string[];
   without?: string;
+  prepare?: (ids: Snowflake[]) => (() => void) | void;
 }
 
 export interface MessageMenuItemOptions {
@@ -95,8 +96,8 @@ export function createDecorate(host: DecorateHost): DecorateClient {
       const item: Decorator = {
         refresh() {},
         stop() {
-          running.delete(item);
-          host.raw()?.hideMenuTranslate?.(handlerId);
+          if (!running.delete(item)) return;
+          raw.hideMenuTranslate?.(handlerId);
           listener.dropAll();
         },
       };
@@ -106,18 +107,32 @@ export function createDecorate(host: DecorateHost): DecorateClient {
     addMessageMenuItem({ label, icon, onClick }) {
       if (!host.menu.canAddContextMenuItem("message")) return null;
       const shown = new Set<Snowflake>();
-      const stop = host.menu.addContextMenuItem({
+      let isStopped = false;
+      const stopMenu = host.menu.addContextMenuItem({
         id: `message-${allocateHandlerId()}`,
         label,
         icon,
-        show: ({ messageId }) => shown.has(messageId!),
-        onClick: ({ messageId }) => onClick(messageId!),
+        show: ({ messageId }) => !isStopped && messageId !== null && shown.has(messageId),
+        onClick: ({ messageId }) => {
+          if (!isStopped && messageId !== null) onClick(messageId);
+        },
       });
       return {
-        show: (ids) => [ids].flat().forEach((id) => shown.add(String(id))),
-        hide: (ids) =>
-          ids === undefined ? shown.clear() : [ids].flat().forEach((id) => shown.delete(String(id))),
-        stop,
+        show: (ids) => {
+          if (isStopped) return;
+          [ids].flat().forEach((id) => shown.add(String(id)));
+        },
+        hide: (ids) => {
+          if (isStopped) return;
+          if (ids === undefined) shown.clear();
+          else [ids].flat().forEach((id) => shown.delete(String(id)));
+        },
+        stop() {
+          if (isStopped) return;
+          isStopped = true;
+          shown.clear();
+          stopMenu();
+        },
       };
     },
     decorate(prefix, draw, options) {
@@ -159,7 +174,27 @@ export function createDecorate(host: DecorateHost): DecorateClient {
         const ids = [...new Set(parseJsonOrNull<Snowflake[]>(event.Submit) ?? [])];
         if (ids.length === 0) return;
         const own = new Map(ids.map((id): [Snowflake, Iterable<HandlerId>] => [id, []]));
-        host.raw()?.setDecorations(handlerId, JSON.stringify(ids.map((id) => drawOne(id, own))));
+        let cleanup: (() => void) | void = undefined;
+        if (options?.prepare) {
+          try {
+            cleanup = options.prepare(ids);
+          } catch (error) {
+            host.logError(`could not prepare ${prefix}*: ${error}`);
+          }
+        }
+        let drawn: DrawnDecoration[];
+        try {
+          drawn = ids.map((id) => drawOne(id, own));
+        } finally {
+          if (typeof cleanup === "function") {
+            try {
+              cleanup();
+            } catch (error) {
+              host.logError(`could not clean up ${prefix}*: ${error}`);
+            }
+          }
+        }
+        host.raw()?.setDecorations(handlerId, JSON.stringify(drawn));
         keepHandlers(own);
         if (isStopped) rows.dropAll();
       });

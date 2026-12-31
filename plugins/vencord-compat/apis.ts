@@ -96,38 +96,54 @@ function slotRegistry(slotId: SlotId) {
   };
 }
 
-const messageListeners = new Map<PreSendListener | PreEditListener, () => void>();
+interface MessageListenerEntry {
+  off: () => void;
+}
 
-function addMessageListener(
-  listener: PreSendListener | PreEditListener,
+const preSendListeners = new Map<PreSendListener, MessageListenerEntry>();
+const preEditListeners = new Map<PreEditListener, MessageListenerEntry>();
+
+function addMessageListener<T extends PreSendListener | PreEditListener>(
+  registry: Map<T, MessageListenerEntry>,
+  listener: T,
   ask: (message: OutgoingMessage) => ReturnType<PreSendListener> | undefined,
 ) {
-  removeMessageListener(listener);
+  removeMessageListener(registry, listener);
   const off = getCompatClient().messages.onSend((message) => {
     const toAnswer = (answer: MessageAnswer) => (answer?.cancel ? null : message);
     const answer = ask(message);
     return answer instanceof Promise ? answer.then(toAnswer) : toAnswer(answer);
   });
-  messageListeners.set(listener, off);
-  return () => removeMessageListener(listener);
+  const entry: MessageListenerEntry = { off };
+  registry.set(listener, entry);
+  return () => {
+    if (registry.get(listener) !== entry) return;
+    registry.delete(listener);
+    entry.off();
+  };
 }
 
-function removeMessageListener(listener: PreSendListener | PreEditListener) {
-  messageListeners.get(listener)?.();
-  messageListeners.delete(listener);
+function removeMessageListener<T extends PreSendListener | PreEditListener>(
+  registry: Map<T, MessageListenerEntry>,
+  listener: T,
+) {
+  const entry = registry.get(listener);
+  if (!entry) return;
+  registry.delete(listener);
+  entry.off();
 }
 
 export const MessageEvents = {
   addPreSendListener: (listener: PreSendListener) =>
-    addMessageListener(listener, (message) =>
+    addMessageListener(preSendListeners, listener, (message) =>
       message.editedId === null ? listener(message.channelId, message) : undefined,
     ),
-  removePreSendListener: (listener: PreSendListener) => removeMessageListener(listener),
+  removePreSendListener: (listener: PreSendListener) => removeMessageListener(preSendListeners, listener),
   addPreEditListener: (listener: PreEditListener) =>
-    addMessageListener(listener, (message) =>
+    addMessageListener(preEditListeners, listener, (message) =>
       message.editedId === null ? undefined : listener(message.channelId, message.editedId, message),
     ),
-  removePreEditListener: (listener: PreEditListener) => removeMessageListener(listener),
+  removePreEditListener: (listener: PreEditListener) => removeMessageListener(preEditListeners, listener),
 };
 
 export const Gui = {
