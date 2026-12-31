@@ -237,20 +237,26 @@ pub fn dcomp_iat_hook_targets() -> DCompIatHooks {
     }
 }
 
+pub fn install_dcomp_create_device_orig_ptr(orig: *mut c_void) {
+    ORIG_DCOMP_CREATE_DEVICE.store(orig, Ordering::Release);
+}
+
+pub fn install_dcomp_create_device2_orig_ptr(orig: *mut c_void) {
+    ORIG_DCOMP_CREATE_DEVICE2.store(orig, Ordering::Release);
+}
+
+pub fn install_dcomp_create_device3_orig_ptr(orig: *mut c_void) {
+    ORIG_DCOMP_CREATE_DEVICE3.store(orig, Ordering::Release);
+}
+
 pub fn install_dcomp_orig_ptrs(
     create_device: *mut c_void,
     create_device2: *mut c_void,
     create_device3: *mut c_void,
 ) {
-    if !create_device.is_null() {
-        ORIG_DCOMP_CREATE_DEVICE.store(create_device, Ordering::Release);
-    }
-    if !create_device2.is_null() {
-        ORIG_DCOMP_CREATE_DEVICE2.store(create_device2, Ordering::Release);
-    }
-    if !create_device3.is_null() {
-        ORIG_DCOMP_CREATE_DEVICE3.store(create_device3, Ordering::Release);
-    }
+    install_dcomp_create_device_orig_ptr(create_device);
+    install_dcomp_create_device2_orig_ptr(create_device2);
+    install_dcomp_create_device3_orig_ptr(create_device3);
 }
 
 struct TargetSandwichEntry {
@@ -1457,5 +1463,35 @@ mod tests {
         *COMMIT_CALLBACK.lock() = None;
         let calls = [&FIRST, &SECOND].map(|count| count.load(Ordering::Relaxed));
         assert_eq!(calls, [0, 1]);
+    }
+
+    #[test]
+    fn per_slot_dcomp_orig_setters_clear_independently_and_preserve_siblings() {
+        let d1 = 0x1001_0000usize as *mut c_void;
+        let d2 = 0x1002_0000usize as *mut c_void;
+        let d3 = 0x1003_0000usize as *mut c_void;
+
+        install_dcomp_create_device_orig_ptr(d1);
+        install_dcomp_create_device2_orig_ptr(d2);
+        install_dcomp_create_device3_orig_ptr(d3);
+        assert_eq!(ORIG_DCOMP_CREATE_DEVICE.load(Ordering::Acquire), d1);
+        assert_eq!(ORIG_DCOMP_CREATE_DEVICE2.load(Ordering::Acquire), d2);
+        assert_eq!(ORIG_DCOMP_CREATE_DEVICE3.load(Ordering::Acquire), d3);
+
+        // Clearing one slot must not zero sibling slots.
+        install_dcomp_create_device2_orig_ptr(std::ptr::null_mut());
+        assert_eq!(ORIG_DCOMP_CREATE_DEVICE.load(Ordering::Acquire), d1);
+        assert!(ORIG_DCOMP_CREATE_DEVICE2.load(Ordering::Acquire).is_null());
+        assert_eq!(ORIG_DCOMP_CREATE_DEVICE3.load(Ordering::Acquire), d3);
+
+        // Multi-slot helper also clears unconditionally when passed nulls.
+        install_dcomp_orig_ptrs(
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        );
+        assert!(ORIG_DCOMP_CREATE_DEVICE.load(Ordering::Acquire).is_null());
+        assert!(ORIG_DCOMP_CREATE_DEVICE2.load(Ordering::Acquire).is_null());
+        assert!(ORIG_DCOMP_CREATE_DEVICE3.load(Ordering::Acquire).is_null());
     }
 }

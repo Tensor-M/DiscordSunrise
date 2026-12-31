@@ -114,13 +114,17 @@ pub fn settings_sidebar_hook_target() -> *const c_void {
     sunrise_settings_sidebar_build_detour as *const c_void
 }
 
+pub fn install_settings_sidebar_build_orig_ptr(orig: *mut c_void) {
+    ORIG_SETTINGS_SIDEBAR_BUILD.store(orig, Ordering::Release);
+}
+
+pub fn install_settings_sidebar_grow_fn(grow_fn: *mut c_void) {
+    PHOENIX_RAW_VEC_168_GROW.store(grow_fn, Ordering::Release);
+}
+
 pub fn install_settings_sidebar_orig_ptrs(build_orig: *mut c_void, grow_fn: *mut c_void) {
-    if !build_orig.is_null() {
-        ORIG_SETTINGS_SIDEBAR_BUILD.store(build_orig, Ordering::Release);
-    }
-    if !grow_fn.is_null() {
-        PHOENIX_RAW_VEC_168_GROW.store(grow_fn, Ordering::Release);
-    }
+    install_settings_sidebar_build_orig_ptr(build_orig);
+    install_settings_sidebar_grow_fn(grow_fn);
 }
 
 pub fn register_settings_click_callback(cb: impl Fn() + Send + Sync + 'static) {
@@ -417,4 +421,32 @@ pub unsafe extern "C" fn sunrise_settings_sidebar_build_detour(
             }
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn per_slot_settings_sidebar_setters_clear_independently() {
+        let build = 0x5001_0000usize as *mut c_void;
+        let grow = 0x5002_0000usize as *mut c_void;
+
+        install_settings_sidebar_build_orig_ptr(build);
+        install_settings_sidebar_grow_fn(grow);
+        assert_eq!(ORIG_SETTINGS_SIDEBAR_BUILD.load(Ordering::Acquire), build);
+        assert_eq!(PHOENIX_RAW_VEC_168_GROW.load(Ordering::Acquire), grow);
+
+        install_settings_sidebar_build_orig_ptr(std::ptr::null_mut());
+        assert!(ORIG_SETTINGS_SIDEBAR_BUILD.load(Ordering::Acquire).is_null());
+        assert_eq!(PHOENIX_RAW_VEC_168_GROW.load(Ordering::Acquire), grow);
+
+        install_settings_sidebar_orig_ptrs(build, std::ptr::null_mut());
+        assert_eq!(ORIG_SETTINGS_SIDEBAR_BUILD.load(Ordering::Acquire), build);
+        assert!(PHOENIX_RAW_VEC_168_GROW.load(Ordering::Acquire).is_null());
+
+        install_settings_sidebar_orig_ptrs(std::ptr::null_mut(), std::ptr::null_mut());
+        assert!(ORIG_SETTINGS_SIDEBAR_BUILD.load(Ordering::Acquire).is_null());
+        assert!(PHOENIX_RAW_VEC_168_GROW.load(Ordering::Acquire).is_null());
+    }
 }

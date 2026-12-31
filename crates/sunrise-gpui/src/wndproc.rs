@@ -890,9 +890,7 @@ pub fn peek_message_w_hook_target() -> *const c_void {
 }
 
 pub fn install_peek_message_orig_ptr(orig: *mut c_void) {
-    if !orig.is_null() {
-        ORIG_PEEK_MESSAGE_W.store(orig, Ordering::Release);
-    }
+    ORIG_PEEK_MESSAGE_W.store(orig, Ordering::Release);
 }
 
 fn route_key_to_select(msg: &MSG) -> bool {
@@ -1841,5 +1839,14 @@ mod tests {
             DestroyWindow(hwnd).expect("destroy test window");
         }
         reset_wndproc_test_state();
+    }
+
+    #[test]
+    fn peek_message_orig_ptr_setter_clears_on_null() {
+        let orig = 0x7001_0000usize as *mut c_void;
+        install_peek_message_orig_ptr(orig);
+        assert_eq!(ORIG_PEEK_MESSAGE_W.load(Ordering::Acquire), orig);
+        install_peek_message_orig_ptr(std::ptr::null_mut());
+        assert!(ORIG_PEEK_MESSAGE_W.load(Ordering::Acquire).is_null());
     }
 }

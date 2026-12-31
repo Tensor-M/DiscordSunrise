@@ -117,8 +117,28 @@ pub fn reset_prologue_registry() {
         entry.end_va.store(0, Ordering::Relaxed);
         entry.detour_va.store(0, Ordering::Relaxed);
         entry.trampoline_va.store(0, Ordering::Relaxed);
+        entry.runs_everything.store(false, Ordering::Relaxed);
         entry.hook_id.store(0, Ordering::Relaxed);
     }
+}
+
+pub fn unregister_patched_prologue(start_va: usize) -> bool {
+    if start_va == 0 {
+        return false;
+    }
+    let mut removed = false;
+    for entry in registered_hooks() {
+        if entry.start_va.load(Ordering::Acquire) == start_va {
+            entry.start_va.store(0, Ordering::Release);
+            entry.detour_va.store(0, Ordering::Release);
+            entry.trampoline_va.store(0, Ordering::Release);
+            entry.end_va.store(0, Ordering::Release);
+            entry.runs_everything.store(false, Ordering::Release);
+            entry.hook_id.store(0, Ordering::Release);
+            removed = true;
+        }
+    }
+    removed
 }
 
 pub fn register_patched_prologue(
@@ -625,6 +645,37 @@ mod tests {
             unsafe { hook() };
             assert_eq!(BLAMED.swap(0, Ordering::AcqRel), blamed);
         }
+    }
+
+    #[test]
+    fn unregister_patched_prologue_clears_matching_entry_only() {
+        let addr_a = 0x1400_1000usize;
+        let addr_b = 0x1400_2000usize;
+        let idx_a = register_patched_prologue(addr_a, 16, 41, "hook_a").unwrap();
+        let idx_b = register_patched_prologue(addr_b, 16, 42, "hook_b").unwrap();
+        PROLOGUE_RANGES[idx_a].detour_va.store(0x7FF0_1000, Ordering::Release);
+        PROLOGUE_RANGES[idx_a].trampoline_va.store(0x7FF1_1000, Ordering::Release);
+        PROLOGUE_RANGES[idx_b].detour_va.store(0x7FF0_2000, Ordering::Release);
+        PROLOGUE_RANGES[idx_b].trampoline_va.store(0x7FF1_2000, Ordering::Release);
+
+        assert!(match_prologue_entry(addr_a + 4).is_some());
+        assert!(match_prologue_entry(0x7FF1_1004).is_some());
+        assert!(unregister_patched_prologue(addr_a));
+        assert!(!unregister_patched_prologue(addr_a));
+        assert!(!unregister_patched_prologue(0));
+
+        assert!(match_prologue_entry(addr_a + 4).is_none());
+        assert!(match_prologue_entry(0x7FF1_1004).is_none());
+        assert_eq!(PROLOGUE_RANGES[idx_a].start_va.load(Ordering::Acquire), 0);
+        assert_eq!(PROLOGUE_RANGES[idx_a].detour_va.load(Ordering::Acquire), 0);
+        assert_eq!(PROLOGUE_RANGES[idx_a].trampoline_va.load(Ordering::Acquire), 0);
+
+        // Sibling entry remains intact until explicitly unregistered.
+        assert!(match_prologue_entry(addr_b + 4).is_some());
+        assert!(match_prologue_entry(0x7FF1_2004).is_some());
+        assert!(unregister_patched_prologue(addr_b));
+        assert!(match_prologue_entry(addr_b + 4).is_none());
+        assert!(match_prologue_entry(0x7FF1_2004).is_none());
     }
 
     #[test]

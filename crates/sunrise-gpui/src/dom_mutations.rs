@@ -878,9 +878,7 @@ pub fn div_request_layout_hook_target() -> *const c_void {
 }
 
 pub fn install_div_request_layout_orig_ptr(orig: *mut c_void) {
-    if !orig.is_null() {
-        ORIG_DIV_REQUEST_LAYOUT.store(orig, Ordering::Release);
-    }
+    ORIG_DIV_REQUEST_LAYOUT.store(orig, Ordering::Release);
 }
 
 pub unsafe fn read_phoenix_element_id_borrowed<'a>(elem_ptr: *const u8) -> Option<&'a str> {
@@ -898,9 +896,7 @@ pub fn div_layout_core_hook_target() -> *const c_void {
 }
 
 pub fn install_div_layout_core_orig_ptr(orig: *mut c_void) {
-    if !orig.is_null() {
-        ORIG_DIV_LAYOUT_CORE.store(orig, Ordering::Release);
-    }
+    ORIG_DIV_LAYOUT_CORE.store(orig, Ordering::Release);
 }
 
 pub fn clear_div_layout_core_orig_ptr() {
@@ -1652,5 +1648,23 @@ mod tests {
         ));
         assert!(!may_have_div_additions("unrelated-sidebar-item", Some(&engine), &decorations));
         assert!(HostId::parse("snr-r1").is_some());
+    }
+
+    #[test]
+    fn orig_ptr_setters_clear_slots_on_null() {
+        let req = 0x3001_0000usize as *mut c_void;
+        let core = 0x3002_0000usize as *mut c_void;
+
+        install_div_request_layout_orig_ptr(req);
+        assert_eq!(ORIG_DIV_REQUEST_LAYOUT.load(Ordering::Acquire), req);
+        install_div_request_layout_orig_ptr(std::ptr::null_mut());
+        assert!(ORIG_DIV_REQUEST_LAYOUT.load(Ordering::Acquire).is_null());
+
+        install_div_layout_core_orig_ptr(core);
+        assert!(is_div_layout_core_hook_installed());
+        assert_eq!(ORIG_DIV_LAYOUT_CORE.load(Ordering::Acquire), core);
+        install_div_layout_core_orig_ptr(std::ptr::null_mut());
+        assert!(!is_div_layout_core_hook_installed());
+        assert!(ORIG_DIV_LAYOUT_CORE.load(Ordering::Acquire).is_null());
     }
 }

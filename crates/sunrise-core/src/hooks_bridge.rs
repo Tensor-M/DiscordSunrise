@@ -48,8 +48,9 @@ use sunrise_gpui::chatbar::{
     install_composer_gift_orig_ptr,
 };
 use sunrise_gpui::dcomp::{
-    dcomp_iat_hook_targets, install_dcomp_orig_ptrs, register_commit_callback,
-    set_root_fallback_count,
+    dcomp_iat_hook_targets, install_dcomp_create_device_orig_ptr,
+    install_dcomp_create_device2_orig_ptr, install_dcomp_create_device3_orig_ptr,
+    register_commit_callback, set_root_fallback_count,
 };
 use sunrise_gpui::dom_mutations::{
     div_layout_core_hook_target, div_request_layout_hook_target, install_div_layout_core_orig_ptr,
@@ -61,8 +62,9 @@ use sunrise_gpui::fonts::{
 use sunrise_gpui::live_overlay::live_overlay_rendered_frames;
 use sunrise_gpui::native_settings::{
     NativeSettingsBindings, activate_sunrise_settings_page, install_gpui_app_refresh_windows_fn,
-    install_native_settings_bindings, install_native_settings_detour_orig_ptrs,
-    install_us_content_hdr_orig_ptr, install_us_nav_item_on_click_orig_ptr,
+    install_native_settings_bindings, install_us_content_hdr_orig_ptr,
+    install_us_item_click_orig_ptr, install_us_nav_item_on_click_orig_ptr,
+    install_us_pane_dispatch_orig_ptr, install_us_render_nav_item_orig_ptr,
     install_us_sidebar_row_wrap_orig_ptr, us_content_hdr_hook_target, us_item_click_hook_target,
     us_nav_item_on_click_hook_target, us_pane_dispatch_hook_target,
     us_render_nav_item_hook_target, us_sidebar_row_wrap_hook_target,
@@ -73,8 +75,9 @@ use sunrise_gpui::prepaint::{
     stateful_div_paint_hook_target, visit_committed_bounds,
 };
 use sunrise_gpui::settings_nav::{
-    install_settings_sidebar_orig_ptrs, register_settings_click_callback,
-    settings_sidebar_hook_target, settings_sidebar_splice_count,
+    install_settings_sidebar_build_orig_ptr, install_settings_sidebar_grow_fn,
+    register_settings_click_callback, settings_sidebar_hook_target,
+    settings_sidebar_splice_count,
 };
 use sunrise_gpui::chat_edits::{
     install_plan_edit_orig_ptr, install_save_edit_orig_ptr, plan_edit_hook_target,
@@ -133,7 +136,7 @@ use sunrise_hooks::{
     ProcessLaunchHook, SandboxShield, SharedNumber, TelemetryChokePoints, TelemetryGuard,
     TrackingAllocatorBridge, VehGuard, find_iat_slots_any_dll, is_telemetry_guard_enabled,
     find_hook, make_cfg_call_thunk, register_detour, register_global_allocator,
-    set_gateway_interceptor,
+    set_gateway_interceptor, unregister_patched_prologue,
 };
 
 use crate::error::CoreError;
@@ -603,11 +606,7 @@ impl ActiveHooksBundle {
                         slot,
                         targets.dcomp_create_device as usize,
                         |orig| {
-                            install_dcomp_orig_ptrs(
-                                orig as *mut c_void,
-                                std::ptr::null_mut(),
-                                std::ptr::null_mut(),
-                            );
+                            install_dcomp_create_device_orig_ptr(orig as *mut c_void);
                         },
                     )
                 } {
@@ -620,11 +619,7 @@ impl ActiveHooksBundle {
                         slot,
                         targets.dcomp_create_device2 as usize,
                         |orig| {
-                            install_dcomp_orig_ptrs(
-                                std::ptr::null_mut(),
-                                orig as *mut c_void,
-                                std::ptr::null_mut(),
-                            );
+                            install_dcomp_create_device2_orig_ptr(orig as *mut c_void);
                         },
                     )
                 } {
@@ -637,11 +632,7 @@ impl ActiveHooksBundle {
                         slot,
                         targets.dcomp_create_device3 as usize,
                         |orig| {
-                            install_dcomp_orig_ptrs(
-                                std::ptr::null_mut(),
-                                std::ptr::null_mut(),
-                                orig as *mut c_void,
-                            );
+                            install_dcomp_create_device3_orig_ptr(orig as *mut c_void);
                         },
                     )
                 } {
@@ -925,10 +916,6 @@ impl ActiveHooksBundle {
             let bindings = resolve_native_settings_bindings(module_base, locators);
             install_native_settings_bindings(bindings);
 
-            let mut orig_nav = std::ptr::null_mut::<c_void>();
-            let mut orig_click = std::ptr::null_mut::<c_void>();
-            let mut orig_pane = std::ptr::null_mut::<c_void>();
-
             if let Some(rva) = locators.rva(RVA_US_RENDER_NAV_ITEM) {
                 if let Some(d) = install_tracked_detour(
                     module_base,
@@ -937,10 +924,7 @@ impl ActiveHooksBundle {
                     33,
                     "us_render_nav_item",
                     boot_state,
-                    |tramp| {
-                        orig_nav = tramp as *mut c_void;
-                        install_native_settings_detour_orig_ptrs(orig_nav, orig_click, orig_pane);
-                    },
+                    |tramp| install_us_render_nav_item_orig_ptr(tramp as *mut c_void),
                 ) {
                     self.native_settings_detours.push(d);
                 }
@@ -953,10 +937,7 @@ impl ActiveHooksBundle {
                     34,
                     "us_item_click",
                     boot_state,
-                    |tramp| {
-                        orig_click = tramp as *mut c_void;
-                        install_native_settings_detour_orig_ptrs(orig_nav, orig_click, orig_pane);
-                    },
+                    |tramp| install_us_item_click_orig_ptr(tramp as *mut c_void),
                 ) {
                     self.native_settings_detours.push(d);
                 }
@@ -969,10 +950,7 @@ impl ActiveHooksBundle {
                     35,
                     "us_pane_dispatch",
                     boot_state,
-                    |tramp| {
-                        orig_pane = tramp as *mut c_void;
-                        install_native_settings_detour_orig_ptrs(orig_nav, orig_click, orig_pane);
-                    },
+                    |tramp| install_us_pane_dispatch_orig_ptr(tramp as *mut c_void),
                 ) {
                     self.native_settings_detours.push(d);
                 }
@@ -1056,10 +1034,12 @@ impl ActiveHooksBundle {
                                 "settings_sidebar_sunrise",
                                 boot_state,
                                 |tramp| {
-                                    install_settings_sidebar_orig_ptrs(
-                                        tramp as *mut c_void,
-                                        grow_va,
-                                    )
+                                    install_settings_sidebar_build_orig_ptr(tramp as *mut c_void);
+                                    install_settings_sidebar_grow_fn(if tramp != 0 {
+                                        grow_va
+                                    } else {
+                                        std::ptr::null_mut()
+                                    });
                                 },
                             );
                         }
@@ -1175,43 +1155,44 @@ impl ActiveHooksBundle {
             && !is_hook_quarantined(quarantined, "chat_submit")
             && !is_hook_quarantined(quarantined, "chat_enter")
         {
-            let plan = locators.rva(RVA_CHAT_PLAN).and_then(|rva| {
-                install_tracked_detour(
-                    module_base,
-                    rva,
-                    chat_plan_hook_target() as usize,
-                    47,
-                    "chat_plan",
-                    boot_state,
-                    |tramp| install_chat_plan_orig_ptr(tramp as *mut c_void),
-                )
-            });
-            let submit = locators.rva(RVA_CHAT_SUBMIT).and_then(|rva| {
-                install_tracked_detour(
-                    module_base,
-                    rva,
-                    chat_submit_hook_target() as usize,
+            let hooks: [(&str, u32, &str, *const c_void, fn(*mut c_void)); 3] = [
+                (RVA_CHAT_PLAN, 47, "chat_plan", chat_plan_hook_target(), install_chat_plan_orig_ptr),
+                (
+                    RVA_CHAT_SUBMIT,
                     48,
                     "chat_submit",
-                    boot_state,
-                    |tramp| install_chat_submit_orig_ptr(tramp as *mut c_void),
+                    chat_submit_hook_target(),
+                    install_chat_submit_orig_ptr,
+                ),
+                (RVA_CHAT_ENTER, 50, "chat_enter", chat_enter_hook_target(), install_chat_enter_orig_ptr),
+            ];
+            let installed = if hooks.iter().all(|(key, ..)| locators.rva(key).is_some()) {
+                install_detour_group(
+                    hooks,
+                    |(key, id, name, target, set_orig)| {
+                        install_tracked_detour(
+                            module_base,
+                            locators.rva(key)?,
+                            target as usize,
+                            id,
+                            name,
+                            boot_state,
+                            |tramp| set_orig(tramp as *mut c_void),
+                        )
+                    },
+                    remove_tracked_detour,
+                    || {
+                        for (_, _, _, _, set_orig) in &hooks {
+                            set_orig(std::ptr::null_mut());
+                        }
+                    },
                 )
-            });
-            let enter = locators.rva(RVA_CHAT_ENTER).and_then(|rva| {
-                install_tracked_detour(
-                    module_base,
-                    rva,
-                    chat_enter_hook_target() as usize,
-                    50,
-                    "chat_enter",
-                    boot_state,
-                    |tramp| install_chat_enter_orig_ptr(tramp as *mut c_void),
-                )
-            });
+            } else {
+                Vec::new()
+            };
             // Listing commands that would be sent as text helps nobody.
-            let can_run = plan.is_some() && submit.is_some() && enter.is_some();
-            self.chat_command_detours
-                .extend([plan, submit, enter].into_iter().flatten());
+            let can_run = installed.len() == hooks.len();
+            self.chat_command_detours.extend(installed);
             if can_run
                 && caps.contains(SunriseCaps::COMMAND_LIST)
                 && !is_hook_quarantined(quarantined, "command_list")
@@ -1231,43 +1212,53 @@ impl ActiveHooksBundle {
                     && !is_hook_quarantined(quarantined, "command_by_id")
                     && !is_hook_quarantined(quarantined, "command_selected")
                 {
-                    let selected = locators.rva(RVA_COMMAND_SELECTED_EVENT).and_then(|rva| {
-                        install_tracked_detour(
-                            module_base,
-                            rva,
-                            command_selected_hook_target() as usize,
+                    // Install command_selected first so Discord's servers never receive unknown command IDs.
+                    let option_hooks: [(&str, u32, &str, *const c_void, fn(*mut c_void)); 3] = [
+                        (
+                            RVA_COMMAND_SELECTED_EVENT,
                             61,
                             "command_selected",
-                            boot_state,
-                            |tramp| install_command_selected_orig_ptr(tramp as *mut c_void),
-                        )
-                    });
-                    // Otherwise Discord's servers would get numbers of commands that they do not know.
-                    let is_private = selected.is_some();
-                    let typed = locators.rva(RVA_TYPED_COMMAND).filter(|_| is_private).and_then(|rva| {
-                        install_tracked_detour(
-                            module_base,
-                            rva,
-                            typed_command_hook_target() as usize,
+                            command_selected_hook_target(),
+                            install_command_selected_orig_ptr,
+                        ),
+                        (
+                            RVA_TYPED_COMMAND,
                             62,
                             "typed_command",
-                            boot_state,
-                            |tramp| install_typed_command_orig_ptr(tramp as *mut c_void),
-                        )
-                    });
-                    let by_id = locators.rva(RVA_COMMAND_BY_ID).filter(|_| is_private).and_then(|rva| {
-                        install_tracked_detour(
-                            module_base,
-                            rva,
-                            command_by_id_hook_target() as usize,
+                            typed_command_hook_target(),
+                            install_typed_command_orig_ptr,
+                        ),
+                        (
+                            RVA_COMMAND_BY_ID,
                             63,
                             "command_by_id",
-                            boot_state,
-                            |tramp| install_command_by_id_orig_ptr(tramp as *mut c_void),
-                        )
-                    });
-                    self.command_option_detours
-                        .extend([selected, typed, by_id].into_iter().flatten());
+                            command_by_id_hook_target(),
+                            install_command_by_id_orig_ptr,
+                        ),
+                    ];
+                    if option_hooks.iter().all(|(key, ..)| locators.rva(key).is_some()) {
+                        let option_installed = install_detour_group(
+                            option_hooks,
+                            |(key, id, name, target, set_orig)| {
+                                install_tracked_detour(
+                                    module_base,
+                                    locators.rva(key)?,
+                                    target as usize,
+                                    id,
+                                    name,
+                                    boot_state,
+                                    |tramp| set_orig(tramp as *mut c_void),
+                                )
+                            },
+                            remove_tracked_detour,
+                            || {
+                                for (_, _, _, _, set_orig) in &option_hooks {
+                                    set_orig(std::ptr::null_mut());
+                                }
+                            },
+                        );
+                        self.command_option_detours.extend(option_installed);
+                    }
                 }
             }
         }
@@ -1433,60 +1424,81 @@ impl ActiveHooksBundle {
             && !is_hook_quarantined(quarantined, "plan_edit")
             && !is_hook_quarantined(quarantined, "save_edit")
         {
-            let plan = locators.rva(RVA_EDIT_PLAN).and_then(|rva| {
-                install_tracked_detour(
-                    module_base,
-                    rva,
-                    plan_edit_hook_target() as usize,
-                    58,
-                    "plan_edit",
-                    boot_state,
-                    |tramp| install_plan_edit_orig_ptr(tramp as *mut c_void),
+            let hooks: [(&str, u32, &str, *const c_void, fn(*mut c_void)); 2] = [
+                (RVA_EDIT_PLAN, 58, "plan_edit", plan_edit_hook_target(), install_plan_edit_orig_ptr),
+                (RVA_EDIT_SAVE, 81, "save_edit", save_edit_hook_target(), install_save_edit_orig_ptr),
+            ];
+            let installed = if hooks.iter().all(|(key, ..)| locators.rva(key).is_some()) {
+                install_detour_group(
+                    hooks,
+                    |(key, id, name, target, set_orig)| {
+                        install_tracked_detour(
+                            module_base,
+                            locators.rva(key)?,
+                            target as usize,
+                            id,
+                            name,
+                            boot_state,
+                            |tramp| set_orig(tramp as *mut c_void),
+                        )
+                    },
+                    remove_tracked_detour,
+                    || {
+                        for (_, _, _, _, set_orig) in &hooks {
+                            set_orig(std::ptr::null_mut());
+                        }
+                    },
                 )
-            });
-            let save = locators.rva(RVA_EDIT_SAVE).and_then(|rva| {
-                install_tracked_detour(
-                    module_base,
-                    rva,
-                    save_edit_hook_target() as usize,
-                    81,
-                    "save_edit",
-                    boot_state,
-                    |tramp| install_save_edit_orig_ptr(tramp as *mut c_void),
-                )
-            });
-            set_chat_edits_hooked(plan.is_some() && save.is_some());
-            self.chat_edit_detours.extend([plan, save].into_iter().flatten());
+            } else {
+                Vec::new()
+            };
+            set_chat_edits_hooked(installed.len() == hooks.len());
+            self.chat_edit_detours.extend(installed);
         }
 
         if caps.contains(SunriseCaps::TITLE_BAR_UPDATE)
             && !is_hook_quarantined(quarantined, "title_bar")
             && !is_hook_quarantined(quarantined, "title_bar_button")
         {
-            let button = locators.rva(RVA_TITLE_BAR_BUTTON).and_then(|rva| {
-                install_tracked_detour(
-                    module_base,
-                    rva,
-                    title_bar_button_hook_target() as usize,
+            let hooks: [(&str, u32, &str, *const c_void, fn(*mut c_void)); 2] = [
+                (
+                    RVA_TITLE_BAR_BUTTON,
                     52,
                     "title_bar_button",
-                    boot_state,
-                    |tramp| install_title_bar_button_orig_ptr(tramp as *mut c_void),
-                )
-            });
-            let title_bar = locators.rva(RVA_TITLE_BAR).and_then(|rva| {
-                install_tracked_detour(
-                    module_base,
-                    rva,
-                    title_bar_hook_target() as usize,
+                    title_bar_button_hook_target(),
+                    install_title_bar_button_orig_ptr,
+                ),
+                (
+                    RVA_TITLE_BAR,
                     53,
                     "title_bar",
-                    boot_state,
-                    |tramp| install_title_bar_orig_ptr(tramp as *mut c_void),
-                )
-            });
-            self.title_bar_detours
-                .extend([button, title_bar].into_iter().flatten());
+                    title_bar_hook_target(),
+                    install_title_bar_orig_ptr,
+                ),
+            ];
+            if hooks.iter().all(|(key, ..)| locators.rva(key).is_some()) {
+                let installed = install_detour_group(
+                    hooks,
+                    |(key, id, name, target, set_orig)| {
+                        install_tracked_detour(
+                            module_base,
+                            locators.rva(key)?,
+                            target as usize,
+                            id,
+                            name,
+                            boot_state,
+                            |tramp| set_orig(tramp as *mut c_void),
+                        )
+                    },
+                    remove_tracked_detour,
+                    || {
+                        for (_, _, _, _, set_orig) in &hooks {
+                            set_orig(std::ptr::null_mut());
+                        }
+                    },
+                );
+                self.title_bar_detours.extend(installed);
+            }
         }
 
         if caps.contains(SunriseCaps::GATEWAY_DISPATCH)
@@ -1654,15 +1666,36 @@ impl ActiveHooksBundle {
         let store = session.bridge().shadow_store().clone();
         let has_nothing_between =
             move |channel_id, older, newer| !store.has_message_between(channel_id, older, newer);
-        if is_off || !sunrise_hooks::install_kept_messages(module_base, locators, has_nothing_between) {
+        if is_off
+            || !hooks.iter().all(|(key, ..)| locators.rva(key).is_some())
+            || !sunrise_hooks::install_kept_messages(module_base, locators, has_nothing_between)
+        {
             return;
         }
-        for (key, id, name, target, install_orig) in hooks {
-            let detour = locators.rva(key).and_then(|rva| {
-                install_tracked_detour(module_base, rva, target, id, name, boot_state, install_orig)
-            });
-            self.kept_message_detours.extend(detour);
+        let installed = install_detour_group(
+            hooks,
+            |(key, id, name, target, install_orig)| {
+                install_tracked_detour(
+                    module_base,
+                    locators.rva(key)?,
+                    target,
+                    id,
+                    name,
+                    boot_state,
+                    install_orig,
+                )
+            },
+            remove_tracked_detour,
+            || {
+                for (_, _, _, _, install_orig) in &hooks {
+                    install_orig(0);
+                }
+            },
+        );
+        if installed.len() != hooks.len() {
+            return;
         }
+        self.kept_message_detours.extend(installed);
         let remove = locators
             .rva(sunrise_abi::RVA_REMOVE_MESSAGE)
             .filter(|_| !is_hook_quarantined(quarantined, "remove_message"))
@@ -1775,8 +1808,19 @@ fn install_tracked_detour(
         .inspect_err(|error| tracing::warn!(hook = hook_name, %error, "cannot hook"))
         .ok()?;
     let trampoline_va = detour.trampoline_va();
+    let detour = install_detour_with_rollback(
+        detour,
+        trampoline_va,
+        InlineDetour::install,
+        on_trampoline,
+    )?;
     register_detour(&detour, hook_id, hook_name);
-    install_detour_with_rollback(detour, trampoline_va, InlineDetour::install, on_trampoline)
+    Some(detour)
+}
+
+fn remove_tracked_detour(detour: &InlineDetour) {
+    let _ = detour.remove();
+    unregister_patched_prologue(detour.target_va());
 }
 
 fn install_menu_translate_hooks(
@@ -1813,9 +1857,7 @@ fn install_menu_translate_hooks(
                 |tramp| set_orig(tramp as *mut c_void),
             )
         },
-        |detour| {
-            let _ = detour.remove();
-        },
+        remove_tracked_detour,
         || {
             for (_, _, _, set_orig) in &hooks {
                 set_orig(std::ptr::null_mut());
@@ -1878,16 +1920,33 @@ fn install_sidebar_hooks(
         (RVA_PROFILE_WIDTH, profile_width_hook_target(), 126, install_profile_width_orig_ptr),
         (RVA_SIDEBAR_WIDTH, sidebar_width_hook_target(), 127, install_sidebar_width_orig_ptr),
     ];
-    let mut installed = Vec::new();
-    for (key, target, id, set_orig) in hooks {
-        let detour = locators.rva(key).filter(|_| !is_hook_quarantined(quarantined, key)).and_then(|rva| {
-            install_tracked_detour(module_base, rva, target as usize, id, key, boot_state, |tramp| {
-                set_orig(tramp as *mut c_void)
-            })
-        });
-        let Some(detour) = detour else { break };
-        installed.push(detour);
+    let is_complete = hooks.iter().all(|(key, ..)| {
+        locators.rva(key).is_some() && !is_hook_quarantined(quarantined, key)
+    });
+    if !is_complete {
+        tracing::info!(hooks = 0usize, "sidebar width");
+        return Vec::new();
     }
+    let installed = install_detour_group(
+        hooks,
+        |(key, target, id, set_orig)| {
+            install_tracked_detour(
+                module_base,
+                locators.rva(key)?,
+                target as usize,
+                id,
+                key,
+                boot_state,
+                |tramp| set_orig(tramp as *mut c_void),
+            )
+        },
+        remove_tracked_detour,
+        || {
+            for (_, _, _, set_orig) in &hooks {
+                set_orig(std::ptr::null_mut());
+            }
+        },
+    );
     tracing::info!(hooks = installed.len(), "sidebar width");
     installed
 }
@@ -1931,9 +1990,7 @@ fn install_avatar_hooks(
         let Some(native) = native else {
             rollback_detour_group(
                 vec![gpui],
-                |detour| {
-                    let _ = detour.remove();
-                },
+                remove_tracked_detour,
                 || {
                     install_gpui_avatar_orig_ptr(std::ptr::null_mut());
                     install_native_avatar_orig_ptr(std::ptr::null_mut());
@@ -1980,9 +2037,7 @@ fn install_volume_hooks(
     let rollback = |installed: Vec<InlineDetour>| {
         rollback_detour_group(
             installed,
-            |detour| {
-                let _ = detour.remove();
-            },
+            remove_tracked_detour,
             || {
                 for spec in &specs {
                     spec.set_orig(std::ptr::null_mut());
@@ -2313,6 +2368,174 @@ mod tests {
             *events.borrow(),
             vec!["install:0:err".to_owned(), "clear_origs".to_owned()]
         );
+    }
+
+    #[test]
+    fn post_install_veh_registration_leaves_zero_entries_on_failure_and_unregisters_on_rollback() {
+        use sunrise_hooks::register_patched_prologue;
+
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let target_ok = 0x1400_A000usize;
+        let target_fail = 0x1400_B000usize;
+        let orig_ok = std::sync::atomic::AtomicUsize::new(0);
+        let orig_fail = std::sync::atomic::AtomicUsize::new(0);
+
+        let installed_ok = install_detour_with_rollback(
+            FakeDetour {
+                id: 10,
+                events: events.clone(),
+            },
+            0xCAFE_1000,
+            |_| Ok::<(), &'static str>(()),
+            |va| orig_ok.store(va, Ordering::Release),
+        )
+        .inspect(|_| {
+            register_patched_prologue(target_ok, 16, 10, "test_ok").unwrap();
+        });
+        assert!(installed_ok.is_some());
+
+        let installed_fail = install_detour_with_rollback(
+            FakeDetour {
+                id: 11,
+                events: events.clone(),
+            },
+            0xCAFE_2000,
+            |_| Err::<(), &'static str>("patch failed"),
+            |va| orig_fail.store(va, Ordering::Release),
+        )
+        .inspect(|_| {
+            register_patched_prologue(target_fail, 16, 11, "test_fail").unwrap();
+        });
+        assert!(installed_fail.is_none());
+        assert_eq!(orig_fail.load(Ordering::Acquire), 0);
+        // Failed install must never register a VEH prologue entry.
+        assert!(!unregister_patched_prologue(target_fail));
+
+        // Rollback removes the installed detour, unregisters its VEH entry, and clears orig before drop.
+        rollback_detour_group(
+            vec![installed_ok.unwrap()],
+            |d| {
+                events.borrow_mut().push(format!("remove:{}", d.id));
+                assert!(unregister_patched_prologue(target_ok));
+            },
+            || {
+                orig_ok.store(0, Ordering::Release);
+                events.borrow_mut().push("clear_origs".to_owned());
+            },
+        );
+        assert_eq!(orig_ok.load(Ordering::Acquire), 0);
+        assert!(!unregister_patched_prologue(target_ok));
+        assert_eq!(
+            *events.borrow(),
+            vec![
+                "drop:11".to_owned(),
+                "remove:10".to_owned(),
+                "clear_origs".to_owned(),
+                "drop:10".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn coupled_hook_groups_roll_back_completely_on_partial_failure() {
+        use sunrise_hooks::register_patched_prologue;
+
+        // Verify all five coupled groups: chat_commands (3), chat_edits (2),
+        // title_bar (2), keep_messages (4 core), and install_sidebar_hooks (2).
+        let groups: [(&str, usize, usize, usize); 5] = [
+            ("chat_commands", 3, 2, 0x1401_0000),
+            ("chat_edits", 2, 1, 0x1402_0000),
+            ("title_bar", 2, 1, 0x1403_0000),
+            ("keep_messages", 4, 3, 0x1404_0000),
+            ("install_sidebar_hooks", 2, 1, 0x1405_0000),
+        ];
+
+        for (group_name, count, fail_at, base_va) in groups {
+            let events = Rc::new(RefCell::new(Vec::new()));
+            let origs: Vec<_> = (0..count)
+                .map(|_| std::sync::atomic::AtomicUsize::new(0))
+                .collect();
+            let mut callbacks_registered = false;
+
+            let installed = install_detour_group(
+                0..count,
+                |idx| {
+                    let target_va = base_va + idx * 0x100;
+                    let tramp_va = 0x7FF0_0000 + idx * 0x100;
+                    let detour = install_detour_with_rollback(
+                        FakeDetour {
+                            id: idx,
+                            events: events.clone(),
+                        },
+                        tramp_va,
+                        |_| {
+                            if idx == fail_at {
+                                Err("simulated partial failure")
+                            } else {
+                                Ok(())
+                            }
+                        },
+                        |va| origs[idx].store(va, Ordering::Release),
+                    )?;
+                    register_patched_prologue(target_va, 16, idx as u32, group_name).unwrap();
+                    Some((idx, target_va, detour))
+                },
+                |(idx, target_va, _)| {
+                    events.borrow_mut().push(format!("remove:{idx}"));
+                    assert!(
+                        unregister_patched_prologue(*target_va),
+                        "{group_name}: expected VEH entry for slot {idx}"
+                    );
+                },
+                || {
+                    for orig in &origs {
+                        orig.store(0, Ordering::Release);
+                    }
+                    events.borrow_mut().push("clear_origs".to_owned());
+                },
+            );
+
+            if installed.len() == count {
+                callbacks_registered = true;
+            }
+
+            assert!(
+                installed.is_empty(),
+                "{group_name}: partial failure must return zero active detours"
+            );
+            assert!(
+                !callbacks_registered,
+                "{group_name}: dependent callbacks must not register on partial failure"
+            );
+            for (idx, orig) in origs.iter().enumerate() {
+                assert_eq!(
+                    orig.load(Ordering::Acquire),
+                    0,
+                    "{group_name}: slot {idx} orig pointer must be cleared"
+                );
+                let target_va = base_va + idx * 0x100;
+                assert!(
+                    !unregister_patched_prologue(target_va),
+                    "{group_name}: slot {idx} must have no stale VEH entry"
+                );
+            }
+            // Verify clear_origs happened before dropping the rolled-back detours.
+            let recorded = events.borrow();
+            let clear_pos = recorded
+                .iter()
+                .position(|e| e == "clear_origs")
+                .expect("clear_origs must run on rollback");
+            for idx in 0..fail_at {
+                let drop_pos = recorded
+                    .iter()
+                    .position(|e| e == &format!("drop:{idx}"))
+                    .expect("rolled-back detour must be dropped");
+                assert!(
+                    clear_pos < drop_pos,
+                    "{group_name}: origs must be cleared before dropping detour {idx}"
+                );
+            }
+        }
     }
 
     #[test]

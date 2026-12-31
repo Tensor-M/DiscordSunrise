@@ -724,9 +724,7 @@ pub fn composer_gift_hook_target() -> *const c_void {
 }
 
 pub fn install_composer_gift_orig_ptr(orig: *mut c_void) {
-    if !orig.is_null() {
-        ORIG_COMPOSER_GIFT.store(orig, Ordering::Release);
-    }
+    ORIG_COMPOSER_GIFT.store(orig, Ordering::Release);
 }
 
 pub fn clear_composer_gift_orig_ptr() {
@@ -752,9 +750,7 @@ pub fn composer_apps_hook_target() -> *const c_void {
 }
 
 pub fn install_composer_apps_orig_ptr(orig: *mut c_void) {
-    if !orig.is_null() {
-        ORIG_COMPOSER_APPS.store(orig, Ordering::Release);
-    }
+    ORIG_COMPOSER_APPS.store(orig, Ordering::Release);
 }
 
 pub fn chatbar_splice_count() -> u64 {
@@ -1159,4 +1155,29 @@ pub unsafe extern "C" fn sunrise_composer_apps_detour(
         },
         fallback => out
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn orig_ptr_setters_clear_slots_on_null() {
+        let dummy_gift = 0x1111_0000usize as *mut c_void;
+        let dummy_apps = 0x2222_0000usize as *mut c_void;
+
+        install_composer_gift_orig_ptr(dummy_gift);
+        assert!(is_composer_gift_hook_installed());
+        assert_eq!(ORIG_COMPOSER_GIFT.load(Ordering::Acquire), dummy_gift);
+
+        install_composer_gift_orig_ptr(std::ptr::null_mut());
+        assert!(!is_composer_gift_hook_installed());
+        assert!(ORIG_COMPOSER_GIFT.load(Ordering::Acquire).is_null());
+
+        install_composer_apps_orig_ptr(dummy_apps);
+        assert_eq!(ORIG_COMPOSER_APPS.load(Ordering::Acquire), dummy_apps);
+
+        install_composer_apps_orig_ptr(std::ptr::null_mut());
+        assert!(ORIG_COMPOSER_APPS.load(Ordering::Acquire).is_null());
+    }
 }

@@ -244,9 +244,7 @@ pub fn composite_asset_load_hook_target() -> *const c_void {
 }
 
 pub fn install_composite_asset_load_orig_ptr(orig: *mut c_void) {
-    if !orig.is_null() {
-        ORIG_COMPOSITE_ASSET_LOAD.store(orig, Ordering::Release);
-    }
+    ORIG_COMPOSITE_ASSET_LOAD.store(orig, Ordering::Release);
 }
 
 pub fn is_composite_asset_hook_installed() -> bool {
@@ -917,6 +915,9 @@ mod tests {
             out
         }
 
+        static ORIG_COMPOSITE_ASSET_TEST_LOCK: Mutex<()> = Mutex::new(());
+        let _lock = ORIG_COMPOSITE_ASSET_TEST_LOCK.lock();
+
         CALL_COUNT.store(0, Ordering::SeqCst);
         let prev_orig = ORIG_COMPOSITE_ASSET_LOAD.swap(
             fake_orig as *const () as *mut c_void,
@@ -942,5 +943,16 @@ mod tests {
         assert_eq!(returned, &mut out as *mut [u64; 3]);
         assert_eq!(CALL_COUNT.load(Ordering::SeqCst), 1);
         assert_eq!(out, borrowed_cow(SENTINEL_SVG));
+
+        let dummy = 0x8001_0000usize as *mut c_void;
+        install_composite_asset_load_orig_ptr(dummy);
+        assert!(is_composite_asset_hook_installed());
+        assert_eq!(ORIG_COMPOSITE_ASSET_LOAD.load(Ordering::Acquire), dummy);
+
+        install_composite_asset_load_orig_ptr(std::ptr::null_mut());
+        assert!(!is_composite_asset_hook_installed());
+        assert!(ORIG_COMPOSITE_ASSET_LOAD.load(Ordering::Acquire).is_null());
+
+        ORIG_COMPOSITE_ASSET_LOAD.store(prev_orig, Ordering::Release);
     }
 }

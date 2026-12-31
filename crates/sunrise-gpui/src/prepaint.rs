@@ -226,9 +226,7 @@ pub fn div_prepaint_hook_target() -> *const c_void {
 }
 
 pub fn install_div_prepaint_orig_ptr(orig: *mut c_void) {
-    if !orig.is_null() {
-        ORIG_DIV_PREPAINT.store(orig, Ordering::Release);
-    }
+    ORIG_DIV_PREPAINT.store(orig, Ordering::Release);
 }
 
 pub fn stateful_div_paint_hook_target() -> *const c_void {
@@ -236,9 +234,7 @@ pub fn stateful_div_paint_hook_target() -> *const c_void {
 }
 
 pub fn install_stateful_div_paint_orig_ptr(orig: *mut c_void) {
-    if !orig.is_null() {
-        ORIG_STATEFUL_DIV_PAINT.store(orig, Ordering::Release);
-    }
+    ORIG_STATEFUL_DIV_PAINT.store(orig, Ordering::Release);
 }
 
 pub fn is_stateful_div_paint_hook_installed() -> bool {
@@ -1061,4 +1057,27 @@ pub unsafe extern "C" fn sunrise_stateful_div_paint_detour(
             }
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn orig_ptr_setters_clear_slots_on_null() {
+        let prepaint = 0x4001_0000usize as *mut c_void;
+        let paint = 0x4002_0000usize as *mut c_void;
+
+        install_div_prepaint_orig_ptr(prepaint);
+        assert_eq!(ORIG_DIV_PREPAINT.load(Ordering::Acquire), prepaint);
+        install_div_prepaint_orig_ptr(std::ptr::null_mut());
+        assert!(ORIG_DIV_PREPAINT.load(Ordering::Acquire).is_null());
+
+        install_stateful_div_paint_orig_ptr(paint);
+        assert!(is_stateful_div_paint_hook_installed());
+        assert_eq!(ORIG_STATEFUL_DIV_PAINT.load(Ordering::Acquire), paint);
+        install_stateful_div_paint_orig_ptr(std::ptr::null_mut());
+        assert!(!is_stateful_div_paint_hook_installed());
+        assert!(ORIG_STATEFUL_DIV_PAINT.load(Ordering::Acquire).is_null());
+    }
 }

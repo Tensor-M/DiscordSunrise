@@ -298,26 +298,30 @@ pub fn install_native_settings_bindings(bindings: NativeSettingsBindings) {
     *bindings_store().write() = bindings;
 }
 
+pub fn install_us_render_nav_item_orig_ptr(orig: *mut c_void) {
+    ORIG_US_RENDER_NAV_ITEM.store(orig, Ordering::Release);
+}
+
+pub fn install_us_item_click_orig_ptr(orig: *mut c_void) {
+    ORIG_US_ITEM_CLICK.store(orig, Ordering::Release);
+}
+
+pub fn install_us_pane_dispatch_orig_ptr(orig: *mut c_void) {
+    ORIG_US_PANE_DISPATCH.store(orig, Ordering::Release);
+}
+
 pub fn install_native_settings_detour_orig_ptrs(
     render_nav_item: *mut c_void,
     item_click: *mut c_void,
     pane_dispatch: *mut c_void,
 ) {
-    if !render_nav_item.is_null() {
-        ORIG_US_RENDER_NAV_ITEM.store(render_nav_item, Ordering::Release);
-    }
-    if !item_click.is_null() {
-        ORIG_US_ITEM_CLICK.store(item_click, Ordering::Release);
-    }
-    if !pane_dispatch.is_null() {
-        ORIG_US_PANE_DISPATCH.store(pane_dispatch, Ordering::Release);
-    }
+    install_us_render_nav_item_orig_ptr(render_nav_item);
+    install_us_item_click_orig_ptr(item_click);
+    install_us_pane_dispatch_orig_ptr(pane_dispatch);
 }
 
 pub fn install_us_content_hdr_orig_ptr(orig: *mut c_void) {
-    if !orig.is_null() {
-        ORIG_US_CONTENT_HDR.store(orig, Ordering::Release);
-    }
+    ORIG_US_CONTENT_HDR.store(orig, Ordering::Release);
 }
 
 pub fn us_content_hdr_hook_target() -> *const c_void {
@@ -325,9 +329,7 @@ pub fn us_content_hdr_hook_target() -> *const c_void {
 }
 
 pub fn install_us_sidebar_row_wrap_orig_ptr(orig: *mut c_void) {
-    if !orig.is_null() {
-        ORIG_US_SIDEBAR_ROW_WRAP.store(orig, Ordering::Release);
-    }
+    ORIG_US_SIDEBAR_ROW_WRAP.store(orig, Ordering::Release);
 }
 
 pub fn us_sidebar_row_wrap_hook_target() -> *const c_void {
@@ -335,9 +337,7 @@ pub fn us_sidebar_row_wrap_hook_target() -> *const c_void {
 }
 
 pub fn install_us_nav_item_on_click_orig_ptr(orig: *mut c_void) {
-    if !orig.is_null() {
-        ORIG_US_NAV_ITEM_ON_CLICK.store(orig, Ordering::Release);
-    }
+    ORIG_US_NAV_ITEM_ON_CLICK.store(orig, Ordering::Release);
 }
 
 pub fn us_nav_item_on_click_hook_target() -> *const c_void {
@@ -1029,5 +1029,51 @@ mod tests {
             unsafe { read_nav_entry_id_str((MAX_VALID_USER_PTR + 1) as *const u8) },
             None
         );
+    }
+
+    #[test]
+    fn orig_ptr_setters_clear_slots_on_null_and_preserve_siblings() {
+        let nav = 0x6001_0000usize as *mut c_void;
+        let click = 0x6002_0000usize as *mut c_void;
+        let pane = 0x6003_0000usize as *mut c_void;
+        let hdr = 0x6004_0000usize as *mut c_void;
+        let wrap = 0x6005_0000usize as *mut c_void;
+        let on_click = 0x6006_0000usize as *mut c_void;
+
+        install_us_render_nav_item_orig_ptr(nav);
+        install_us_item_click_orig_ptr(click);
+        install_us_pane_dispatch_orig_ptr(pane);
+        assert_eq!(ORIG_US_RENDER_NAV_ITEM.load(Ordering::Acquire), nav);
+        assert_eq!(ORIG_US_ITEM_CLICK.load(Ordering::Acquire), click);
+        assert_eq!(ORIG_US_PANE_DISPATCH.load(Ordering::Acquire), pane);
+
+        install_us_item_click_orig_ptr(std::ptr::null_mut());
+        assert_eq!(ORIG_US_RENDER_NAV_ITEM.load(Ordering::Acquire), nav);
+        assert!(ORIG_US_ITEM_CLICK.load(Ordering::Acquire).is_null());
+        assert_eq!(ORIG_US_PANE_DISPATCH.load(Ordering::Acquire), pane);
+
+        install_native_settings_detour_orig_ptrs(
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        );
+        assert!(ORIG_US_RENDER_NAV_ITEM.load(Ordering::Acquire).is_null());
+        assert!(ORIG_US_ITEM_CLICK.load(Ordering::Acquire).is_null());
+        assert!(ORIG_US_PANE_DISPATCH.load(Ordering::Acquire).is_null());
+
+        install_us_content_hdr_orig_ptr(hdr);
+        assert_eq!(ORIG_US_CONTENT_HDR.load(Ordering::Acquire), hdr);
+        install_us_content_hdr_orig_ptr(std::ptr::null_mut());
+        assert!(ORIG_US_CONTENT_HDR.load(Ordering::Acquire).is_null());
+
+        install_us_sidebar_row_wrap_orig_ptr(wrap);
+        assert_eq!(ORIG_US_SIDEBAR_ROW_WRAP.load(Ordering::Acquire), wrap);
+        install_us_sidebar_row_wrap_orig_ptr(std::ptr::null_mut());
+        assert!(ORIG_US_SIDEBAR_ROW_WRAP.load(Ordering::Acquire).is_null());
+
+        install_us_nav_item_on_click_orig_ptr(on_click);
+        assert_eq!(ORIG_US_NAV_ITEM_ON_CLICK.load(Ordering::Acquire), on_click);
+        install_us_nav_item_on_click_orig_ptr(std::ptr::null_mut());
+        assert!(ORIG_US_NAV_ITEM_ON_CLICK.load(Ordering::Acquire).is_null());
     }
 }
