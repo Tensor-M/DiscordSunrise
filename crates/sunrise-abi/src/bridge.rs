@@ -132,11 +132,18 @@ pub struct NoticeRequest {
     pub duration_ms: u32,
 }
 
+pub const MAX_META_KEY_BYTES: usize = 128;
+pub const MAX_META_VALUE_BYTES: usize = 8 * 1024;
+pub const MAX_META_ENTRIES_PER_PLUGIN: usize = 1024;
+pub const MAX_META_BYTES_PER_PLUGIN: usize = 512 * 1024;
+pub const MAX_META_KEYS_PER_PLUGIN: usize = 256;
+
 pub trait MetaStore: Send + Sync {
     fn get_meta(&self, scope: &str, id: Snowflake, key: &str) -> Option<String>;
     fn set_meta(&self, scope: &str, id: Snowflake, key: &str, value_json: &str) -> Result<(), BridgeError>;
     fn remove_meta(&self, scope: &str, id: Snowflake, key: &str) -> Result<(), BridgeError>;
     fn snapshot_meta(&self, scope: &str, id: Snowflake) -> BTreeMap<String, String>;
+    fn clear_meta_scope(&self, scope: &str) -> Result<(), BridgeError>;
 }
 
 pub trait SlotCommitSink: Send + Sync {

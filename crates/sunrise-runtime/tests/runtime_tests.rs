@@ -282,6 +282,10 @@ impl sunrise_abi::MetaStore for TestBridge {
             .map(|((_, _, k), v)| (k.clone(), v.clone()))
             .collect()
     }
+    fn clear_meta_scope(&self, scope: &str) -> Result<(), BridgeError> {
+        self.meta.lock().retain(|(s, _, _), _| s != scope);
+        Ok(())
+    }
 }
 
 impl sunrise_abi::SlotCommitSink for TestBridge {
@@ -2181,8 +2185,10 @@ fn template_expr_benchmark_and_zero_alloc_on_false() {
         "badgeColor",
         ExprValue::Str("#aabbcc".to_owned()),
     );
-    meta.set_meta_value("message-latency", 1001, "latencyMs", ExprValue::Int(450));
-    meta.set_meta_value("message-latency", 1002, "latencyMs", ExprValue::Int(3400));
+    meta.set_meta_value("message-latency", 1001, "latencyMs", ExprValue::Int(450))
+        .unwrap();
+    meta.set_meta_value("message-latency", 1002, "latencyMs", ExprValue::Int(3400))
+        .unwrap();
 
     let compiled = meta.compile_template(&def);
     let mut scratch = TemplateScratch::default();
@@ -5219,7 +5225,8 @@ fn js_meta_apis_enforce_caller_scope_and_isolate_plugins() {
     runtime
         .slots()
         .meta_store()
-        .set_meta_json("plugin-b", 12345, "canary_key", r#""victim-secret""#);
+        .set_meta_json("plugin-b", 12345, "canary_key", r#""victim-secret""#)
+        .unwrap();
 
     let attacker_script = r#"
 globalThis.__sunrise_register({
@@ -6433,7 +6440,8 @@ fn js_mount_template_requires_store_read_for_store_fields_and_gates_evaluator() 
     runtime
         .slots()
         .meta_store()
-        .set_meta_value("ui-only-safe", 1001, "k", ExprValue::Str("m".to_owned()));
+        .set_meta_value("ui-only-safe", 1001, "k", ExprValue::Str("m".to_owned()))
+        .unwrap();
     runtime
         .slots()
         .meta_store()
@@ -7493,4 +7501,185 @@ fn js_endpoint_rules_enforce_quotas_and_length_bounds_in_staging_and_live_modes(
             .count(),
         1
     );
+}
+
+#[test]
+fn js_zero_permission_meta_quotas_clear_and_unload_reclaim() {
+    let (runtime, bridge, _frames) = make_runtime();
+
+    // Seed victim plugin metadata in both HostBridge and FastMetaStore.
+    sunrise_abi::MetaStore::set_meta(bridge.as_ref(), "victim-plugin", 42, "keep", r#""safe""#)
+        .expect("seed victim bridge");
+    runtime
+        .slots()
+        .meta_store()
+        .set_meta_json("victim-plugin", 42, "keep", r#""safe""#)
+        .expect("seed victim fast meta");
+
+    let attacker_script = r#"
+globalThis.__sunrise_register({
+    start(ctx) {
+        // 1. Oversized key must fail with quota exceeded.
+        let keyErr = "";
+        try {
+            ctx.meta.set("", "1", "k".repeat(200), "1");
+        } catch (e) {
+            keyErr = String(e);
+        }
+        ctx.log("info", "key_err:" + keyErr);
+
+        // 2. Oversized value must fail with quota exceeded.
+        let valErr = "";
+        try {
+            ctx.meta.set("", "1", "ok", JSON.stringify("v".repeat(9000)));
+        } catch (e) {
+            valErr = String(e);
+        }
+        ctx.log("info", "val_err:" + valErr);
+
+        // 3. Unbounded 4 KiB writes with distinct keys must hit quota error.
+        const val = JSON.stringify("a".repeat(4096));
+        let okCount = 0;
+        let quotaErr = "";
+        for (let i = 0; i < 5000; i++) {
+            try {
+                ctx.meta.set("", String(i + 1), "canary_key_" + i, val);
+                okCount++;
+            } catch (e) {
+                quotaErr = String(e);
+                break;
+            }
+        }
+        ctx.log("info", "loop_ok:" + okCount);
+        ctx.log("info", "loop_err:" + quotaErr);
+
+        // 4. meta.clear() must clear both HostBridge and FastMetaStore and reclaim keys.
+        ctx.meta.clear();
+        const afterClear = ctx.meta.get("", "1", "canary_key_0");
+        ctx.log("info", "after_clear:" + String(afterClear));
+
+        // 5. Write fresh entries that will be left behind for unload_plugin to reclaim.
+        ctx.meta.set("", "10", "after_clear_key", JSON.stringify("reclaim-me"));
+        ctx.meta.set("", "11", "after_clear_key_2", JSON.stringify("reclaim-me-too"));
+    }
+});
+"#;
+
+    runtime
+        .load_js_plugin(
+            manifest("meta-dos-attacker", false, PluginPermission::empty()),
+            attacker_script,
+            "meta_dos.js",
+        )
+        .expect("load attacker");
+
+    let logs: Vec<String> = bridge
+        .logs
+        .lock()
+        .iter()
+        .map(|(_, _, msg)| msg.clone())
+        .collect();
+    assert!(
+        logs.iter().any(|m| m.starts_with("key_err:") && m.contains("quota exceeded")),
+        "expected oversized key quota error, got logs: {logs:?}"
+    );
+    assert!(
+        logs.iter().any(|m| m.starts_with("val_err:") && m.contains("quota exceeded")),
+        "expected oversized value quota error, got logs: {logs:?}"
+    );
+    assert!(
+        logs.iter().any(|m| m.starts_with("loop_err:") && m.contains("quota exceeded")),
+        "expected loop quota error, got logs: {logs:?}"
+    );
+    assert!(
+        logs.iter().any(|m| m == "after_clear:null" || m == "after_clear:undefined"),
+        "expected meta.get after clear to return null/undefined, got logs: {logs:?}"
+    );
+
+    // Before unload: only the 2 post-clear entries remain.
+    let retained_before_unload = bridge
+        .meta
+        .lock()
+        .keys()
+        .filter(|(s, _, _)| s == "meta-dos-attacker")
+        .count();
+    assert_eq!(retained_before_unload, 2);
+    assert_eq!(runtime.slots().meta_store().scope_entry_count("meta-dos-attacker"), 2);
+    assert_eq!(runtime.slots().meta_store().scope_interned_key_count("meta-dos-attacker"), 2);
+
+    // After unload_plugin: HostBridge entries, FastMetaStore entries, and interned keys are all 0.
+    runtime
+        .unload_plugin("meta-dos-attacker")
+        .expect("unload attacker");
+    let retained_after_unload = bridge
+        .meta
+        .lock()
+        .keys()
+        .filter(|(s, _, _)| s == "meta-dos-attacker")
+        .count();
+    assert_eq!(retained_after_unload, 0);
+    assert_eq!(runtime.slots().meta_store().scope_entry_count("meta-dos-attacker"), 0);
+    assert_eq!(runtime.slots().meta_store().scope_byte_count("meta-dos-attacker"), 0);
+    assert_eq!(runtime.slots().meta_store().scope_interned_key_count("meta-dos-attacker"), 0);
+
+    // Victim metadata remains completely intact.
+    assert_eq!(
+        sunrise_abi::MetaStore::get_meta(bridge.as_ref(), "victim-plugin", 42, "keep").as_deref(),
+        Some(r#""safe""#)
+    );
+    assert_eq!(runtime.slots().meta_store().scope_entry_count("victim-plugin"), 1);
+}
+
+#[test]
+fn js_template_remains_valid_across_meta_clear_and_reclaims_keys_on_unload() {
+    let (runtime, _bridge, _frames) = make_runtime();
+
+    let script = r#"
+globalThis.__sunrise_register({
+    start(ctx) {
+        ctx.slots.mountTemplate(JSON.stringify({
+            plugin_id: "tpl-meta-plugin",
+            slot_id: "message.header",
+            when_expr: { Meta: "badge" },
+            badge_text: { Meta: "badge" },
+            classes: [],
+            style: {},
+            on_click: null,
+            children: [],
+            intrinsic_size: null
+        }));
+        ctx.meta.set("", "100", "badge", JSON.stringify("first"));
+        ctx.meta.set("", "100", "ephemeral_1", JSON.stringify("tmp"));
+        ctx.meta.set("", "100", "ephemeral_2", JSON.stringify("tmp"));
+        ctx.meta.clear();
+        ctx.meta.set("", "100", "badge", JSON.stringify("second"));
+    }
+});
+"#;
+
+    runtime
+        .load_js_plugin(
+            manifest("tpl-meta-plugin", false, PluginPermission::UI_SLOTS),
+            script,
+            "tpl_meta.js",
+        )
+        .expect("load template plugin");
+
+    // Ephemeral keys were reclaimed by meta.clear(), only pinned "badge" remains.
+    assert_eq!(runtime.slots().meta_store().scope_interned_key_count("tpl-meta-plugin"), 1);
+    assert_eq!(runtime.slots().meta_store().scope_entry_count("tpl-meta-plugin"), 1);
+
+    let evaluated = runtime.slots().evaluate_slot("message.header", 100, None);
+    assert_eq!(evaluated.len(), 1);
+    match &evaluated[0] {
+        sunrise_runtime::SlotEvalResult::Template(rendered) => {
+            assert_eq!(rendered.text, "second");
+        }
+        other => panic!("expected rendered template, got {other:?}"),
+    }
+
+    // Unloading drops compiled template and reclaims pinned key as well.
+    runtime.unload_plugin("tpl-meta-plugin").expect("unload");
+    assert_eq!(runtime.slots().meta_store().scope_entry_count("tpl-meta-plugin"), 0);
+    assert_eq!(runtime.slots().meta_store().scope_interned_key_count("tpl-meta-plugin"), 0);
 }

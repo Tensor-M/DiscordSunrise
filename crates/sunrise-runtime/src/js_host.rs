@@ -558,6 +558,7 @@ impl PluginHostState {
         self.slots.unmount_plugin(&self.plugin_id);
         let _ = self.bridge.unmount_plugin_slots(&self.plugin_id);
         self.gui_mutation_quotas.lock().clear_active(&self.plugin_id);
+        let _ = self.bridge.clear_meta_scope(&self.plugin_id);
         let _ = self.bridge.clear_plugin_gui_mutations(&self.plugin_id);
         self.svg_quotas.lock().clear_active_paths(&self.plugin_id);
         let _ = self.bridge.unregister_plugin_svg_assets(&self.plugin_id);
@@ -2490,10 +2491,13 @@ fn build_meta_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result
                 let sf = parse_snowflake(&id).map_err(|e| throw_js(&ctx, e))?;
                 let eff_scope = enforce_caller_scope(&st.plugin_id, Some(&scope))
                     .map_err(|e| throw_js(&ctx, e))?;
+                st.slots
+                    .meta_store()
+                    .set_meta_json(eff_scope, sf, &key, &value_json)
+                    .map_err(|e| throw_js(&ctx, e.into()))?;
                 st.bridge
                     .set_meta(eff_scope, sf, &key, &value_json)
                     .map_err(|e| throw_js(&ctx, e.into()))?;
-                st.slots.meta_store().set_meta_json(eff_scope, sf, &key, &value_json);
                 Ok(())
             },
         )
@@ -2547,6 +2551,9 @@ fn build_meta_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result
                 let requested = opt_null_string(scope)?;
                 let eff_scope = enforce_caller_scope(&st.plugin_id, requested.as_deref())
                     .map_err(|e| throw_js(&ctx, e))?;
+                st.bridge
+                    .clear_meta_scope(eff_scope)
+                    .map_err(|e| throw_js(&ctx, e.into()))?;
                 st.slots.meta_store().clear_scope(eff_scope);
                 Ok(())
             },
@@ -3806,6 +3813,7 @@ mod dispatch_tests {
         fn set_meta(&self, _: &str, _: Snowflake, _: &str, _: &str) -> Result<(), BridgeError> { Ok(()) }
         fn remove_meta(&self, _: &str, _: Snowflake, _: &str) -> Result<(), BridgeError> { Ok(()) }
         fn snapshot_meta(&self, _: &str, _: Snowflake) -> BTreeMap<String, String> { BTreeMap::new() }
+        fn clear_meta_scope(&self, _: &str) -> Result<(), BridgeError> { Ok(()) }
     }
 
     impl sunrise_abi::SlotCommitSink for DummyBridge {
