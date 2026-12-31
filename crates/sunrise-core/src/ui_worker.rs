@@ -19,6 +19,7 @@ use sunrise_gpui::slash_commands::TypedCommand;
 use sunrise_runtime::MessageVerdict;
 
 use crate::session::SunriseCoreSession;
+use crate::wasm_executor::{WasmEnqueueError, WasmExecutor};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum UiJob {
@@ -122,6 +123,8 @@ struct Queue {
     jobs: VecDeque<UiJob>,
     /// Plugins that are being fetched. A job follows for each.
     fetches: usize,
+    /// WASM plugin jobs currently queued or executing on the WASM worker pool.
+    wasm_jobs: usize,
     is_refreshing_marketplace: bool,
     is_busy: bool,
     is_closed: bool,
@@ -130,14 +133,30 @@ struct Queue {
 
 impl Queue {
     fn has_work(&self) -> bool {
-        self.is_busy || self.fetches > 0 || !self.jobs.is_empty()
+        self.is_busy || self.fetches > 0 || self.wasm_jobs > 0 || !self.jobs.is_empty()
     }
 }
 
-#[derive(Default)]
 struct Shared {
     queue: Mutex<Queue>,
     changed: Condvar,
+    wasm_executor: Arc<WasmExecutor>,
+}
+
+impl Default for Shared {
+    fn default() -> Self {
+        Self::with_wasm_executor(Arc::new(WasmExecutor::new()))
+    }
+}
+
+impl Shared {
+    fn with_wasm_executor(wasm_executor: Arc<WasmExecutor>) -> Self {
+        Self {
+            queue: Mutex::new(Queue::default()),
+            changed: Condvar::new(),
+            wasm_executor,
+        }
+    }
 }
 
 struct BusyGuard<'a> {
@@ -162,6 +181,50 @@ impl Drop for RefreshGuard {
     }
 }
 
+struct WasmJobGuard {
+    shared: Arc<Shared>,
+}
+
+impl Drop for WasmJobGuard {
+    fn drop(&mut self) {
+        let mut queue = self.shared.queue.lock();
+        queue.wasm_jobs = queue.wasm_jobs.saturating_sub(1);
+        self.shared.changed.notify_all();
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct WasmOffload {
+    shared: Arc<Shared>,
+}
+
+impl WasmOffload {
+    pub fn submit<F>(
+        &self,
+        plugin_id: String,
+        job_name: &'static str,
+        work: F,
+    ) -> Result<(), WasmEnqueueError>
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        self.shared.queue.lock().wasm_jobs += 1;
+        let guard = WasmJobGuard {
+            shared: Arc::clone(&self.shared),
+        };
+        self.shared
+            .wasm_executor
+            .submit(plugin_id, job_name, move || {
+                let _guard = guard;
+                work();
+            })
+    }
+
+    pub fn push_ui_job(&self, job: UiJob) {
+        push_job(&self.shared, job);
+    }
+}
+
 /// Stops its thread when dropped.
 pub struct UiWorker {
     shared: Arc<Shared>,
@@ -180,12 +243,7 @@ impl UiWorker {
     }
 
     pub fn push(&self, job: UiJob) {
-        let mut queue = self.shared.queue.lock();
-        match queue.jobs.back_mut() {
-            Some(last) if job.replaces(last) => *last = job,
-            _ => queue.jobs.push_back(job),
-        }
-        self.shared.changed.notify_all();
+        push_job(&self.shared, job);
     }
 
     pub fn timer_alarm(&self) -> impl Fn(Instant) + Send + Sync + 'static {
@@ -219,10 +277,23 @@ impl Drop for UiWorker {
     fn drop(&mut self) {
         self.shared.queue.lock().is_closed = true;
         self.shared.changed.notify_all();
+        self.shared.wasm_executor.close();
     }
 }
 
+fn push_job(shared: &Shared, job: UiJob) {
+    let mut queue = shared.queue.lock();
+    match queue.jobs.back_mut() {
+        Some(last) if job.replaces(last) => *last = job,
+        _ => queue.jobs.push_back(job),
+    }
+    shared.changed.notify_all();
+}
+
 fn run(shared: &Arc<Shared>, session: &Weak<SunriseCoreSession>) {
+    let offload = WasmOffload {
+        shared: Arc::clone(shared),
+    };
     while let Some(job) = next_job(shared) {
         let _busy = BusyGuard {
             shared,
@@ -248,7 +319,7 @@ fn run(shared: &Arc<Shared>, session: &Weak<SunriseCoreSession>) {
                     let request = session.begin_marketplace_install(plugin_id, hosts);
                     fetch_plugin(shared.clone(), Arc::clone(&session), plugin_id.clone(), request);
                 }
-                _ => session.run_ui_job(&job),
+                _ => session.run_ui_job_with_offload(&job, &offload),
             }
         }));
         if outcome.is_err() {
@@ -570,5 +641,58 @@ mod tests {
         done_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("refresh after recovery should run");
+    }
+
+    #[test]
+    fn wasm_offload_rolls_back_inflight_count_on_panic_and_spawn_error() {
+        // 1. Panic inside an offloaded WASM task still decrements wasm_jobs so wait_until_idle completes.
+        let shared = Arc::new(Shared::default());
+        let worker = UiWorker {
+            shared: Arc::clone(&shared),
+        };
+        let offload = WasmOffload {
+            shared: Arc::clone(&shared),
+        };
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+
+        offload
+            .submit("panic-plugin".to_owned(), "test wasm panic", move || {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+                panic!("simulated wasm panic");
+            })
+            .expect("submit");
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("task started");
+        assert!(shared.queue.lock().has_work());
+        assert!(!worker.wait_until_idle(Duration::from_millis(20)));
+
+        release_tx.send(()).unwrap();
+        assert!(
+            worker.wait_until_idle(Duration::from_secs(5)),
+            "wait_until_idle must not hang after a panicking WASM job"
+        );
+        assert_eq!(shared.queue.lock().wasm_jobs, 0);
+
+        // 2. Thread spawn failure rolls back wasm_jobs immediately.
+        let failing_executor = Arc::new(WasmExecutor::with_spawner(
+            2,
+            8,
+            Arc::new(|_, _| Err(std::io::Error::other("cannot spawn"))),
+        ));
+        let failing_shared = Arc::new(Shared::with_wasm_executor(failing_executor));
+        let failing_offload = WasmOffload {
+            shared: Arc::clone(&failing_shared),
+        };
+        let err = failing_offload
+            .submit("spawn-fail".to_owned(), "test spawn fail", || {
+                unreachable!("work should not run on spawn error")
+            })
+            .expect_err("spawn should fail");
+        assert!(matches!(err, WasmEnqueueError::SpawnFailed(_)));
+        assert_eq!(failing_shared.queue.lock().wasm_jobs, 0);
+        assert!(!failing_shared.queue.lock().has_work());
     }
 }

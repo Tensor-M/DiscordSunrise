@@ -1192,6 +1192,10 @@ impl JsHost {
         statuses.into_iter().map(|(status, _)| status).collect()
     }
 
+    pub fn is_loaded(&self, plugin_id: &str) -> bool {
+        self.plugins.lock().contains_key(plugin_id)
+    }
+
     pub fn loaded_plugin_ids(&self) -> Vec<String> {
         self.plugins.lock().keys().cloned().collect()
     }

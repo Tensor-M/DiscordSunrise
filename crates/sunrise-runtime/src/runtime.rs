@@ -97,6 +97,10 @@ impl SunriseRuntime {
         &self.wasm_host
     }
 
+    pub fn is_wasm_plugin(&self, plugin_id: &str) -> bool {
+        self.wasm_host.is_loaded(plugin_id)
+    }
+
     pub fn load_js_plugin(
         &self,
         manifest: PluginManifest,
@@ -185,18 +189,18 @@ impl SunriseRuntime {
     ) -> Result<(), RuntimeError> {
         if self.slots.dispatch_ui_event(plugin_id, handler_id, event.clone())? {
             while let Some(evt) = self.slots.try_recv_ui_event() {
-                if self.js_host.loaded_plugin_ids().contains(&evt.plugin_id) {
+                if self.js_host.is_loaded(&evt.plugin_id) {
                     self.js_host
                         .dispatch_ui_event(&evt.plugin_id, evt.handler_id, &evt.event)?;
-                } else if self.wasm_host.loaded_plugin_ids().contains(&evt.plugin_id) {
+                } else if self.wasm_host.is_loaded(&evt.plugin_id) {
                     self.wasm_host
                         .dispatch_ui_event(&evt.plugin_id, evt.handler_id, &evt.event)?;
                 }
             }
-        } else if self.js_host.loaded_plugin_ids().contains(&plugin_id.to_owned()) {
+        } else if self.js_host.is_loaded(plugin_id) {
             self.js_host
                 .dispatch_ui_event(plugin_id, handler_id, &event)?;
-        } else if self.wasm_host.loaded_plugin_ids().contains(&plugin_id.to_owned()) {
+        } else if self.wasm_host.is_loaded(plugin_id) {
             self.wasm_host
                 .dispatch_ui_event(plugin_id, handler_id, &event)?;
         }
@@ -224,10 +228,10 @@ impl SunriseRuntime {
         key: &str,
         value_json: &str,
     ) -> Result<(), RuntimeError> {
-        if self.js_host.loaded_plugin_ids().contains(&plugin_id.to_owned()) {
+        if self.js_host.is_loaded(plugin_id) {
             return self.js_host.notify_setting_change(plugin_id, key, value_json);
         }
-        if self.wasm_host.loaded_plugin_ids().contains(&plugin_id.to_owned()) {
+        if self.wasm_host.is_loaded(plugin_id) {
             return self.wasm_host.on_setting_change(plugin_id, key, value_json);
         }
         Err(RuntimeError::PluginNotFound(plugin_id.to_owned()))

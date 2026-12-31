@@ -10,6 +10,7 @@ pub mod session;
 mod slow_plugins;
 pub mod ui_worker;
 pub mod updates;
+pub(crate) mod wasm_executor;
 
 pub use bootstrap::{
     DllMain, LiveCoreRuntime, resolve_sunrise_data_dir, sunrise_entrypoint_hook,

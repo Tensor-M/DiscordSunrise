@@ -73,7 +73,7 @@ use crate::bridge::{SunriseBridgeConfig, SunriseHostBridge};
 use crate::error::CoreError;
 use crate::plugin_settings;
 use crate::slow_plugins::SlowPlugins;
-use crate::ui_worker::{UiJob, UiWorker};
+use crate::ui_worker::{UiJob, UiWorker, WasmOffload};
 use menus::MenuFilters;
 use outgoing::OutgoingMessages;
 use web_requests::{
@@ -1170,6 +1170,9 @@ impl SunriseCoreSession {
 
     /// Also returns whether the plugin changed its own settings while it ran.
     fn saving_plugin_settings<T>(&self, plugin_id: &str, run: impl FnOnce() -> T) -> (T, bool) {
+        if self.runtime.is_wasm_plugin(plugin_id) {
+            return (run(), false);
+        }
         let read_values = || {
             self.read_plugin_settings_from_js(plugin_id)
                 .map(|(_, values)| values)
@@ -1961,6 +1964,14 @@ impl SunriseCoreSession {
     }
 
     pub fn handle_native_settings_action(&self, action: &NativeSettingsAction) {
+        self.handle_native_settings_action_inner(action, None);
+    }
+
+    fn handle_native_settings_action_inner(
+        &self,
+        action: &NativeSettingsAction,
+        offload: Option<WasmDispatch<'_>>,
+    ) {
         match action {
             NativeSettingsAction::TogglePlugin {
                 plugin_id,
@@ -1972,10 +1983,13 @@ impl SunriseCoreSession {
                     allowed.entry(plugin_id.clone()).or_default().extend(asked);
                     self.save_allowed_permissions(&allowed);
                 }
-                self.apply_drawer_command(&DrawerCommand::TogglePlugin {
-                    plugin_id: plugin_id.clone(),
-                    enabled: *next_enabled,
-                });
+                self.apply_drawer_command_inner(
+                    &DrawerCommand::TogglePlugin {
+                        plugin_id: plugin_id.clone(),
+                        enabled: *next_enabled,
+                    },
+                    offload,
+                );
             }
             NativeSettingsAction::TogglePluginSetting {
                 plugin_id,
@@ -1983,11 +1997,14 @@ impl SunriseCoreSession {
                 next_value,
             } => {
                 let val_json = if *next_value { "true" } else { "false" };
-                self.apply_drawer_command(&DrawerCommand::UpdatePluginSetting {
-                    plugin_id: plugin_id.clone(),
-                    key: key.clone(),
-                    value_json: val_json.to_owned(),
-                });
+                self.apply_drawer_command_inner(
+                    &DrawerCommand::UpdatePluginSetting {
+                        plugin_id: plugin_id.clone(),
+                        key: key.clone(),
+                        value_json: val_json.to_owned(),
+                    },
+                    offload,
+                );
                 let (defs, vals) = self.sync_plugin_settings_from_js(plugin_id);
                 let mut drawer = self.bridge.gpui().drawer.lock();
                 if let Some(entry) = drawer.plugins.iter_mut().find(|p| p.manifest.id == *plugin_id)
@@ -2009,11 +2026,14 @@ impl SunriseCoreSession {
                 key,
                 value_json,
             } => {
-                self.apply_drawer_command(&DrawerCommand::UpdatePluginSetting {
-                    plugin_id: plugin_id.clone(),
-                    key: key.clone(),
-                    value_json: value_json.clone(),
-                });
+                self.apply_drawer_command_inner(
+                    &DrawerCommand::UpdatePluginSetting {
+                        plugin_id: plugin_id.clone(),
+                        key: key.clone(),
+                        value_json: value_json.clone(),
+                    },
+                    offload,
+                );
                 let (defs, vals) = self.sync_plugin_settings_from_js(plugin_id);
                 let parsed_val = serde_json::from_str::<serde_json::Value>(value_json).ok();
                 let mut drawer = self.bridge.gpui().drawer.lock();
@@ -2031,7 +2051,7 @@ impl SunriseCoreSession {
                 }
             }
             NativeSettingsAction::RunPluginAction { plugin_id, key } => {
-                self.run_plugin_action(plugin_id, key);
+                self.run_plugin_action_inner(plugin_id, key, offload);
             }
             NativeSettingsAction::ResetPluginSettings { plugin_id } => {
                 let defaults: Vec<(String, String)> = {
@@ -2049,21 +2069,38 @@ impl SunriseCoreSession {
                         })
                         .unwrap_or_default()
                 };
+                let offload_wasm = offload.is_some() && self.runtime.is_wasm_plugin(plugin_id);
                 for (key, default_json) in &defaults {
                     if let Ok(val) = serde_json::from_str::<serde_json::Value>(default_json) {
                         self.bridge.sync_plugin_setting(plugin_id, key, val);
                     }
                     self.typed_servers.note(self.bridge.storage(), plugin_id, key, default_json);
-                    let _ = self
-                        .runtime
-                        .js_host()
-                        .notify_setting_change(plugin_id, key, default_json);
-                    let _ = self
-                        .runtime
-                        .wasm_host()
-                        .on_setting_change(plugin_id, key, default_json);
+                    if !offload_wasm {
+                        let _ = self
+                            .runtime
+                            .js_host()
+                            .notify_setting_change(plugin_id, key, default_json);
+                        let _ = self
+                            .runtime
+                            .wasm_host()
+                            .on_setting_change(plugin_id, key, default_json);
+                    }
                 }
                 self.save_plugin_settings(plugin_id);
+                if offload_wasm {
+                    if let Some(dispatch) = offload {
+                        let pid = plugin_id.clone();
+                        let reset_pairs = defaults.clone();
+                        dispatch.submit(plugin_id, "reset plugin settings", move |session, _| {
+                            for (key, default_json) in reset_pairs {
+                                let _ = session
+                                    .runtime
+                                    .wasm_host()
+                                    .on_setting_change(&pid, &key, &default_json);
+                            }
+                        });
+                    }
+                }
                 let (defs, vals) = self.sync_plugin_settings_from_js(plugin_id);
                 let mut drawer = self.bridge.gpui().drawer.lock();
                 if let Some(entry) = drawer.plugins.iter_mut().find(|p| p.manifest.id == *plugin_id)
@@ -2129,7 +2166,7 @@ impl SunriseCoreSession {
                 ..
             } => {
                 if let Some(handler_id) = on_close {
-                    self.run_plugin_handler(plugin_id, *handler_id, UiEvent::Dismiss);
+                    self.run_plugin_handler_inner(plugin_id, *handler_id, UiEvent::Dismiss, offload);
                 }
             }
             NativeSettingsAction::OpenSafeModeDrawer => {
@@ -2218,23 +2255,44 @@ impl SunriseCoreSession {
     }
 
     pub(crate) fn run_ui_job(&self, job: &UiJob) {
+        self.run_ui_job_inner(job, None);
+    }
+
+    pub(crate) fn run_ui_job_with_offload(self: &Arc<Self>, job: &UiJob, offload: &WasmOffload) {
+        self.run_ui_job_inner(
+            job,
+            Some(WasmDispatch {
+                session: self,
+                offload,
+            }),
+        );
+    }
+
+    fn run_ui_job_inner(&self, job: &UiJob, offload: Option<WasmDispatch<'_>>) {
         match job {
-            UiJob::SettingsAction(action) => self.handle_native_settings_action(action),
+            UiJob::SettingsAction(action) => {
+                self.handle_native_settings_action_inner(action, offload);
+            }
             UiJob::InstallPackage {
                 plugin_id,
                 request,
                 package,
             } => self.finish_marketplace_install(plugin_id, *request, package),
-            UiJob::DrawerCommand(command) => self.apply_drawer_command(command),
+            UiJob::DrawerCommand(command) => self.apply_drawer_command_inner(command, offload),
             UiJob::ChatbarClick {
                 plugin_id,
                 button_id,
                 handler_id,
-            } => self.handle_chatbar_button_click_for_plugin(plugin_id, button_id, *handler_id),
-            UiJob::PluginClick(handler_id) => self.handle_plugin_click(*handler_id),
-            UiJob::RunCommand(command) => self.run_typed_command(command),
-            UiJob::PluginEvent(event) => self.dispatch_plugin_event(event),
-            UiJob::OverlayEvents => self.drain_and_dispatch_ui_events(),
+            } => self.handle_chatbar_button_click_for_plugin_inner(
+                plugin_id,
+                button_id,
+                *handler_id,
+                offload,
+            ),
+            UiJob::PluginClick(handler_id) => self.handle_plugin_click_inner(*handler_id, offload),
+            UiJob::RunCommand(command) => self.run_typed_command_inner(command, offload),
+            UiJob::PluginEvent(event) => self.dispatch_plugin_event_inner(event, offload),
+            UiJob::OverlayEvents => self.drain_and_dispatch_ui_events_inner(offload),
             UiJob::DroppedRequest(request) => {
                 // It is gone already, whatever the plugins answer.
                 if let Err(err) = self.runtime.dispatch_rest_request(request) {
@@ -2370,6 +2428,16 @@ impl SunriseCoreSession {
         button_id: &str,
         handler_id: Option<HandlerId>,
     ) {
+        self.handle_chatbar_button_click_for_plugin_inner(plugin_id, button_id, handler_id, None);
+    }
+
+    fn handle_chatbar_button_click_for_plugin_inner(
+        &self,
+        plugin_id: &str,
+        button_id: &str,
+        handler_id: Option<HandlerId>,
+        offload: Option<WasmDispatch<'_>>,
+    ) {
         let Some(hid) = handler_id else {
             return;
         };
@@ -2386,14 +2454,61 @@ impl SunriseCoreSession {
         if !owned {
             return;
         }
+        if let Some(dispatch) = offload
+            && self.runtime.is_wasm_plugin(&owner)
+        {
+            let owner_owned = owner.clone();
+            dispatch.submit(&owner, "chat bar click", move |session, offload| {
+                if let Err(err) =
+                    session
+                        .runtime
+                        .dispatch_ui_event(&owner_owned, local_hid, UiEvent::Click)
+                {
+                    tracing::warn!(
+                        plugin_id = %owner_owned,
+                        handler_id = local_hid,
+                        error = %err,
+                        "a plugin could not handle an event"
+                    );
+                }
+                offload.push_ui_job(UiJob::RefreshSnapshot);
+            });
+            return;
+        }
         self.send_event_to_plugin(&owner, local_hid, UiEvent::Click);
         self.refresh_plugin_settings_shown(&owner);
     }
 
-    fn run_typed_command(&self, typed: &TypedCommand) {
+    fn run_typed_command_inner(&self, typed: &TypedCommand, offload: Option<WasmDispatch<'_>>) {
         let Some(command) = self.runtime.find_command(&typed.text) else {
             return finish_command(typed, AfterCommand::Keep, || {});
         };
+        if let Some(dispatch) = offload
+            && self.runtime.is_wasm_plugin(&command.plugin_id)
+        {
+            let command_owned = command.clone();
+            let typed_owned = typed.clone();
+            let submitted =
+                dispatch.try_submit(&command.plugin_id, "slash command", move |session, _| {
+                    let after = session.run_command(&command_owned, &typed_owned);
+                    let bridge = session.bridge.clone();
+                    finish_command(&typed_owned, after, move || {
+                        bridge.show_notice(NoticeRequest {
+                            plugin_id: command_owned.plugin_id,
+                            level: NoticeLevel::Error,
+                            message: format!(
+                                "Discord did not send the message of /{}",
+                                command_owned.name
+                            ),
+                            duration_ms: 0,
+                        });
+                    });
+                });
+            if submitted.is_err() {
+                finish_command(typed, AfterCommand::Keep, || {});
+            }
+            return;
+        }
         let after = self.run_command(&command, typed);
         let bridge = self.bridge.clone();
         finish_command(typed, after, move || {
@@ -2516,48 +2631,123 @@ impl SunriseCoreSession {
             .map(|owner| (owner, handler_id))
     }
 
-    fn dispatch_plugin_event(&self, event: &OwnedUiEvent) {
-        self.run_plugin_handler(&event.plugin_id, event.handler_id, event.event.clone());
+    fn dispatch_plugin_event_inner(
+        &self,
+        event: &OwnedUiEvent,
+        offload: Option<WasmDispatch<'_>>,
+    ) {
+        self.run_plugin_handler_inner(
+            &event.plugin_id,
+            event.handler_id,
+            event.event.clone(),
+            offload,
+        );
     }
 
-    fn run_plugin_handler(&self, plugin_id: &str, handler_id: HandlerId, event: UiEvent) {
+    fn run_plugin_handler_inner(
+        &self,
+        plugin_id: &str,
+        handler_id: HandlerId,
+        event: UiEvent,
+        offload: Option<WasmDispatch<'_>>,
+    ) {
         let Some((owner, local_hid)) = self.resolve_handler(Some(plugin_id), handler_id) else {
             return;
         };
+        if let Some(dispatch) = offload
+            && self.runtime.is_wasm_plugin(&owner)
+        {
+            let owner_owned = owner.clone();
+            dispatch.submit(&owner, "plugin event", move |session, _| {
+                if let Err(err) = session
+                    .runtime
+                    .dispatch_ui_event(&owner_owned, local_hid, event)
+                {
+                    tracing::warn!(
+                        plugin_id = %owner_owned,
+                        handler_id = local_hid,
+                        error = %err,
+                        "a plugin could not handle an event"
+                    );
+                }
+            });
+            return;
+        }
         if self.send_event_to_plugin(&owner, local_hid, event) {
             self.refresh_plugin_settings_shown(&owner);
         }
     }
 
     pub fn drain_and_dispatch_ui_events(&self) {
+        self.drain_and_dispatch_ui_events_inner(None);
+    }
+
+    fn drain_and_dispatch_ui_events_inner(&self, offload: Option<WasmDispatch<'_>>) {
         for (handler_id, event) in self.bridge.gpui().drain_ui_events() {
             if let Some((owner, local_hid)) = self.resolve_handler(None, handler_id) {
-                let _ = self.runtime.dispatch_ui_event(&owner, local_hid, event);
+                if let Some(dispatch) = offload
+                    && self.runtime.is_wasm_plugin(&owner)
+                {
+                    let owner_owned = owner.clone();
+                    dispatch.submit(&owner, "overlay events", move |session, _| {
+                        let _ = session
+                            .runtime
+                            .dispatch_ui_event(&owner_owned, local_hid, event);
+                    });
+                } else {
+                    let _ = self.runtime.dispatch_ui_event(&owner, local_hid, event);
+                }
             }
         }
     }
 
     pub fn handle_plugin_click(&self, handler_id: HandlerId) {
+        self.handle_plugin_click_inner(handler_id, None);
+    }
+
+    fn handle_plugin_click_inner(&self, handler_id: HandlerId, offload: Option<WasmDispatch<'_>>) {
         let mut changed_owners = BTreeSet::new();
         if let Some((owner, local_hid)) = self.resolve_handler(None, handler_id) {
-            let (_, has_changed) = self.saving_plugin_settings(&owner, || {
-                let _ = self
-                    .runtime
-                    .dispatch_ui_event(&owner, local_hid, UiEvent::Click);
-            });
-            if has_changed {
-                changed_owners.insert(owner);
+            if let Some(dispatch) = offload
+                && self.runtime.is_wasm_plugin(&owner)
+            {
+                let owner_owned = owner.clone();
+                dispatch.submit(&owner, "plugin click", move |session, _| {
+                    let _ = session
+                        .runtime
+                        .dispatch_ui_event(&owner_owned, local_hid, UiEvent::Click);
+                });
+            } else {
+                let (_, has_changed) = self.saving_plugin_settings(&owner, || {
+                    let _ = self
+                        .runtime
+                        .dispatch_ui_event(&owner, local_hid, UiEvent::Click);
+                });
+                if has_changed {
+                    changed_owners.insert(owner);
+                }
             }
         }
         for (drained_handler_id, event) in self.bridge.gpui().drain_ui_events() {
             if let Some((owner, local_hid)) = self.resolve_handler(None, drained_handler_id) {
-                let (_, has_changed) = self.saving_plugin_settings(&owner, || {
-                    let _ = self
-                        .runtime
-                        .dispatch_ui_event(&owner, local_hid, event);
-                });
-                if has_changed {
-                    changed_owners.insert(owner);
+                if let Some(dispatch) = offload
+                    && self.runtime.is_wasm_plugin(&owner)
+                {
+                    let owner_owned = owner.clone();
+                    dispatch.submit(&owner, "plugin click", move |session, _| {
+                        let _ = session
+                            .runtime
+                            .dispatch_ui_event(&owner_owned, local_hid, event);
+                    });
+                } else {
+                    let (_, has_changed) = self.saving_plugin_settings(&owner, || {
+                        let _ = self
+                            .runtime
+                            .dispatch_ui_event(&owner, local_hid, event);
+                    });
+                    if has_changed {
+                        changed_owners.insert(owner);
+                    }
                 }
             }
         }
@@ -2856,8 +3046,13 @@ impl SunriseCoreSession {
 
     /// Presses a button among a plugin's settings. Plugins hear of it as a change of that
     /// setting, but nothing is stored, or the button would press itself on the next start.
-    fn run_plugin_action(&self, plugin_id: &str, key: &str) {
-        let _ = self.runtime.notify_setting_change(plugin_id, key, "true");
+    fn run_plugin_action_inner(
+        &self,
+        plugin_id: &str,
+        key: &str,
+        offload: Option<WasmDispatch<'_>>,
+    ) {
+        self.notify_setting_change_maybe_offload(plugin_id, key, "true", offload);
         let (defs, vals) = self.sync_plugin_settings_from_js(plugin_id);
         let mut drawer = self.bridge.gpui().drawer.lock();
         if let Some(entry) = drawer
@@ -2872,7 +3067,32 @@ impl SunriseCoreSession {
         }
     }
 
+    fn notify_setting_change_maybe_offload(
+        &self,
+        plugin_id: &str,
+        key: &str,
+        value_json: &str,
+        offload: Option<WasmDispatch<'_>>,
+    ) {
+        if let Some(dispatch) = offload
+            && self.runtime.is_wasm_plugin(plugin_id)
+        {
+            let pid = plugin_id.to_owned();
+            let k = key.to_owned();
+            let v = value_json.to_owned();
+            dispatch.submit(plugin_id, "setting change", move |session, _| {
+                let _ = session.runtime.wasm_host().on_setting_change(&pid, &k, &v);
+            });
+            return;
+        }
+        let _ = self.runtime.notify_setting_change(plugin_id, key, value_json);
+    }
+
     pub fn apply_drawer_command(&self, cmd: &DrawerCommand) {
+        self.apply_drawer_command_inner(cmd, None);
+    }
+
+    fn apply_drawer_command_inner(&self, cmd: &DrawerCommand, offload: Option<WasmDispatch<'_>>) {
         match cmd {
             DrawerCommand::ApplyQuickCss { css } => {
                 let sheet = compile_stylesheet_with_options(
@@ -2911,7 +3131,7 @@ impl SunriseCoreSession {
                 key,
                 ..
             } if self.is_plugin_action(plugin_id, key) => {
-                self.run_plugin_action(plugin_id, key);
+                self.run_plugin_action_inner(plugin_id, key, offload);
             }
             DrawerCommand::UpdatePluginSetting {
                 plugin_id,
@@ -2923,9 +3143,7 @@ impl SunriseCoreSession {
                     self.typed_servers.note(self.bridge.storage(), plugin_id, key, value_json);
                     self.save_plugin_settings(plugin_id);
                 }
-                let _ = self
-                    .runtime
-                    .notify_setting_change(plugin_id, key, value_json);
+                self.notify_setting_change_maybe_offload(plugin_id, key, value_json, offload);
             }
             DrawerCommand::UpdateWallpaper { opacity, blur_px } => {
                 {
@@ -2974,6 +3192,48 @@ impl SunriseCoreSession {
     pub fn shutdown(&self) {
         *self.stylesheet_watcher.lock() = None;
         *self.themes_watcher.lock() = None;
+    }
+}
+
+#[derive(Clone, Copy)]
+struct WasmDispatch<'a> {
+    session: &'a Arc<SunriseCoreSession>,
+    offload: &'a WasmOffload,
+}
+
+impl WasmDispatch<'_> {
+    fn submit<F>(&self, plugin_id: &str, job_name: &'static str, work: F)
+    where
+        F: FnOnce(Arc<SunriseCoreSession>, WasmOffload) + Send + 'static,
+    {
+        let _ = self.try_submit(plugin_id, job_name, work);
+    }
+
+    fn try_submit<F>(
+        &self,
+        plugin_id: &str,
+        job_name: &'static str,
+        work: F,
+    ) -> Result<(), crate::wasm_executor::WasmEnqueueError>
+    where
+        F: FnOnce(Arc<SunriseCoreSession>, WasmOffload) + Send + 'static,
+    {
+        let session = Arc::clone(self.session);
+        let offload = self.offload.clone();
+        let res = self
+            .offload
+            .submit(plugin_id.to_owned(), job_name, move || {
+                work(session, offload);
+            });
+        if let Err(err) = &res {
+            tracing::warn!(
+                plugin_id,
+                job = job_name,
+                error = %err,
+                "could not offload WASM UI job"
+            );
+        }
+        res
     }
 }
 
