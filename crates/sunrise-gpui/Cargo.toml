@@ -47,3 +47,7 @@ harness = false
 [[bench]]
 name = "div_prefilter_bench"
 harness = false
+
+[[bench]]
+name = "theme_colors_bench"
+harness = false

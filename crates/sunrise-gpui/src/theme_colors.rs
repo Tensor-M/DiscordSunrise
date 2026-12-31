@@ -1,11 +1,13 @@
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
+use std::hash::Hasher;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use parking_lot::Mutex;
+use rustc_hash::FxHasher;
 use sunrise_abi::{
     CompiledStylesheet, LocatorTable, OFF_BUILT_IN_THEME_COUNT, OFF_BUILT_IN_THEME_PALETTE,
     OFF_BUILT_IN_THEME_SIZE, OFF_MANA_PALETTE_SIZE, OFF_THEME_SATURATION, RVA_BUILT_IN_THEMES,
@@ -68,7 +70,7 @@ pub struct Palettes {
     original: PaletteRef,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Bindings {
     palette_size: usize,
     theme_palette: usize,
@@ -82,6 +84,7 @@ struct Bindings {
     alloc: FnAlloc,
     dealloc: FnDealloc,
     app: AppUpdateBindings,
+    lookup_buffer: Arc<[u32]>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -92,6 +95,7 @@ pub struct ThemeColors {
 
 struct PaintedCopy {
     original: Box<[u8]>,
+    original_hash: u64,
     arc: usize,
 }
 
@@ -176,6 +180,7 @@ impl Bindings {
                 alloc: std::mem::transmute::<usize, FnAlloc>(function(RVA_TRACKING_ALLOC)?),
                 dealloc: std::mem::transmute::<usize, FnDealloc>(function(RVA_TRACKING_DEALLOC)?),
                 app: AppUpdateBindings::from_locators(module_base, locators, wrap)?,
+                lookup_buffer: Arc::from(vec![0u32; palette_size / COLOR_SIZE]),
             })
         }
     }
@@ -185,9 +190,10 @@ impl Bindings {
     }
 
     fn place_of(&self, name: &str) -> Option<usize> {
-        let empty = vec![0u32; self.palette_size / COLOR_SIZE];
-        let start = empty.as_ptr() as usize;
-        let found = unsafe { (self.get_token)(empty.as_ptr().cast(), name.as_ptr(), name.len()) };
+        let start = self.lookup_buffer.as_ptr() as usize;
+        let found = unsafe {
+            (self.get_token)(self.lookup_buffer.as_ptr().cast(), name.as_ptr(), name.len())
+        };
         let offset = (found as usize).checked_sub(start)?;
         (offset % COLOR_SIZE == 0 && offset < self.palette_size).then_some(offset / COLOR_SIZE)
     }
@@ -252,22 +258,25 @@ impl Bindings {
                 on_top: [self.place_of(text)?, self.place_of(icon)?],
             })
         });
-        Some(DiscordColors {
-            themes: themes.unwrap_or_default(),
+        Some(DiscordColors::new(
+            themes.unwrap_or_default(),
             chat_background,
-            buttons: buttons.collect(),
-        })
+            buttons.collect(),
+        ))
     }
 
     fn places_for(&self, colors: &BTreeMap<String, Rgba>) -> Vec<(usize, Rgba)> {
         let mut set: Vec<(usize, Rgba)> = Vec::new();
+        let mut positions: Vec<Option<usize>> = vec![None; self.palette_size / COLOR_SIZE];
         let mut add = |name: &str, color: Rgba| {
             let Some(place) = self.place_of(name) else {
                 return;
             };
-            match set.iter_mut().find(|(at, _)| *at == place) {
-                Some((_, known)) => *known = color,
-                None => set.push((place, color)),
+            if let Some(index) = positions[place] {
+                set[index].1 = color;
+            } else {
+                positions[place] = Some(set.len());
+                set.push((place, color));
             }
         };
         for (name, &color) in colors {
@@ -324,7 +333,7 @@ pub fn install_palette_build_orig_ptr(orig: *mut c_void) {
 
 pub fn set_theme_colors(colors: ThemeColors) -> bool {
     let colors = Some(colors).filter(|colors| !colors.is_empty());
-    let Some(bindings) = *BINDINGS.lock() else {
+    let Some(bindings) = BINDINGS.lock().clone() else {
         return false;
     };
     let mut painter = PAINTER.lock();
@@ -374,7 +383,7 @@ fn show_or_retry() {
 }
 
 fn show_now() -> bool {
-    let Some(bindings) = *BINDINGS.lock() else {
+    let Some(bindings) = BINDINGS.lock().clone() else {
         return true;
     };
     with_app_update(bindings.app, |_, app| unsafe {
@@ -395,6 +404,12 @@ fn show_now() -> bool {
     })
 }
 
+fn hash_bytes(bytes: &[u8]) -> u64 {
+    let mut hasher = FxHasher::default();
+    hasher.write(bytes);
+    hasher.finish()
+}
+
 impl Painter {
     fn forget_copies(&mut self, bindings: &Bindings) {
         for copy in self.copies.drain(..) {
@@ -405,10 +420,18 @@ impl Painter {
     unsafe fn copy_for(&mut self, bindings: &Bindings, colors: *const u8) -> Option<usize> {
         let theme = self.colors.clone()?;
         let original = unsafe { std::slice::from_raw_parts(colors, bindings.palette_size) };
-        let is_known = |copy: &PaintedCopy| {
-            copy.arc + ARC_HEADER == colors as usize || *copy.original == *original
-        };
-        if let Some(at) = self.copies.iter().position(is_known) {
+        if let Some(at) = self.copies.iter().position(|copy| copy.arc + ARC_HEADER == colors as usize) {
+            let copy = self.copies.remove(at);
+            let arc = copy.arc;
+            self.copies.push(copy);
+            return Some(arc);
+        }
+        let original_hash = hash_bytes(original);
+        if let Some(at) = self
+            .copies
+            .iter()
+            .position(|copy| copy.original_hash == original_hash && *copy.original == *original)
+        {
             let copy = self.copies.remove(at);
             let arc = copy.arc;
             self.copies.push(copy);
@@ -436,7 +459,7 @@ impl Painter {
             let oldest = self.copies.remove(0);
             unsafe { bindings.release(oldest.arc) };
         }
-        self.copies.push(PaintedCopy { original: original.into(), arc });
+        self.copies.push(PaintedCopy { original: original.into(), original_hash, arc });
         Some(arc)
     }
 }
@@ -467,7 +490,7 @@ unsafe fn build_painted(
     theme: *mut u8,
     build: impl FnOnce() -> *mut Palettes,
 ) -> *mut Palettes {
-    let bindings = *BINDINGS.lock();
+    let bindings = BINDINGS.lock().clone();
     let Some(bindings) = bindings.filter(|_| is_plausible_ptr(theme as usize)) else {
         return build();
     };
@@ -528,7 +551,7 @@ pub unsafe extern "C" fn sunrise_palette_build_detour(
 }
 
 pub fn unknown_colors<'a>(names: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
-    let Some(bindings) = *BINDINGS.lock() else {
+    let Some(bindings) = BINDINGS.lock().clone() else {
         return Vec::new();
     };
     names
@@ -540,13 +563,17 @@ pub fn unknown_colors<'a>(names: impl Iterator<Item = &'a str>) -> Vec<&'a str> 
 }
 
 pub fn hard_to_read(sheet: &CompiledStylesheet) -> Vec<(&'static str, &'static str, f32)> {
-    let Some(bindings) = *BINDINGS.lock() else {
+    let Some(bindings) = BINDINGS.lock().clone() else {
         return Vec::new();
     };
     let set = bindings.places_for(&ThemeColors::of(sheet).dark);
+    let mut by_slot: Vec<Option<Rgba>> = vec![None; bindings.palette_size / COLOR_SIZE];
+    for (slot, color) in set {
+        by_slot[slot] = Some(color);
+    }
     let color = |name: &str| {
         let place = bindings.place_of(name)?;
-        set.iter().find(|(at, _)| *at == place).map(|&(_, color)| color)
+        by_slot.get(place).copied().flatten()
     };
     TEXT_ON
         .iter()
@@ -555,6 +582,86 @@ pub fn hard_to_read(sheet: &CompiledStylesheet) -> Vec<(&'static str, &'static s
             (found < HARD_TO_READ).then_some((text, background, found))
         })
         .collect()
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub struct ThemeBenchHarness {
+    bindings: Bindings,
+    painter: Painter,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl ThemeBenchHarness {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        palette_size: usize,
+        theme_palette: usize,
+        theme_size: usize,
+        theme_count: usize,
+        get_token: FnManaPaletteGetToken,
+        built_in: unsafe extern "C" fn(u8) -> *const u8,
+        alloc: unsafe extern "C" fn(usize, usize) -> *mut u8,
+        dealloc: unsafe extern "C" fn(*mut u8, usize, usize),
+        cx_theme: FnManaCxTheme,
+        set_saturation: unsafe extern "C" fn(*mut c_void, *const f32),
+        finish_update: unsafe extern "C" fn(*mut c_void),
+        drop_borrow: unsafe extern "C" fn(*const c_void),
+    ) -> Self {
+        let drop_borrow: unsafe extern "C" fn(*const crate::redraw::AppRefMut) =
+            unsafe { std::mem::transmute(drop_borrow) };
+        Self {
+            bindings: Bindings {
+                palette_size,
+                theme_palette,
+                theme_size,
+                theme_count,
+                saturation: 0,
+                get_token,
+                cx_theme,
+                built_in,
+                set_saturation,
+                alloc,
+                dealloc,
+                app: AppUpdateBindings {
+                    pending_updates_off: 0,
+                    finish_update,
+                    drop_borrow,
+                },
+                lookup_buffer: Arc::from(vec![0u32; palette_size / COLOR_SIZE]),
+            },
+            painter: Painter::default(),
+        }
+    }
+
+    pub fn places_for(&self, colors: &BTreeMap<String, Rgba>) -> Vec<(usize, Rgba)> {
+        self.bindings.places_for(colors)
+    }
+
+    pub fn discord_colors(&self) -> Option<DiscordColors> {
+        unsafe { self.bindings.discord_colors() }
+    }
+
+    pub fn set_colors(&mut self, colors: ThemeColors) {
+        self.painter.forget_copies(&self.bindings);
+        self.painter.set = None;
+        *DISCORD_COLORS.lock() = None;
+        self.painter.colors = Some(Arc::new(colors));
+    }
+
+    pub fn forget_copies(&mut self) {
+        self.painter.forget_copies(&self.bindings);
+    }
+
+    pub unsafe fn copy_for(&mut self, colors: *const u8) -> Option<usize> {
+        unsafe { self.painter.copy_for(&self.bindings, colors) }
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl Drop for ThemeBenchHarness {
+    fn drop(&mut self) {
+        self.painter.forget_copies(&self.bindings);
+    }
 }
 
 #[cfg(test)]
@@ -643,6 +750,7 @@ mod tests {
                 finish_update: nothing,
                 drop_borrow: no_guard,
             },
+            lookup_buffer: Arc::from(vec![0u32; SIZE / COLOR_SIZE]),
         }
     }
 
@@ -831,5 +939,102 @@ mod tests {
         let found = hard_to_read(&sheet);
         assert_eq!(found.len(), 1);
         assert_eq!((found[0].0, found[0].1), ("text-default", "background-base-lower"));
+    }
+
+    #[test]
+    fn duplicate_alias_overwrites_preserve_insertion_order_and_last_write_wins() {
+        let bindings = bindings();
+        // Both `--bg-primary` and `--background-primary` map to `background-base-lower` (slot 0),
+        // and the raw `--background-base-lower` runs in the second pass to overwrite slot 0 in place.
+        let mut colors = BTreeMap::new();
+        colors.insert("background-primary".to_owned(), [0x11, 0x22, 0x33, 0xFF]);
+        colors.insert("bg-primary".to_owned(), [0x44, 0x55, 0x66, 0xFF]);
+        colors.insert("text-normal".to_owned(), [0xAA, 0xBB, 0xCC, 0xFF]);
+        colors.insert("background-base-lower".to_owned(), [0x77, 0x88, 0x99, 0xFF]);
+
+        let resolved = bindings.places_for(&colors);
+        // Slot 0 was inserted first (from "background-primary"), then slot 2 (from "text-normal").
+        // Subsequent alias ("bg-primary") and raw name ("background-base-lower") must update slot 0
+        // in place without changing its position.
+        assert_eq!(resolved, vec![(0, [0x77, 0x88, 0x99, 0xFF]), (2, [0xAA, 0xBB, 0xCC, 0xFF])]);
+    }
+
+    #[test]
+    fn hard_to_read_reports_multiple_low_contrast_pairs_and_skips_readable_ones() {
+        let _guard = start();
+        let sheet = sunrise_css::compile_stylesheet(
+            ":root {
+                --background-primary: #202020;
+                --text-normal: #282828;
+                --control-primary-background-default: #eeeeee;
+                --control-primary-text-default: #ffffff;
+             }",
+        );
+        let found = hard_to_read(&sheet);
+        assert_eq!(found.len(), 2);
+        assert_eq!((found[0].0, found[0].1), ("text-default", "background-base-lower"));
+        assert_eq!(
+            (found[1].0, found[1].1),
+            ("control-primary-text-default", "control-primary-background-default")
+        );
+
+        let readable = sunrise_css::compile_stylesheet(
+            ":root {
+                --background-primary: #101010;
+                --text-normal: #ffffff;
+                --control-primary-background-default: #101010;
+                --control-primary-text-default: #ffffff;
+             }",
+        );
+        assert!(hard_to_read(&readable).is_empty());
+    }
+
+    #[test]
+    fn painter_copy_for_handles_pointer_hit_content_hit_and_lru_eviction() {
+        let _guard = start();
+        let bindings = bindings();
+        let mut painter = Painter::default();
+        painter.colors = Some(Arc::new(theme_with(":root { --background-primary: #102030; }")));
+
+        let mut distinct: Vec<[u32; 8]> = (0..MAX_COPIES + 1)
+            .map(|i| {
+                let mut pal = DARK;
+                pal[6] = pal[6].wrapping_add(i as u32 + 1);
+                pal
+            })
+            .collect();
+
+        // Fill cache with MAX_COPIES entries.
+        let mut arcs = Vec::new();
+        for pal in &distinct[..MAX_COPIES] {
+            let arc = unsafe { painter.copy_for(&bindings, pal.as_ptr().cast()) }.unwrap();
+            arcs.push(arc);
+        }
+        assert_eq!(painter.copies.len(), MAX_COPIES);
+
+        // Pointer hit on the oldest entry (index 0) must return same arc and promote it to MRU.
+        let ptr_hit = unsafe { painter.copy_for(&bindings, (arcs[0] + ARC_HEADER) as *const u8) };
+        assert_eq!(ptr_hit, Some(arcs[0]));
+        assert_eq!(painter.copies.last().unwrap().arc, arcs[0]);
+
+        // Content hit via a separate buffer with identical bytes to entry 1 must return arcs[1]
+        // and promote it to MRU.
+        let clone_1 = distinct[1];
+        let content_hit = unsafe { painter.copy_for(&bindings, clone_1.as_ptr().cast()) };
+        assert_eq!(content_hit, Some(arcs[1]));
+        assert_eq!(painter.copies.last().unwrap().arc, arcs[1]);
+
+        // Inserting one more distinct palette must evict entry 2 (now LRU), keeping entries 0 and 1.
+        let new_arc =
+            unsafe { painter.copy_for(&bindings, distinct[MAX_COPIES].as_ptr().cast()) }.unwrap();
+        assert_eq!(painter.copies.len(), MAX_COPIES);
+        assert!(painter.copies.iter().any(|c| c.arc == arcs[0]));
+        assert!(painter.copies.iter().any(|c| c.arc == arcs[1]));
+        assert!(!painter.copies.iter().any(|c| c.arc == arcs[2]));
+        assert_eq!(painter.copies.last().unwrap().arc, new_arc);
+
+        // Clean up allocated arcs.
+        painter.forget_copies(&bindings);
+        distinct.clear();
     }
 }
