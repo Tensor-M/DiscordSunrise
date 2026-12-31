@@ -85,7 +85,6 @@ export function createContextMenu(host: ContextMenuHost): ContextMenuClient {
       try {
         raw?.addContextMenuItem(JSON.stringify(item), filter);
       } catch (error) {
-        isStopped = true;
         host.release?.([handlerId]);
         throw error;
       }

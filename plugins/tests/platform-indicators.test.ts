@@ -515,7 +515,7 @@ describe("PlatformIndicators", () => {
     expect(icons(`message-header-${messageIds[0]!}`).shown).toEqual(["phone icon-status-online"]);
   });
 
-  test("skips getUsers for offline batches, chunks >1000 users, normalizes numeric IDs, and falls back if prepare throws", () => {
+  test("skips getUsers for offline batches, normalizes numeric IDs, and falls back if prepare throws", () => {
     let listPresencesCalls = 0;
     let getUsersCalls = 0;
     let getPresenceCalls = 0;
@@ -598,25 +598,7 @@ describe("PlatformIndicators", () => {
     expect(drawnNumeric.find((d) => d.id === "8001")?.root).not.toBeNull();
     expect(drawnNumeric.find((d) => d.id === "8002")?.root).toBeUndefined();
 
-    // 3. Batch exceeding MAX_BATCH_USERS (1001) chunks getUsers at 1000 IDs
-    listPresencesCalls = 0;
-    getUsersCalls = 0;
-    const manyIds = Array.from({ length: 1050 }, (_, i) => {
-      const id = String(900000 + i);
-      host.presences.set(id, { desktop_status: "online" });
-      host.state.users.set(id, { id, username: `u-${i}`, bot: false } as any);
-      return id;
-    });
-    host.fireUiEvent(memberHandler, { Submit: JSON.stringify(manyIds) });
-    expect({ listPresencesCalls, getUsersCalls, getPresenceCalls, getUserCalls }).toEqual({
-      listPresencesCalls: 1,
-      getUsersCalls: 2,
-      getPresenceCalls: 0,
-      getUserCalls: 0,
-    });
-    expect(drawnByHandler.get(memberHandler)!.filter((d) => d.root != null)).toHaveLength(1050);
-
-    // 4. If prepare throws, error is logged and per-ID draw falls back to single-item reads
+    // 3. If prepare throws, error is logged and per-ID draw falls back to single-item reads
     failListPresences = true;
     host.state.logs.length = 0;
     host.fireUiEvent(memberHandler, { Submit: JSON.stringify(["8001"]) });

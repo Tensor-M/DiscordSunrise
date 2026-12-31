@@ -86,7 +86,6 @@ const STREAMING_COLOR = "#9147ff";
 const DIRECT_MESSAGE = 1;
 const ICON_SIZE = 14;
 const MAX_DRAWN = 2048;
-const MAX_BATCH_USERS = 1000;
 
 interface Place {
   isInChat?: boolean;
@@ -263,7 +262,7 @@ function follow(
 export default definePlugin({
   id: "platform-indicators",
   name: "PlatformIndicators",
-  version: "2.2.1",
+  version: "2.2.2",
   description: "Shows whether people are on their computer, phone, browser, console or VR headset.",
   authors: ["Sunrise"],
   permissions: ["STORE_READ", "UI_SLOTS"],
@@ -282,11 +281,8 @@ export default definePlugin({
             for (const presence of ctx.store.listPresences(uniqueUserIds)) {
               presenceByUser.set(String(presence.user_id), presence);
             }
-            const presentUserIds = [...presenceByUser.keys()];
-            for (let i = 0; i < presentUserIds.length; i += MAX_BATCH_USERS) {
-              for (const user of ctx.store.getUsers(presentUserIds.slice(i, i + MAX_BATCH_USERS))) {
-                userById.set(String(user.id), user);
-              }
+            if (presenceByUser.size > 0) {
+              for (const user of ctx.store.getUsers([...presenceByUser.keys()])) userById.set(String(user.id), user);
             }
           }
           activeBatch = { presenceByUser, userById };
