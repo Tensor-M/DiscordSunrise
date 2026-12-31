@@ -1898,3 +1898,104 @@ fn what_does_nothing_is_said_with_its_line() {
         names.into_iter().filter(|name| is_variable_used(&ast, name)).collect();
     assert_eq!(used, ["--a", "--b"]);
 }
+
+#[test]
+fn import_legacy_theme_resolves_chained_root_tokens_into_semantic_tokens() {
+    let css = r#"
+/*
+ * @name Chained Legacy Theme
+ * @author Tester
+ */
+:root {
+    --raw-bg-0: #1e1f22;
+    --raw-bg-1: var(--raw-bg-0);
+    --raw-bg-2: var(--raw-bg-1);
+    --raw-bg-3: var(--raw-bg-2);
+    --raw-bg-4: var(--raw-bg-3);
+    --raw-bg-5: var(--raw-bg-4);
+    --raw-bg-6: var(--raw-bg-5);
+    --raw-bg-7: var(--raw-bg-6);
+    --background-primary: var(--raw-bg-7);
+    --text-normal: var(--raw-text-2);
+    --raw-text-2: var(--raw-text-1);
+    --raw-text-1: #f2f3f5;
+    --sunrise-custom-accent: var(--raw-text-2);
+}
+
+#app {
+    background-color: var(--background-primary);
+    color: var(--text-normal);
+}
+"#;
+    let sheet = import_legacy_theme(css, "legacy:chained", None, None);
+    assert!(sheet.diagnostics.is_empty(), "unexpected diagnostics: {:?}", sheet.diagnostics);
+    assert_eq!(sheet.tokens.get("--background-primary").map(String::as_str), Some("#1e1f22"));
+    assert_eq!(sheet.tokens.get("bg.primary").map(String::as_str), Some("#1e1f22"));
+    assert_eq!(sheet.tokens.get("--text-normal").map(String::as_str), Some("#f2f3f5"));
+    assert_eq!(sheet.tokens.get("text.primary").map(String::as_str), Some("#f2f3f5"));
+    assert_eq!(sheet.tokens.get("custom-accent").map(String::as_str), Some("#f2f3f5"));
+    assert_eq!(sheet.rules.len(), 1);
+    assert_eq!(
+        sheet.rules[0].visual.background,
+        Some(ColorValue::Rgba(0x1e, 0x1f, 0x22, 0xff))
+    );
+    assert_eq!(
+        sheet.rules[0].visual.text_color,
+        Some(ColorValue::Rgba(0xf2, 0xf3, 0xf5, 0xff))
+    );
+}
+
+#[test]
+fn compile_ast_depth_scaling_1000_rules_320_root_vars_benchmark() {
+    use sunrise_css::{ParseOptions, compile_ast, parse_stylesheet_with_options};
+
+    fn make_css(depth: usize) -> String {
+        let mut css = String::with_capacity(128 * 1024);
+        css.push_str(":root {\n");
+        let chains = 320 / depth;
+        let mut leaves = Vec::with_capacity(chains);
+        for c in 0..chains {
+            let r = (c * 37) % 256;
+            let g = (c * 73) % 256;
+            let b = (c * 109) % 256;
+            css.push_str(&format!("  --c{c}-d0: #{r:02x}{g:02x}{b:02x};\n"));
+            for d in 1..depth {
+                css.push_str(&format!("  --c{c}-d{d}: var(--c{c}-d{});\n", d - 1));
+            }
+            leaves.push(format!("--c{c}-d{}", depth - 1));
+        }
+        css.push_str("}\n");
+        for r in 0..1000 {
+            let v1 = &leaves[r % leaves.len()];
+            let v2 = &leaves[(r + 1) % leaves.len()];
+            let v3 = &leaves[(r + 2) % leaves.len()];
+            css.push_str(&format!(
+                "#rule-{r} {{ color: var({v1}); background-color: var({v2}); border-color: var({v3}); padding: {}px; }}\n",
+                (r % 16) + 2
+            ));
+        }
+        css
+    }
+
+    let options = CompileOptions::default();
+    let iterations = 50usize;
+    for depth in [1usize, 8usize] {
+        let css = make_css(depth);
+        let ast = parse_stylesheet_with_options(&css, ParseOptions::default());
+        let warmed = compile_ast(black_box(&ast), &options);
+        assert_eq!(warmed.rules.len(), 1000);
+        assert_eq!(warmed.tokens.len(), 320);
+        assert!(warmed.diagnostics.is_empty());
+
+        let start = Instant::now();
+        for _ in 0..iterations {
+            let sheet = compile_ast(black_box(&ast), &options);
+            black_box(sheet.rules.len());
+        }
+        let elapsed = start.elapsed();
+        let ms_per_compile = elapsed.as_secs_f64() * 1000.0 / iterations as f64;
+        eprintln!(
+            "compile_ast_depth_{depth}_1000_rules_320_vars: {iterations} runs in {elapsed:?} => {ms_per_compile:.3} ms/compile"
+        );
+    }
+}
