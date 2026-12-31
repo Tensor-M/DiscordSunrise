@@ -2532,7 +2532,6 @@ mod template_context_tests {
                     name: format!("cmd{i}"),
                     description: "Desc".to_owned(),
                     options: Vec::new(),
-                    handler_id: (i + 1) as u32,
                 })
                 .expect("within command quota");
         }
@@ -2542,7 +2541,6 @@ mod template_context_tests {
                 name: "overflow".to_owned(),
                 description: "Desc".to_owned(),
                 options: Vec::new(),
-                handler_id: 999,
             }),
             Err(BridgeError::QuotaExceeded(_))
         ));
