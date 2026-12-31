@@ -1255,11 +1255,7 @@ impl SlotCommitSink for SunriseHostBridge {
     }
 
     fn add_context_menu_item(&self, spec: ContextMenuItemSpec) -> Result<(), BridgeError> {
-        if spec.label.trim().is_empty() || spec.menus.is_empty() {
-            return Err(BridgeError::InvalidArgument(
-                "a menu item needs a label and a menu".to_owned(),
-            ));
-        }
+        spec.validate().map_err(BridgeError::InvalidArgument)?;
         context_menu::add_context_menu_item(spec).map_err(BridgeError::InvalidArgument)
     }
 

@@ -4108,6 +4108,131 @@ fn a_plugin_chooses_which_menus_its_items_are_in() {
 }
 
 #[test]
+fn decorator_and_context_menu_limits_reject_oversized_and_excess_entries() {
+    let (runtime, bridge, _frames) = make_runtime();
+
+    // Proof loop from security report: 256 KiB strings in context menu items & decorators
+    // must all be rejected without allocating host entries.
+    let proof_source = r#"
+        globalThis.__sunrise_register({
+            start(ctx) {
+                const { gui, storage } = ctx.host;
+                const chunk = "A".repeat(256 * 1024);
+                const placeJson = JSON.stringify({ before: { names: [chunk], without: chunk } });
+                let menuRejected = 0;
+                for (let i = 1; i <= 16; i++) {
+                    try {
+                        gui.addContextMenuItem(JSON.stringify({
+                            item_id: `${i}-${chunk}`, plugin_id: "", menus: ["message"],
+                            label: chunk, icon: chunk, handler_id: i,
+                        }));
+                    } catch (_) {
+                        menuRejected++;
+                    }
+                }
+                let decRejected = 0;
+                for (let i = 1; i <= 64; i++) {
+                    try {
+                        gui.addDecorator(chunk, i, null, placeJson);
+                    } catch (_) {
+                        decRejected++;
+                    }
+                }
+                storage.set("rejected", `${menuRejected}:${decRejected}`);
+            },
+        });
+    "#;
+    let perms = PluginPermission::UI_SLOTS | PluginPermission::STORAGE_KV;
+    runtime
+        .load_js_plugin(manifest("proof-attacker", false, perms), proof_source, "index.js")
+        .unwrap();
+    assert_eq!(
+        bridge
+            .kv
+            .lock()
+            .get(&("proof-attacker".to_owned(), "rejected".to_owned()))
+            .map(String::as_str),
+        Some("16:64")
+    );
+    assert!(bridge.context_menu_items.lock().is_empty());
+    assert!(bridge.decorator_places.lock().is_empty());
+
+    // Staging quotas: 16 decorators and 16 menu items allowed, 17th rejected,
+    // updates to existing IDs allowed at quota, removals free slots before commit.
+    let quota_source = r#"
+        const mkItem = (id, label = id) => JSON.stringify({
+            item_id: id, plugin_id: "", menus: ["user"], label, handler_id: 1,
+        });
+        globalThis.__sunrise_register({
+            start(ctx) {
+                const { gui, storage } = ctx.host;
+                for (let i = 1; i <= 16; i++) {
+                    gui.addDecorator(`pref-${i}-`, i);
+                    gui.addContextMenuItem(mkItem(`item-${i}`));
+                }
+                let decOverflow = false;
+                try { gui.addDecorator("pref-17-", 17); } catch (_) { decOverflow = true; }
+                let menuOverflow = false;
+                try { gui.addContextMenuItem(mkItem("item-17")); } catch (_) { menuOverflow = true; }
+
+                // Updating existing entries at quota must succeed.
+                gui.addDecorator("pref-1-updated-", 1);
+                gui.addContextMenuItem(mkItem("item-1", "updated-1"));
+
+                // Removing frees a quota slot before commit.
+                gui.removeDecorator(16);
+                gui.addDecorator("pref-17-", 17);
+                gui.removeContextMenuItem("item-16");
+                gui.addContextMenuItem(mkItem("item-17"));
+
+                // Oversized individual fields must be rejected.
+                let overPrefix = false;
+                try { gui.addDecorator("x".repeat(129), 1); } catch (_) { overPrefix = true; }
+                let overLabel = false;
+                try { gui.addContextMenuItem(mkItem("item-1", "x".repeat(513))); } catch (_) { overLabel = true; }
+
+                storage.set("ok", JSON.stringify({ decOverflow, menuOverflow, overPrefix, overLabel }));
+            },
+        });
+    "#;
+    runtime
+        .load_js_plugin(manifest("quota-plugin", false, perms), quota_source, "index.js")
+        .unwrap();
+    assert_eq!(
+        bridge
+            .kv
+            .lock()
+            .get(&("quota-plugin".to_owned(), "ok".to_owned()))
+            .map(String::as_str),
+        Some(r#"{"decOverflow":true,"menuOverflow":true,"overPrefix":true,"overLabel":true}"#)
+    );
+    assert_eq!(bridge.context_menu_items.lock().len(), 16);
+    assert_eq!(bridge.decorator_places.lock().len(), 16);
+
+    let filter_source = r#"
+        globalThis.__sunrise_register({
+            start(ctx) {
+                ctx.host.gui.addContextMenuItem(
+                    JSON.stringify({ item_id: "dyn", plugin_id: "", menus: ["user"], label: "ok", handler_id: 1 }),
+                    () => ({ label: "\u540d".repeat(200), icon: "C".repeat(5000) }),
+                );
+            },
+        });
+    "#;
+    runtime
+        .load_js_plugin(
+            manifest("filter-limits", false, PluginPermission::UI_SLOTS),
+            filter_source,
+            "index.js",
+        )
+        .unwrap();
+    let items = bridge.context_menu_items.lock().clone();
+    let item = items.into_iter().find(|it| it.plugin_id == "filter-limits").unwrap();
+    let shown = runtime.fit_menu_item(item, MenuTarget::new(MenuType::User)).unwrap().unwrap();
+    assert_eq!(shown.label.chars().count(), 200);
+}
+
+#[test]
 fn a_click_in_a_menu_is_a_real_click() {
     let (runtime, bridge) =
         load_account_plugin(&["account:actions", "storage:kv", "ui:slots", "gateway:listen"]);

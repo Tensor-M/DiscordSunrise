@@ -521,6 +521,7 @@ impl sunrise::plugin::host::Host for WasmPluginState {
             has_filter: item.has_filter,
             handler_id: item.handler_id,
         };
+        spec.validate()?;
         self.bridge
             .add_context_menu_item(spec)
             .map_err(|e| e.to_string())

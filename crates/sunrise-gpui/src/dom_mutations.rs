@@ -1682,12 +1682,14 @@ mod tests {
         assert!(may_have_div_additions("channel-header-bar", Some(&engine), &decorations));
         assert!(!may_have_div_additions("unrelated-sidebar-item", Some(&engine), &decorations));
 
-        decorations.add(DecoratorSpec {
-            plugin_id: "test".to_owned(),
-            handler_id: 1,
-            prefix: "message-username-".to_owned(),
-            place: DecorationPlace::End,
-        });
+        decorations
+            .add(DecoratorSpec {
+                plugin_id: "test".to_owned(),
+                handler_id: 1,
+                prefix: "message-username-".to_owned(),
+                place: DecorationPlace::End,
+            })
+            .unwrap();
         assert!(may_have_div_additions(
             "message-username-123456789012345",
             Some(&engine),

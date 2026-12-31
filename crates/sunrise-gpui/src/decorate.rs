@@ -9,8 +9,8 @@ use parking_lot::Mutex;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use sunrise_abi::{
-    Decoration, DecorationPlace, DecoratorSpec, HandlerId, NodeId, Snowflake, UiEvent, UiNode,
-    VisualStylePatch, WidgetType,
+    Decoration, DecorationPlace, DecoratorSpec, HandlerId, MAX_DECORATORS_PER_PLUGIN, NodeId,
+    Snowflake, UiEvent, UiNode, VisualStylePatch, WidgetType,
 };
 
 use crate::animations::MotionPass;
@@ -266,14 +266,51 @@ impl Decorations {
         decorators.collect()
     }
 
-    pub fn add(&self, decorator: DecoratorSpec) {
-        self.filter.add(&decorator.prefix, false);
-        self.is_active.store(true, Ordering::Release);
-        if decorator.prefix == DOT_PREFIX {
-            self.wants_dots.store(true, Ordering::Release);
+    pub fn add(&self, decorator: DecoratorSpec) -> Result<(), String> {
+        decorator.validate()?;
+        {
+            let state = self.state.lock();
+            let mut changes = self.changes.lock();
+            let mut active: FxHashSet<HandlerId> = state
+                .decorators
+                .iter()
+                .filter(|d| d.spec.plugin_id == decorator.plugin_id)
+                .map(|d| d.spec.handler_id)
+                .collect();
+            for change in changes.iter() {
+                match change {
+                    Change::Add(spec) if spec.plugin_id == decorator.plugin_id => {
+                        active.insert(spec.handler_id);
+                    }
+                    Change::Remove {
+                        plugin_id,
+                        handler_id,
+                    } if plugin_id == &decorator.plugin_id => {
+                        active.remove(handler_id);
+                    }
+                    Change::RemovePlugin(plugin_id) if plugin_id == &decorator.plugin_id => {
+                        active.clear();
+                    }
+                    _ => {}
+                }
+            }
+            if !active.contains(&decorator.handler_id) && active.len() >= MAX_DECORATORS_PER_PLUGIN
+            {
+                return Err(format!(
+                    "a plugin can have {MAX_DECORATORS_PER_PLUGIN} decorators"
+                ));
+            }
+            self.filter.add(&decorator.prefix, false);
+            self.is_active.store(true, Ordering::Release);
+            if decorator.prefix == DOT_PREFIX {
+                self.wants_dots.store(true, Ordering::Release);
+            }
+            changes.push(Change::Add(decorator));
+            self.has_changes.store(true, Ordering::Release);
         }
-        self.change(Change::Add(decorator));
+        self.post_flush();
         invalidate_phoenix_window();
+        Ok(())
     }
 
     pub fn set_drawn(&self, plugin_id: &str, handler_id: HandlerId, drawn: Vec<Decoration>) {
@@ -598,6 +635,14 @@ impl State {
         match change {
             Change::Add(spec) => {
                 self.remove_where(|decorator| decorator.is(&spec.plugin_id, spec.handler_id));
+                let own = self
+                    .decorators
+                    .iter()
+                    .filter(|decorator| decorator.spec.plugin_id == spec.plugin_id)
+                    .count();
+                if own >= MAX_DECORATORS_PER_PLUGIN {
+                    return;
+                }
                 let place = match &spec.place {
                     DecorationPlace::End => Place::End,
                     DecorationPlace::Name => Place::AfterName,
@@ -846,12 +891,14 @@ mod tests {
     #[test]
     fn non_matching_plan_div_skips_state_lock_and_leaves_has_changes_true() {
         let decorations = Decorations::default();
-        decorations.add(DecoratorSpec {
-            plugin_id: "test".to_owned(),
-            handler_id: 1,
-            prefix: "message-username-".to_owned(),
-            place: DecorationPlace::End,
-        });
+        decorations
+            .add(DecoratorSpec {
+                plugin_id: "test".to_owned(),
+                handler_id: 1,
+                prefix: "message-username-".to_owned(),
+                place: DecorationPlace::End,
+            })
+            .unwrap();
 
         let non_matching = "unrelated-sidebar-item";
         assert!(
@@ -894,12 +941,14 @@ mod tests {
     #[test]
     fn short_prefix_decorator_falls_back_safely_in_plan_div() {
         let decorations = Decorations::default();
-        decorations.add(DecoratorSpec {
-            plugin_id: "test".to_owned(),
-            handler_id: 2,
-            prefix: "dm-".to_owned(),
-            place: DecorationPlace::End,
-        });
+        decorations
+            .add(DecoratorSpec {
+                plugin_id: "test".to_owned(),
+                handler_id: 2,
+                prefix: "dm-".to_owned(),
+                place: DecorationPlace::End,
+            })
+            .unwrap();
 
         assert!(decorations.filter().may_have(b"dm-123456789012345"));
         assert!(decorations.filter().may_have(b"unrelated-sidebar-item"));
@@ -927,5 +976,56 @@ mod tests {
                 .plan_div("unrelated-sidebar-item", 0x3002, std::ptr::null_mut())
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn add_enforces_validation_and_per_plugin_quota() {
+        let decorations = Decorations::default();
+        let make = |plugin_id: &str, handler_id: HandlerId, prefix: &str| DecoratorSpec {
+            plugin_id: plugin_id.to_owned(),
+            handler_id,
+            prefix: prefix.to_owned(),
+            place: DecorationPlace::End,
+        };
+
+        // Oversized prefix is rejected.
+        let huge = "a".repeat(sunrise_abi::MAX_DECORATOR_STRING_LEN + 1);
+        assert!(decorations.add(make("p1", 1, &huge)).is_err());
+
+        // Adding up to MAX_DECORATORS_PER_PLUGIN succeeds even before flush.
+        for id in 1..=MAX_DECORATORS_PER_PLUGIN as HandlerId {
+            decorations.add(make("p1", id, "msg-")).unwrap();
+        }
+        // Adding a 17th distinct handler_id is rejected before flush.
+        assert!(
+            decorations
+                .add(make("p1", (MAX_DECORATORS_PER_PLUGIN + 1) as HandlerId, "msg-"))
+                .is_err()
+        );
+        // Updating an existing handler_id at quota succeeds.
+        decorations.add(make("p1", 1, "msg-updated-")).unwrap();
+        // Another plugin has its own independent quota.
+        decorations.add(make("p2", 1, "msg-")).unwrap();
+
+        // Removing a decorator frees a quota slot (even before flush).
+        decorations.remove("p1", 1);
+        decorations
+            .add(make("p1", (MAX_DECORATORS_PER_PLUGIN + 1) as HandlerId, "msg-"))
+            .unwrap();
+        assert!(
+            decorations
+                .add(make("p1", (MAX_DECORATORS_PER_PLUGIN + 2) as HandlerId, "msg-"))
+                .is_err()
+        );
+
+        // Flush and verify quota is still enforced against state.decorators.
+        decorations.flush();
+        assert!(
+            decorations
+                .add(make("p1", (MAX_DECORATORS_PER_PLUGIN + 2) as HandlerId, "msg-"))
+                .is_err()
+        );
+        // Updating an existing flushed decorator at quota succeeds.
+        decorations.add(make("p1", 2, "msg-updated-2-")).unwrap();
     }
 }

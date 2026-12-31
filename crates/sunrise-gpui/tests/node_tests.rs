@@ -412,12 +412,14 @@ fn decorate(prefix: &str) {
 }
 
 fn decorate_at(prefix: &str, place: DecorationPlace) {
-    global_decorations().add(DecoratorSpec {
-        plugin_id: PLUGIN.to_owned(),
-        handler_id: 7,
-        prefix: prefix.to_owned(),
-        place,
-    });
+    global_decorations()
+        .add(DecoratorSpec {
+            plugin_id: PLUGIN.to_owned(),
+            handler_id: 7,
+            prefix: prefix.to_owned(),
+            place,
+        })
+        .unwrap();
 }
 
 fn answer(id: Snowflake, text: Option<&str>) {
