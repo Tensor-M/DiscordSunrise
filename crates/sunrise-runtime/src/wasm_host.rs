@@ -276,7 +276,12 @@ impl sunrise::plugin::host::Host for WasmPluginState {
         if !self.broker.has(PluginPermission::STORE_READ) {
             return "[]".to_owned();
         }
-        serde_json::to_string(&self.bridge.get_message_edits(id)).unwrap_or_else(|_| "[]".to_owned())
+        serde_json::to_string(
+            &self
+                .bridge
+                .get_message_edits_for_plugin(&self.plugin_id, id),
+        )
+        .unwrap_or_else(|_| "[]".to_owned())
     }
 
     fn set_meta(&mut self, scope: String, key: String, value_json: String) -> Result<(), String> {

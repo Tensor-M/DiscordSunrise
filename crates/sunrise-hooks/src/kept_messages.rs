@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -20,6 +20,8 @@ use crate::loaded_messages::read_message;
 
 const MAX_KEPT_MESSAGES: usize = 1_000;
 const MAX_KEPT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_TOTAL_KEPT_MESSAGES: usize = MAX_KEPT_MESSAGES * 4;
+const MAX_TOTAL_KEPT_BYTES: usize = MAX_KEPT_BYTES * 4;
 const MAX_WINDOW: usize = 1 << 16;
 const MAX_KNOWN_TIMELINES: usize = 64;
 const ALARM_MS: u64 = 250;
@@ -148,9 +150,15 @@ impl Drop for MessageArc {
 }
 
 struct Kept {
-    owner: String,
+    owners: BTreeSet<String>,
     json: Arc<str>,
     message: Option<MessageArc>,
+}
+
+#[derive(Default)]
+struct OwnerQuota {
+    order: VecDeque<(Snowflake, Snowflake)>,
+    bytes: usize,
 }
 
 #[derive(Default)]
@@ -158,35 +166,150 @@ struct KeptMessages {
     channels: FxHashMap<Snowflake, BTreeMap<Snowflake, Kept>>,
     order: VecDeque<(Snowflake, Snowflake)>,
     bytes: usize,
+    owners: FxHashMap<String, OwnerQuota>,
 }
 
 impl KeptMessages {
-    fn insert(&mut self, channel_id: Snowflake, id: Snowflake, kept: Kept) {
-        self.remove(channel_id, id);
-        self.bytes += kept.json.len();
-        self.channels
-            .entry(channel_id)
-            .or_default()
-            .insert(id, kept);
+    fn insert(&mut self, channel_id: Snowflake, id: Snowflake, owner: &str, json: Arc<str>) -> bool {
+        let existing_channel = self
+            .channels
+            .get(&channel_id)
+            .and_then(|messages| messages.contains_key(&id).then_some(channel_id))
+            .or_else(|| {
+                self.order
+                    .iter()
+                    .find(|(_, kept_id)| *kept_id == id)
+                    .map(|&(existing_ch, _)| existing_ch)
+            });
+
+        if let Some(existing_ch) = existing_channel {
+            let entry_len = {
+                let Some(kept) = self
+                    .channels
+                    .get_mut(&existing_ch)
+                    .and_then(|messages| messages.get_mut(&id))
+                else {
+                    return false;
+                };
+                if !kept.owners.insert(owner.to_owned()) {
+                    return false;
+                }
+                kept.json.len()
+            };
+            let quota = self.owners.entry(owner.to_owned()).or_default();
+            quota.order.push_back((existing_ch, id));
+            quota.bytes += entry_len;
+            self.enforce_owner_quota(owner);
+            return false;
+        }
+
+        let entry_len = json.len();
+        self.bytes += entry_len;
+        let mut owners = BTreeSet::new();
+        owners.insert(owner.to_owned());
+        self.channels.entry(channel_id).or_default().insert(
+            id,
+            Kept {
+                owners,
+                json,
+                message: None,
+            },
+        );
         self.order.push_back((channel_id, id));
-        while self.order.len() > MAX_KEPT_MESSAGES || self.bytes > MAX_KEPT_BYTES {
-            let Some(&(channel_id, id)) = self.order.front() else {
+        let quota = self.owners.entry(owner.to_owned()).or_default();
+        quota.order.push_back((channel_id, id));
+        quota.bytes += entry_len;
+        self.enforce_owner_quota(owner);
+        self.enforce_global_quota();
+        self.find(id).is_some()
+    }
+
+    fn enforce_owner_quota(&mut self, owner: &str) {
+        loop {
+            let evict = self.owners.get(owner).and_then(|quota| {
+                if quota.order.len() > MAX_KEPT_MESSAGES || quota.bytes > MAX_KEPT_BYTES {
+                    quota.order.front().copied()
+                } else {
+                    None
+                }
+            });
+            let Some((channel_id, id)) = evict else {
                 break;
             };
-            self.remove(channel_id, id);
+            self.remove_owner(owner, channel_id, id);
         }
     }
 
-    fn remove(&mut self, channel_id: Snowflake, id: Snowflake) {
-        let Some(messages) = self.channels.get_mut(&channel_id) else {
-            return;
-        };
-        if let Some(kept) = messages.remove(&id) {
-            self.bytes -= kept.json.len();
-            self.order.retain(|at| *at != (channel_id, id));
+    fn enforce_global_quota(&mut self) {
+        while self.order.len() > MAX_TOTAL_KEPT_MESSAGES || self.bytes > MAX_TOTAL_KEPT_BYTES {
+            let over_bytes = self.bytes > MAX_TOTAL_KEPT_BYTES;
+            let victim = self
+                .owners
+                .iter()
+                .filter(|(_, quota)| !quota.order.is_empty())
+                .max_by_key(|(owner, quota)| {
+                    if over_bytes {
+                        (quota.bytes, quota.order.len(), owner.as_str())
+                    } else {
+                        (quota.order.len(), quota.bytes, owner.as_str())
+                    }
+                })
+                .and_then(|(owner, quota)| {
+                    quota
+                        .order
+                        .front()
+                        .copied()
+                        .map(|(ch, id)| (owner.clone(), ch, id))
+                });
+            let Some((owner, channel_id, id)) = victim else {
+                break;
+            };
+            self.remove_owner(&owner, channel_id, id);
         }
-        if messages.is_empty() {
-            self.channels.remove(&channel_id);
+    }
+
+    fn remove_owner(&mut self, owner: &str, channel_id: Snowflake, id: Snowflake) -> bool {
+        let Some(messages) = self.channels.get_mut(&channel_id) else {
+            return false;
+        };
+        let Some(kept) = messages.get_mut(&id) else {
+            return false;
+        };
+        if !kept.owners.remove(owner) {
+            return false;
+        }
+        let entry_len = kept.json.len();
+        let should_remove_entry = kept.owners.is_empty();
+        if let Some(quota) = self.owners.get_mut(owner) {
+            quota.order.retain(|at| *at != (channel_id, id));
+            quota.bytes = quota.bytes.saturating_sub(entry_len);
+            if quota.order.is_empty() {
+                self.owners.remove(owner);
+            }
+        }
+        if should_remove_entry {
+            if let Some(removed) = messages.remove(&id) {
+                self.bytes -= removed.json.len();
+                self.order.retain(|at| *at != (channel_id, id));
+            }
+            if messages.is_empty() {
+                self.channels.remove(&channel_id);
+            }
+            return true;
+        }
+        false
+    }
+
+    #[cfg(test)]
+    fn remove(&mut self, channel_id: Snowflake, id: Snowflake) {
+        let owners: Vec<String> = self
+            .channels
+            .get(&channel_id)
+            .and_then(|messages| messages.get(&id))
+            .map(|kept| kept.owners.iter().cloned().collect())
+            .unwrap_or_default();
+        for owner in owners {
+            self.remove_owner(&owner, channel_id, id);
         }
     }
 
@@ -196,17 +319,25 @@ impl KeptMessages {
     }
 
     fn forget(&mut self, owner: &str, id: Option<Snowflake>) -> Vec<Snowflake> {
-        let forgotten: Vec<(Snowflake, Snowflake)> = self
-            .order
-            .iter()
-            .filter(|(_, kept)| id.is_none_or(|id| id == *kept))
-            .filter(|(_, kept)| self.find(*kept).is_some_and(|kept| kept.owner == owner))
-            .copied()
-            .collect();
-        for &(channel_id, id) in &forgotten {
-            self.remove(channel_id, id);
+        let owned: Vec<(Snowflake, Snowflake)> = self
+            .owners
+            .get(owner)
+            .map(|quota| {
+                quota
+                    .order
+                    .iter()
+                    .filter(|(_, kept)| id.is_none_or(|target| target == *kept))
+                    .copied()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut forgotten = Vec::new();
+        for (channel_id, msg_id) in owned {
+            if self.remove_owner(owner, channel_id, msg_id) {
+                forgotten.push(msg_id);
+            }
         }
-        forgotten.into_iter().map(|(_, id)| id).collect()
+        forgotten
     }
 }
 
@@ -258,15 +389,13 @@ pub fn can_keep_messages() -> bool {
 }
 
 pub fn keep_message(owner: &str, channel_id: Snowflake, id: Snowflake, json: Arc<str>) {
-    let kept = Kept {
-        owner: owner.to_owned(),
-        json,
-        message: None,
-    };
-    KEPT.lock()
+    if KEPT
+        .lock()
         .get_or_insert_default()
-        .insert(channel_id, id, kept);
-    CHANGES.fetch_add(1, Ordering::Release);
+        .insert(channel_id, id, owner, json)
+    {
+        CHANGES.fetch_add(1, Ordering::Release);
+    }
 }
 
 pub fn forget_kept_messages(owner: &str, id: Option<Snowflake>) -> Vec<Snowflake> {
@@ -963,25 +1092,21 @@ mod tests {
         assert_eq!(LIVE_MESSAGES.load(Ordering::SeqCst), 0);
     }
 
-    fn kept(owner: &str, len: usize) -> Kept {
-        Kept {
-            owner: owner.to_owned(),
-            json: "x".repeat(len).into(),
-            message: None,
-        }
+    fn json_of_len(len: usize) -> Arc<str> {
+        "x".repeat(len).into()
     }
 
     #[test]
     fn the_messages_that_were_deleted_first_are_let_go_first() {
         let mut messages = KeptMessages::default();
         for id in 0..=MAX_KEPT_MESSAGES as u64 {
-            messages.insert(id % 2, id, kept("logger", 1));
+            messages.insert(id % 2, id, "logger", json_of_len(1));
         }
         assert_eq!(messages.order.len(), MAX_KEPT_MESSAGES);
         assert!(messages.find(0).is_none());
         assert!(messages.find(1).is_some());
 
-        messages.insert(5, 5_000, kept("logger", MAX_KEPT_BYTES));
+        messages.insert(5, 5_000, "logger", json_of_len(MAX_KEPT_BYTES));
         assert_eq!(messages.order, [(5, 5_000)]);
         messages.remove(5, 5_000);
         assert_eq!((messages.bytes, messages.channels.len()), (0, 0));
@@ -991,11 +1116,58 @@ mod tests {
     fn a_plugin_only_forgets_its_own_messages() {
         let mut messages = KeptMessages::default();
         for (id, owner) in [(1, "logger"), (2, "other"), (3, "logger")] {
-            messages.insert(400, id, kept(owner, 1));
+            messages.insert(400, id, owner, json_of_len(1));
         }
         assert!(messages.forget("logger", Some(2)).is_empty());
         assert_eq!(messages.forget("logger", Some(1)), [1]);
         assert_eq!(messages.forget("logger", None), [3]);
         assert!(messages.find(2).is_some());
+    }
+
+    #[test]
+    fn multi_owner_kept_message_survives_until_last_owner_forgets() {
+        let mut messages = KeptMessages::default();
+        assert!(messages.insert(400, 10, "plugin-a", "original".into()));
+        assert!(!messages.insert(400, 10, "plugin-b", "tampered".into()));
+        // Re-inserting by the same owner is a no-op and does not double-count quota.
+        assert!(!messages.insert(400, 10, "plugin-b", "tampered-again".into()));
+
+        let kept = messages.find(10).expect("message should remain kept");
+        assert_eq!(kept.json.as_ref(), "original");
+        assert_eq!(kept.owners.len(), 2);
+        assert!(kept.owners.contains("plugin-a"));
+        assert!(kept.owners.contains("plugin-b"));
+
+        // Plugin B forgetting does not remove plugin A's kept entry or return its ID.
+        assert!(messages.forget("plugin-b", Some(10)).is_empty());
+        let kept = messages.find(10).expect("plugin A still owns the message");
+        assert_eq!(kept.owners.len(), 1);
+        assert!(kept.owners.contains("plugin-a"));
+
+        // Only when plugin A also forgets does the entry get removed and returned.
+        assert_eq!(messages.forget("plugin-a", Some(10)), [10]);
+        assert!(messages.find(10).is_none());
+        assert_eq!((messages.bytes, messages.channels.len(), messages.owners.len()), (0, 0, 0));
+    }
+
+    #[test]
+    fn one_plugin_cannot_evict_another_plugins_kept_messages() {
+        let mut messages = KeptMessages::default();
+        messages.insert(400, 1, "plugin-a", json_of_len(16));
+        messages.insert(400, 1, "plugin-b", json_of_len(16));
+
+        // Plugin B floods past MAX_KEPT_MESSAGES; plugin A's message 1 must stay kept.
+        for id in 10..=(10 + MAX_KEPT_MESSAGES as u64 + 5) {
+            messages.insert(401, id, "plugin-b", json_of_len(1));
+        }
+        let kept = messages.find(1).expect("plugin A's kept message must survive plugin B flood");
+        assert!(kept.owners.contains("plugin-a"));
+        assert!(!kept.owners.contains("plugin-b"));
+        assert_eq!(messages.owners["plugin-b"].order.len(), MAX_KEPT_MESSAGES);
+
+        // Plugin B inserts a MAX_KEPT_BYTES payload; plugin A's message 1 still survives.
+        messages.insert(402, 999_999, "plugin-b", json_of_len(MAX_KEPT_BYTES));
+        assert!(messages.find(1).is_some());
+        assert_eq!(messages.owners["plugin-b"].order, [(402, 999_999)]);
     }
 }

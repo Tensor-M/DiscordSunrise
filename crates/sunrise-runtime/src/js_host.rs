@@ -2335,7 +2335,7 @@ fn build_store_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Resul
                     .require(PluginPermission::STORE_READ, "store.getMessageEdits")
                     .map_err(|e| throw_js(&ctx, e))?;
                 let sf = parse_snowflake(&id).map_err(|e| throw_js(&ctx, e))?;
-                to_exact_json(&st.bridge.get_message_edits(sf))
+                to_exact_json(&st.bridge.get_message_edits_for_plugin(&st.plugin_id, sf))
                     .map_err(|e| throw_js(&ctx, e.into()))
             })
             .map_err(make_err)?,

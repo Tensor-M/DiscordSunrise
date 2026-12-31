@@ -208,6 +208,8 @@ impl SunriseBridgeConfig {
 pub struct SunriseHostBridge {
     shadow_store: Arc<ShadowStore>,
     loaded: loaded::LoadedMessageQueue,
+    cleared_edits: loaded::ClearedEditWatermarks,
+    deleting_messages: Mutex<HashMap<Snowflake, usize>>,
     told_deletes: removed::ToldDeletes,
     presence_watchers: presences::PresenceWatchers,
     expressions: expressions::ExpressionFiles,
@@ -264,6 +266,8 @@ impl SunriseHostBridge {
         Ok(Self {
             shadow_store,
             loaded: loaded::LoadedMessageQueue::default(),
+            cleared_edits: loaded::ClearedEditWatermarks::default(),
+            deleting_messages: Mutex::new(HashMap::new()),
             told_deletes: removed::ToldDeletes::default(),
             presence_watchers: presences::PresenceWatchers::default(),
             expressions: expressions::ExpressionFiles::new(config.http_runtime),
@@ -525,6 +529,8 @@ impl SunriseHostBridge {
         event: GatewayEventRef<'_>,
         deleted_message_id: Option<Snowflake>,
     ) -> GatewayInterceptOutcome {
+        let deleting_ids = collect_deleting_message_ids(event, deleted_message_id);
+        let _deleting_guard = self.begin_deleting_messages(&deleting_ids);
         let outcome = self.gateway_pipeline.process_inbound_ref(event);
         match &outcome {
             GatewayInterceptOutcome::Pass => {
@@ -547,8 +553,27 @@ impl SunriseHostBridge {
                 }
             }
         }
+        drop(_deleting_guard);
         self.tell_changed_presences();
         outcome
+    }
+
+    pub(super) fn is_deleting_message(&self, id: Snowflake) -> bool {
+        self.deleting_messages.lock().contains_key(&id)
+    }
+
+    fn begin_deleting_messages<'a>(&'a self, ids: &[Snowflake]) -> Option<DeletingMessagesGuard<'a>> {
+        if ids.is_empty() {
+            return None;
+        }
+        let mut deleting = self.deleting_messages.lock();
+        for &id in ids {
+            *deleting.entry(id).or_insert(0) += 1;
+        }
+        Some(DeletingMessagesGuard {
+            bridge: self,
+            ids: ids.to_vec(),
+        })
     }
 
     pub fn notices(&self) -> Vec<NoticeRequest> {
@@ -615,10 +640,70 @@ impl SunriseHostBridge {
     }
 }
 
+struct DeletingMessagesGuard<'a> {
+    bridge: &'a SunriseHostBridge,
+    ids: Vec<Snowflake>,
+}
+
+impl Drop for DeletingMessagesGuard<'_> {
+    fn drop(&mut self) {
+        let mut deleting = self.bridge.deleting_messages.lock();
+        for &id in &self.ids {
+            if let Some(count) = deleting.get_mut(&id) {
+                *count -= 1;
+                if *count == 0 {
+                    deleting.remove(&id);
+                }
+            }
+        }
+    }
+}
+
+fn collect_deleting_message_ids(
+    event: GatewayEventRef<'_>,
+    deleted_message_id: Option<Snowflake>,
+) -> Vec<Snowflake> {
+    if let Some(id) = deleted_message_id {
+        return vec![id];
+    }
+    if event.name.eq_ignore_ascii_case("MESSAGE_DELETE") {
+        return serde_json::from_str::<MessageDeleteId>(event.payload_json)
+            .ok()
+            .and_then(|deleted| deleted.id)
+            .into_iter()
+            .collect();
+    }
+    if event.name.eq_ignore_ascii_case("MESSAGE_DELETE_BULK") {
+        return serde_json::from_str::<MessageDeleteBulkIds>(event.payload_json)
+            .map(|bulk| bulk.ids.into_iter().flatten().collect())
+            .unwrap_or_default();
+    }
+    Vec::new()
+}
+
 #[derive(serde::Deserialize)]
 struct MessageDeleteId {
     #[serde(default, deserialize_with = "deserialize_optional_snowflake")]
     id: Option<Snowflake>,
+}
+
+#[derive(serde::Deserialize)]
+struct MessageDeleteBulkIds {
+    #[serde(default, deserialize_with = "deserialize_optional_snowflake_vec")]
+    ids: Vec<Option<Snowflake>>,
+}
+
+fn deserialize_optional_snowflake_vec<'de, D>(
+    deserializer: D,
+) -> Result<Vec<Option<Snowflake>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(serde::Deserialize)]
+    struct Item(#[serde(deserialize_with = "deserialize_optional_snowflake")] Option<Snowflake>);
+
+    let items = <Vec<Item> as serde::Deserialize>::deserialize(deserializer)?;
+    Ok(items.into_iter().map(|item| item.0).collect())
 }
 
 fn deserialize_optional_snowflake<'de, D>(deserializer: D) -> Result<Option<Snowflake>, D::Error>
@@ -834,6 +919,15 @@ impl ShadowStoreReader for SunriseHostBridge {
 
     fn get_message_edits(&self, message_id: Snowflake) -> Vec<MessageEdit> {
         self.shadow_store.get_message_edits(message_id)
+    }
+
+    fn get_message_edits_for_plugin(
+        &self,
+        plugin_id: &str,
+        message_id: Snowflake,
+    ) -> Vec<MessageEdit> {
+        self.cleared_edits
+            .filter_edits(plugin_id, message_id, self.shadow_store.get_message_edits(message_id))
     }
 
     fn current_user_id(&self) -> Option<Snowflake> {

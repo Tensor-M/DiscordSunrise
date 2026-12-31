@@ -205,6 +205,15 @@ pub trait ShadowStoreReader: Send + Sync {
 
     fn is_message_deleted(&self, message_id: Snowflake) -> bool;
     fn get_message_edits(&self, message_id: Snowflake) -> Vec<MessageEdit>;
+
+    fn get_message_edits_for_plugin(
+        &self,
+        _plugin_id: &str,
+        message_id: Snowflake,
+    ) -> Vec<MessageEdit> {
+        self.get_message_edits(message_id)
+    }
+
     fn current_user_id(&self) -> Option<Snowflake>;
 
     fn current_call(&self) -> Option<CurrentCall> {

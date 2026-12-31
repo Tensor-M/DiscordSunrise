@@ -171,7 +171,13 @@ fn message_logger_shows_what_a_message_said_before() {
     assert_eq!(run("/ml-clear")["data"]["notices"], json!(["Cleared 1 message."]));
     assert_eq!(run("/not-a-command")["ok"], json!(false));
     assert_eq!(drawn(), 0);
-    assert!(session.bridge().get_message_edits(id).is_empty());
+    assert!(
+        session
+            .bridge()
+            .get_message_edits_for_plugin("message-logger", id)
+            .is_empty()
+    );
+    assert_eq!(session.bridge().get_message_edits(id).len(), 1);
     send("MESSAGE_DELETE", json!({ "id": id.to_string(), "channel_id": "4001" }));
     assert_eq!(drawn(), 0, "nothing is drawn if Discord's part of it was not found");
     session.uninstall_marketplace_plugin("message-logger").expect("turn the plugin off");
