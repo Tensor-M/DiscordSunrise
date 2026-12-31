@@ -179,3 +179,216 @@ fn borrowed_core_dispatch_handles_pass_chained_mutate_drop_delete_dedup_and_logi
     assert!(session.bridge().is_message_deleted(102));
     assert_eq!(delete_calls.load(Ordering::SeqCst), 2);
 }
+
+#[test]
+fn gateway_dispatch_skips_loaded_drain_for_create_reactions_and_ack() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let session =
+        SunriseCoreSession::new(SunriseSessionConfig::headless(data_dir.path())).unwrap();
+
+    let channel_json =
+        json!({ "id": "400", "guild_id": "300", "type": 0, "name": "general" }).to_string();
+    session.process_gateway_event_ref(GatewayEventRef {
+        name: "CHANNEL_CREATE",
+        domain_id: 0,
+        payload_json: &channel_json,
+        seq: Some(1),
+        synthetic: false,
+    });
+
+    let queued_json = json!({
+        "id": "9001",
+        "channel_id": "400",
+        "author": { "id": "99", "username": "friend" },
+        "content": "queued history message",
+        "timestamp": "2026-12-20T12:00:00Z",
+        "edited_timestamp": null,
+        "type": 0
+    })
+    .to_string();
+    assert!(session.bridge().queue_loaded_message(&queued_json));
+
+    let live_create = json!({
+        "id": "9002",
+        "channel_id": "400",
+        "guild_id": "300",
+        "author": { "id": "99", "username": "friend" },
+        "content": "live message",
+        "timestamp": "2026-12-20T12:00:01Z",
+        "edited_timestamp": null,
+        "type": 0
+    })
+    .to_string();
+    let reaction_payload = json!({
+        "user_id": "99",
+        "channel_id": "400",
+        "message_id": "9002",
+        "guild_id": "300",
+        "emoji": { "id": null, "name": "🔥" }
+    })
+    .to_string();
+    let ack_payload = json!({
+        "channel_id": "400",
+        "message_id": "9002",
+        "mention_count": 0
+    })
+    .to_string();
+
+    for (seq, (name, payload)) in [
+        ("MESSAGE_CREATE", live_create.as_str()),
+        ("MESSAGE_REACTION_ADD", reaction_payload.as_str()),
+        ("MESSAGE_REACTION_REMOVE", reaction_payload.as_str()),
+        ("MESSAGE_ACK", ack_payload.as_str()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(
+            session.process_gateway_event_ref(GatewayEventRef {
+                name,
+                domain_id: 0,
+                payload_json: payload,
+                seq: Some((seq + 2) as u64),
+                synthetic: false,
+            }),
+            GatewayInterceptOutcome::Pass
+        );
+        // None of these events may drain queued loaded messages on the gateway thread.
+        assert!(
+            session.bridge().get_message(9001).is_none(),
+            "{name} must not drain queued loaded messages on the gateway thread"
+        );
+    }
+
+    // Live MESSAGE_CREATE was still ingested normally.
+    assert_eq!(
+        session
+            .bridge()
+            .get_message(9002)
+            .expect("live message must be ingested")
+            .content,
+        "live message"
+    );
+
+    // Explicit UI worker drain ingests the queued message with guild_id backfilled.
+    let drained = session.bridge().take_loaded_messages();
+    assert_eq!(drained.len(), 1);
+    let stored = session
+        .bridge()
+        .get_message(9001)
+        .expect("take_loaded_messages must ingest queued history");
+    assert_eq!(stored.content, "queued history message");
+    assert_eq!(stored.guild_id, Some(300));
+}
+
+#[test]
+fn gateway_dispatch_flushes_loaded_messages_before_delete_and_update_hooks() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let session =
+        SunriseCoreSession::new(SunriseSessionConfig::headless(data_dir.path())).unwrap();
+
+    let channel_json =
+        json!({ "id": "400", "guild_id": "300", "type": 0, "name": "general" }).to_string();
+    session.process_gateway_event_ref(GatewayEventRef {
+        name: "CHANNEL_CREATE",
+        domain_id: 0,
+        payload_json: &channel_json,
+        seq: Some(1),
+        synthetic: false,
+    });
+
+    let observed = Arc::new(Mutex::new(Vec::<(String, Option<String>)>::new()));
+    let observed_clone = Arc::clone(&observed);
+    let bridge = Arc::clone(session.bridge());
+    session.bridge().gateway_pipeline().register_inbound_ref_fn(
+        "inspect-before-mutation",
+        1,
+        EventPredicate::for_events(["MESSAGE_UPDATE", "MESSAGE_DELETE", "MESSAGE_DELETE_BULK"]),
+        move |ev| {
+            let val: serde_json::Value = serde_json::from_str(ev.payload_json).unwrap();
+            let id = val
+                .get("id")
+                .and_then(|v| v.as_str())
+                .or_else(|| val.get("ids").and_then(|v| v.get(0)).and_then(|v| v.as_str()))
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap();
+            let content = bridge.get_message(id).map(|m| m.content);
+            observed_clone
+                .lock()
+                .push((ev.name.to_owned(), content));
+            GatewayInterceptOutcome::Pass
+        },
+    );
+
+    let queue_msg = |id: &str, content: &str| {
+        let payload = json!({
+            "id": id,
+            "channel_id": "400",
+            "author": { "id": "99", "username": "friend" },
+            "content": content,
+            "timestamp": "2026-12-20T12:00:00Z",
+            "edited_timestamp": null,
+            "type": 0
+        })
+        .to_string();
+        session.bridge().queue_loaded_message(&payload);
+    };
+
+    // 1. MESSAGE_UPDATE must flush queued history before hooks run.
+    queue_msg("9101", "before edit");
+    let update_json = json!({
+        "id": "9101",
+        "channel_id": "400",
+        "content": "after edit",
+        "edited_timestamp": "2026-12-20T12:05:00Z"
+    })
+    .to_string();
+    session.process_gateway_event_ref(GatewayEventRef {
+        name: "MESSAGE_UPDATE",
+        domain_id: 0,
+        payload_json: &update_json,
+        seq: Some(2),
+        synthetic: false,
+    });
+    assert_eq!(
+        session.bridge().get_message(9101).unwrap().content,
+        "after edit"
+    );
+
+    // 2. MESSAGE_DELETE must flush queued history before hooks run.
+    queue_msg("9102", "before delete");
+    let delete_json = json!({ "id": "9102", "channel_id": "400", "guild_id": "300" }).to_string();
+    session.process_gateway_event_ref(GatewayEventRef {
+        name: "MESSAGE_DELETE",
+        domain_id: 0,
+        payload_json: &delete_json,
+        seq: Some(3),
+        synthetic: false,
+    });
+    assert!(session.bridge().is_message_deleted(9102));
+
+    // 3. MESSAGE_DELETE_BULK must flush queued history before hooks run.
+    queue_msg("9103", "before bulk delete");
+    let bulk_json =
+        json!({ "ids": ["9103"], "channel_id": "400", "guild_id": "300" }).to_string();
+    session.process_gateway_event_ref(GatewayEventRef {
+        name: "MESSAGE_DELETE_BULK",
+        domain_id: 0,
+        payload_json: &bulk_json,
+        seq: Some(4),
+        synthetic: false,
+    });
+    assert!(session.bridge().is_message_deleted(9103));
+
+    assert_eq!(
+        *observed.lock(),
+        vec![
+            ("MESSAGE_UPDATE".to_owned(), Some("before edit".to_owned())),
+            ("MESSAGE_DELETE".to_owned(), Some("before delete".to_owned())),
+            (
+                "MESSAGE_DELETE_BULK".to_owned(),
+                Some("before bulk delete".to_owned())
+            ),
+        ]
+    );
+}

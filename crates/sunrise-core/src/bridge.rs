@@ -482,7 +482,7 @@ impl SunriseHostBridge {
             self.read_login_event(event.name, event.payload_json);
             return GatewayInterceptOutcome::Pass;
         }
-        if event.name.starts_with("MESSAGE_") {
+        if matches!(event.name, "MESSAGE_UPDATE" | "MESSAGE_DELETE" | "MESSAGE_DELETE_BULK") {
             self.store_loaded_messages();
         }
         if event.name == "MESSAGE_DELETE" {
