@@ -12,7 +12,7 @@ const distDir = join(rootDir, "dist");
 const publishedDir = join(repoDir, "marketplace");
 const marketplaceDir = join(repoDir, "marketplace-all");
 
-async function importExternalizedBundle(filePath: string): Promise<{ default: { id: string } }> {
+async function importExternalizedBundle<T = { default: { id: string } }>(filePath: string): Promise<T> {
   const sdkUrl = pathToFileURL(join(distDir, "sdk.js")).href;
   const jsxUrl = pathToFileURL(join(rootDir, "sdk/jsx-runtime.ts")).href;
   const code = readFileSync(filePath, "utf8")
@@ -70,6 +70,16 @@ describe("themes and dist bundle", () => {
       expect(code).not.toContain("__sunrise_host");
       expect((await importExternalizedBundle(entryPath)).default.id).toBe(entry.id);
     }
+
+    const compatPath = join(distDir, "vencord-compat.js");
+    const compatCode = readFileSync(compatPath, "utf8");
+    expect(compatCode.length).toBeGreaterThan(200);
+    expect(compatCode).toMatch(/from\s*["']@sunrise\/sdk["']/);
+    expect(compatCode).not.toContain("__sunrise_host");
+    const compatModule = await importExternalizedBundle<Record<string, unknown>>(compatPath);
+    const compatSource = await import("../vencord-compat/index.ts");
+    expect(Object.keys(compatModule).sort()).toEqual(Object.keys(compatSource).sort());
+    expect(typeof compatModule.definePlugin).toBe("function");
 
     const cargoToml = readFileSync(join(repoDir, "Cargo.toml"), "utf8");
     const runtimeVersion = cargoToml.match(/^version = "(.+)"/m)?.[1];
