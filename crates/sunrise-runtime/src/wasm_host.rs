@@ -33,7 +33,6 @@ use crate::ipc_rpc::{ActivityPayload, IpcRpcClient};
 use crate::js_host::ExternalFetchHandler;
 use crate::permissions::{PermissionBroker, enforce_caller_scope};
 use crate::slot_evaluator::SlotEvaluator;
-use crate::template_eval::parse_expr_value_json;
 use crate::wasm_info::WasmPluginInfo;
 
 wasmtime::component::bindgen!({
@@ -300,12 +299,13 @@ impl sunrise::plugin::host::Host for WasmPluginState {
     ) -> Result<(), String> {
         let eff_scope = enforce_caller_scope(&self.plugin_id, Some(&scope))
             .map_err(|e| e.to_string())?;
+        self.slots
+            .meta_store()
+            .set_meta_json(eff_scope, target_id, &key, &value_json)
+            .map_err(|e| e.to_string())?;
         self.bridge
             .set_meta(eff_scope, target_id, &key, &value_json)
             .map_err(|e| e.to_string())?;
-        self.slots
-            .meta_store()
-            .set_meta_value(eff_scope, target_id, &key, parse_expr_value_json(&value_json));
         Ok(())
     }
 
@@ -1544,6 +1544,7 @@ impl WasmHost {
         self.slots.unmount_plugin(plugin_id);
         let _ = self.bridge.unmount_plugin_slots(plugin_id);
         self.gui_mutation_quotas.lock().clear_active(plugin_id);
+        let _ = self.bridge.clear_meta_scope(plugin_id);
         let _ = self.bridge.clear_plugin_gui_mutations(plugin_id);
         self.svg_quotas.lock().clear_active_paths(plugin_id);
         let _ = self.bridge.unregister_plugin_svg_assets(plugin_id);
@@ -2158,6 +2159,10 @@ mod tests {
                 .map(|((_, _, k), v)| (k.clone(), v.clone()))
                 .collect()
         }
+        fn clear_meta_scope(&self, scope: &str) -> Result<(), BridgeError> {
+            self.meta.lock().retain(|(s, _, _), _| s != scope);
+            Ok(())
+        }
     }
 
     impl SlotCommitSink for RecordingBridge {
@@ -2348,7 +2353,8 @@ mod tests {
             .unwrap();
         slots
             .meta_store()
-            .set_meta_json("plugin-b", 12345, "canary", r#""victim-12345""#);
+            .set_meta_json("plugin-b", 12345, "canary", r#""victim-12345""#)
+            .unwrap();
 
         let mut state = make_wasm_state("plugin-a", &[], bridge.clone(), slots.clone());
 
@@ -2916,5 +2922,92 @@ mod tests {
                 sunrise::plugin::types::EndpointRuleAction::PassRequest,
             ))
             .expect("freed slot should allow new rule");
+    }
+
+    #[test]
+    fn wasm_zero_permission_meta_quotas_and_unload_reclaim() {
+        let bridge = Arc::new(RecordingBridge::default());
+        let slots = Arc::new(SlotEvaluator::new(Arc::new(FastMetaStore::new())));
+        let host = WasmHost::new(
+            WasmHostConfig::default(),
+            bridge.clone(),
+            slots.clone(),
+            Arc::new(CommandRegistry::new()),
+            Arc::new(IpcRpcClient::auto()),
+            None,
+        );
+
+        // Seed victim metadata in both bridge and FastMetaStore.
+        bridge
+            .set_meta("plugin-b", 1, "victim", r#""intact""#)
+            .unwrap();
+        slots
+            .meta_store()
+            .set_meta_json("plugin-b", 1, "victim", r#""intact""#)
+            .unwrap();
+
+        let mut state = make_wasm_state("plugin-a", &[], bridge.clone(), slots.clone());
+
+        // Oversized key and oversized value are rejected without mutating bridge or FastMetaStore.
+        let long_key = "k".repeat(sunrise_abi::MAX_META_KEY_BYTES + 1);
+        let err = state
+            .set_meta(String::new(), long_key, "1".into())
+            .expect_err("oversized key must fail");
+        assert!(err.contains("quota exceeded"), "unexpected error: {err}");
+
+        let long_val = format!("\"{}\"", "a".repeat(sunrise_abi::MAX_META_VALUE_BYTES));
+        let err = state
+            .set_target_meta(String::new(), 1, "k".into(), long_val)
+            .expect_err("oversized value must fail");
+        assert!(err.contains("quota exceeded"), "unexpected error: {err}");
+        assert_eq!(
+            bridge.meta.lock().keys().filter(|(s, _, _)| s == "plugin-a").count(),
+            0
+        );
+
+        // Unbounded 4 KiB writes hit byte quota cleanly.
+        let blob = format!("\"{}\"", "a".repeat(4096));
+        let mut accepted = 0usize;
+        let mut hit_quota = false;
+        for i in 0..500u64 {
+            match state.set_target_meta(String::new(), i + 1, "blob".into(), blob.clone()) {
+                Ok(()) => accepted += 1,
+                Err(e) if e.contains("quota exceeded") => {
+                    hit_quota = true;
+                    break;
+                }
+                Err(other) => panic!("unexpected error: {other}"),
+            }
+        }
+        assert!(hit_quota, "expected byte quota error");
+        assert!(accepted > 0);
+        assert_eq!(
+            bridge.meta.lock().keys().filter(|(s, _, _)| s == "plugin-a").count(),
+            accepted
+        );
+        assert_eq!(slots.meta_store().scope_entry_count("plugin-a"), accepted);
+
+        // Overwriting an existing key succeeds and does not double-count entries.
+        state
+            .set_target_meta(String::new(), 1, "blob".into(), r#""small""#.into())
+            .expect("overwrite existing key must succeed");
+        assert_eq!(slots.meta_store().scope_entry_count("plugin-a"), accepted);
+
+        // Unloading plugin reclaims both HostBridge and FastMetaStore entries + interned keys.
+        host.remove_registrations("plugin-a", Vec::new());
+        assert_eq!(
+            bridge.meta.lock().keys().filter(|(s, _, _)| s == "plugin-a").count(),
+            0
+        );
+        assert_eq!(slots.meta_store().scope_entry_count("plugin-a"), 0);
+        assert_eq!(slots.meta_store().scope_byte_count("plugin-a"), 0);
+        assert_eq!(slots.meta_store().scope_interned_key_count("plugin-a"), 0);
+
+        // Victim metadata remains untouched.
+        assert_eq!(
+            bridge.get_meta("plugin-b", 1, "victim").as_deref(),
+            Some(r#""intact""#)
+        );
+        assert_eq!(slots.meta_store().scope_entry_count("plugin-b"), 1);
     }
 }

@@ -1,9 +1,11 @@
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::fmt::Write as _;
 use std::sync::Arc;
 use parking_lot::RwLock;
 use sunrise_abi::{
-    ColorValue, ExprValue, ShadowStoreReader, Snowflake, StyleProps, TemplateDef, TemplateExpr,
+    BridgeError, ColorValue, ExprValue, MAX_META_BYTES_PER_PLUGIN, MAX_META_ENTRIES_PER_PLUGIN,
+    MAX_META_KEY_BYTES, MAX_META_KEYS_PER_PLUGIN, MAX_META_VALUE_BYTES, ShadowStoreReader,
+    Snowflake, StyleProps, TemplateDef, TemplateExpr,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -183,7 +185,9 @@ pub enum CompiledExpr {
 #[derive(Debug, Clone)]
 pub struct KeyInterner {
     map: FxHashMap<Arc<str>, u32>,
-    keys: Vec<Arc<str>>,
+    keys: Vec<Option<Arc<str>>>,
+    free_ids: Vec<u32>,
+    pinned: FxHashSet<u32>,
 }
 
 impl Default for KeyInterner {
@@ -197,7 +201,17 @@ impl KeyInterner {
         Self {
             map: FxHashMap::default(),
             keys: Vec::new(),
+            free_ids: Vec::new(),
+            pinned: FxHashSet::default(),
         }
+    }
+
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
     }
 
     pub fn intern(&mut self, key: &str) -> u32 {
@@ -205,9 +219,21 @@ impl KeyInterner {
             return id;
         }
         let arc: Arc<str> = Arc::from(key);
-        let id = self.keys.len() as u32;
-        self.keys.push(arc.clone());
+        let id = if let Some(reused) = self.free_ids.pop() {
+            self.keys[reused as usize] = Some(arc.clone());
+            reused
+        } else {
+            let id = self.keys.len() as u32;
+            self.keys.push(Some(arc.clone()));
+            id
+        };
         self.map.insert(arc, id);
+        id
+    }
+
+    pub fn intern_pinned(&mut self, key: &str) -> u32 {
+        let id = self.intern(key);
+        self.pinned.insert(id);
         id
     }
 
@@ -218,7 +244,34 @@ impl KeyInterner {
 
     #[inline]
     pub fn resolve(&self, id: u32) -> Option<&str> {
-        self.keys.get(id as usize).map(AsRef::as_ref)
+        self.keys.get(id as usize).and_then(Option::as_deref)
+    }
+
+    /// Reclaims all non-pinned interned keys while preserving stable IDs for pinned keys.
+    pub fn clear_unpinned(&mut self) {
+        if self.pinned.is_empty() {
+            self.clear();
+            return;
+        }
+        self.map.retain(|_, id| self.pinned.contains(id));
+        for (idx, slot) in self.keys.iter_mut().enumerate() {
+            let id = idx as u32;
+            if !self.pinned.contains(&id) && slot.is_some() {
+                *slot = None;
+                self.free_ids.push(id);
+            }
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.map.clear();
+        self.map.shrink_to_fit();
+        self.keys.clear();
+        self.keys.shrink_to_fit();
+        self.free_ids.clear();
+        self.free_ids.shrink_to_fit();
+        self.pinned.clear();
+        self.pinned.shrink_to_fit();
     }
 }
 
@@ -284,6 +337,82 @@ impl CompiledExpr {
             },
             TemplateExpr::Concat(items) => Self::Concat(
                 items.iter().map(|i| Self::compile(i, interner)).collect(),
+            ),
+        }
+    }
+
+    pub fn compile_scoped(
+        expr: &TemplateExpr,
+        meta_interner: &mut KeyInterner,
+        setting_interner: &mut KeyInterner,
+    ) -> Self {
+        match expr {
+            TemplateExpr::Const(v) => Self::Const(v.clone()),
+            TemplateExpr::Meta(k) => Self::Meta(meta_interner.intern_pinned(k)),
+            TemplateExpr::Setting(k) => Self::Setting(setting_interner.intern(k)),
+            TemplateExpr::StoreField(f) => match StoreFieldId::parse(f) {
+                Some(id) => Self::Store(id),
+                None => Self::StoreRaw(Arc::from(f.as_str())),
+            },
+            TemplateExpr::Eq(a, b) => Self::Eq(
+                Box::new(Self::compile_scoped(a, meta_interner, setting_interner)),
+                Box::new(Self::compile_scoped(b, meta_interner, setting_interner)),
+            ),
+            TemplateExpr::Gt(a, b) => Self::Gt(
+                Box::new(Self::compile_scoped(a, meta_interner, setting_interner)),
+                Box::new(Self::compile_scoped(b, meta_interner, setting_interner)),
+            ),
+            TemplateExpr::Gte(a, b) => Self::Gte(
+                Box::new(Self::compile_scoped(a, meta_interner, setting_interner)),
+                Box::new(Self::compile_scoped(b, meta_interner, setting_interner)),
+            ),
+            TemplateExpr::Lt(a, b) => Self::Lt(
+                Box::new(Self::compile_scoped(a, meta_interner, setting_interner)),
+                Box::new(Self::compile_scoped(b, meta_interner, setting_interner)),
+            ),
+            TemplateExpr::And(a, b) => Self::And(
+                Box::new(Self::compile_scoped(a, meta_interner, setting_interner)),
+                Box::new(Self::compile_scoped(b, meta_interner, setting_interner)),
+            ),
+            TemplateExpr::Or(a, b) => Self::Or(
+                Box::new(Self::compile_scoped(a, meta_interner, setting_interner)),
+                Box::new(Self::compile_scoped(b, meta_interner, setting_interner)),
+            ),
+            TemplateExpr::Not(a) => Self::Not(Box::new(Self::compile_scoped(
+                a,
+                meta_interner,
+                setting_interner,
+            ))),
+            TemplateExpr::Add(a, b) => Self::Add(
+                Box::new(Self::compile_scoped(a, meta_interner, setting_interner)),
+                Box::new(Self::compile_scoped(b, meta_interner, setting_interner)),
+            ),
+            TemplateExpr::Sub(a, b) => Self::Sub(
+                Box::new(Self::compile_scoped(a, meta_interner, setting_interner)),
+                Box::new(Self::compile_scoped(b, meta_interner, setting_interner)),
+            ),
+            TemplateExpr::Mul(a, b) => Self::Mul(
+                Box::new(Self::compile_scoped(a, meta_interner, setting_interner)),
+                Box::new(Self::compile_scoped(b, meta_interner, setting_interner)),
+            ),
+            TemplateExpr::Div(a, b) => Self::Div(
+                Box::new(Self::compile_scoped(a, meta_interner, setting_interner)),
+                Box::new(Self::compile_scoped(b, meta_interner, setting_interner)),
+            ),
+            TemplateExpr::FormatDecimal {
+                value,
+                precision,
+                suffix,
+            } => Self::FormatDecimal {
+                value: Box::new(Self::compile_scoped(value, meta_interner, setting_interner)),
+                precision: (*precision).min(12),
+                suffix: Arc::from(suffix.as_str()),
+            },
+            TemplateExpr::Concat(items) => Self::Concat(
+                items
+                    .iter()
+                    .map(|i| Self::compile_scoped(i, meta_interner, setting_interner))
+                    .collect(),
             ),
         }
     }
@@ -534,6 +663,40 @@ impl CompiledTemplate {
         }
     }
 
+    pub fn compile_with_store_access_scoped(
+        def: &TemplateDef,
+        plugin_id_num: u32,
+        meta_interner: &mut KeyInterner,
+        setting_interner: &mut KeyInterner,
+        allow_store_read: bool,
+    ) -> Self {
+        Self {
+            plugin_id: Arc::from(def.plugin_id.as_str()),
+            plugin_id_num,
+            slot_id: Arc::from(def.slot_id.as_str()),
+            when_expr: def
+                .when_expr
+                .as_ref()
+                .map(|e| CompiledExpr::compile_scoped(e, meta_interner, setting_interner)),
+            badge_text: def
+                .badge_text
+                .as_ref()
+                .map(|e| CompiledExpr::compile_scoped(e, meta_interner, setting_interner)),
+            fg_expr: def
+                .fg_expr
+                .as_ref()
+                .map(|e| CompiledExpr::compile_scoped(e, meta_interner, setting_interner)),
+            bg_expr: def
+                .bg_expr
+                .as_ref()
+                .map(|e| CompiledExpr::compile_scoped(e, meta_interner, setting_interner)),
+            classes: def.classes.clone(),
+            style: def.style.clone(),
+            on_click: def.on_click,
+            allow_store_read,
+        }
+    }
+
     #[inline]
     pub fn eval_into<E: FastTemplateEnv + ?Sized>(&self, env: &E, scratch: &mut TemplateScratch) -> bool {
         if let Some(when) = &self.when_expr {
@@ -616,9 +779,17 @@ pub fn parse_color_value(raw: &str) -> Option<ColorValue> {
 #[derive(Debug, Clone)]
 pub struct CompactMetaEntry {
     pub values: Vec<(u32, ExprValue)>,
+    sizes: Vec<u32>,
 }
 
 impl CompactMetaEntry {
+    fn new() -> Self {
+        Self {
+            values: Vec::new(),
+            sizes: Vec::new(),
+        }
+    }
+
     #[inline]
     pub fn get(&self, key_id: u32) -> Option<&ExprValue> {
         for (k, v) in &self.values {
@@ -629,26 +800,89 @@ impl CompactMetaEntry {
         None
     }
 
+    #[inline]
+    fn size_of(&self, key_id: u32) -> Option<usize> {
+        for (idx, (k, _)) in self.values.iter().enumerate() {
+            if *k == key_id {
+                return self.sizes.get(idx).map(|&s| s as usize);
+            }
+        }
+        None
+    }
+
     pub fn set(&mut self, key_id: u32, value: ExprValue) {
-        for (k, v) in &mut self.values {
+        let size = expr_value_byte_len(&value) as u32;
+        self.set_with_size(key_id, value, size);
+    }
+
+    fn set_with_size(&mut self, key_id: u32, value: ExprValue, size: u32) {
+        for (idx, (k, v)) in self.values.iter_mut().enumerate() {
             if *k == key_id {
                 *v = value;
+                if let Some(slot) = self.sizes.get_mut(idx) {
+                    *slot = size;
+                }
                 return;
             }
         }
         self.values.push((key_id, value));
+        self.sizes.push(size);
     }
 
     pub fn remove(&mut self, key_id: u32) {
-        self.values.retain(|(k, _)| *k != key_id);
+        self.remove_with_size(key_id);
+    }
+
+    fn remove_with_size(&mut self, key_id: u32) -> Option<usize> {
+        if let Some(idx) = self.values.iter().position(|(k, _)| *k == key_id) {
+            self.values.swap_remove(idx);
+            let removed_size = if idx < self.sizes.len() {
+                self.sizes.swap_remove(idx) as usize
+            } else {
+                0
+            };
+            Some(removed_size)
+        } else {
+            None
+        }
     }
 }
 
+#[inline]
+fn expr_value_byte_len(v: &ExprValue) -> usize {
+    match v {
+        ExprValue::Null => 4,
+        ExprValue::Bool(true) => 4,
+        ExprValue::Bool(false) => 5,
+        ExprValue::Int(_) => 8,
+        ExprValue::Float(_) => 8,
+        ExprValue::Str(s) => s.len(),
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct PluginMetaUsage {
+    entries: usize,
+    bytes: usize,
+}
+
+#[derive(Default)]
+struct MetaState {
+    interners: FxHashMap<u32, KeyInterner>,
+    entries: FxHashMap<(u32, Snowflake), CompactMetaEntry>,
+    usage: FxHashMap<u32, PluginMetaUsage>,
+}
+
+#[derive(Default)]
+struct SettingState {
+    interners: FxHashMap<u32, KeyInterner>,
+    settings: FxHashMap<u32, Vec<(u32, ExprValue)>>,
+}
+
 pub struct FastMetaStore {
-    interner: RwLock<KeyInterner>,
     plugin_ids: RwLock<KeyInterner>,
-    entries: RwLock<FxHashMap<(u32, Snowflake), CompactMetaEntry>>,
-    settings: RwLock<FxHashMap<u32, Vec<(u32, ExprValue)>>>,
+    meta_state: RwLock<MetaState>,
+    setting_state: RwLock<SettingState>,
 }
 
 impl Default for FastMetaStore {
@@ -660,19 +894,80 @@ impl Default for FastMetaStore {
 impl FastMetaStore {
     pub fn new() -> Self {
         Self {
-            interner: RwLock::new(KeyInterner::new()),
             plugin_ids: RwLock::new(KeyInterner::new()),
-            entries: RwLock::new(FxHashMap::default()),
-            settings: RwLock::new(FxHashMap::default()),
+            meta_state: RwLock::new(MetaState::default()),
+            setting_state: RwLock::new(SettingState::default()),
         }
     }
 
     pub fn intern_plugin(&self, plugin_id: &str) -> u32 {
+        if let Some(id) = self.plugin_ids.read().lookup(plugin_id) {
+            return id;
+        }
         self.plugin_ids.write().intern(plugin_id)
     }
 
-    pub fn intern_key(&self, key: &str) -> u32 {
-        self.interner.write().intern(key)
+    pub fn lookup_meta_key(&self, scope: &str, key: &str) -> Option<u32> {
+        let p_id = self.plugin_ids.read().lookup(scope)?;
+        self.meta_state
+            .read()
+            .interners
+            .get(&p_id)
+            .and_then(|interner| interner.lookup(key))
+    }
+
+    pub fn lookup_setting_key(&self, plugin_id: &str, key: &str) -> Option<u32> {
+        let p_id = self.plugin_ids.read().lookup(plugin_id)?;
+        self.setting_state
+            .read()
+            .interners
+            .get(&p_id)
+            .and_then(|interner| interner.lookup(key))
+    }
+
+    pub fn scope_entry_count(&self, scope: &str) -> usize {
+        let Some(p_id) = self.plugin_ids.read().lookup(scope) else {
+            return 0;
+        };
+        self.meta_state
+            .read()
+            .usage
+            .get(&p_id)
+            .map(|u| u.entries)
+            .unwrap_or(0)
+    }
+
+    pub fn scope_byte_count(&self, scope: &str) -> usize {
+        let Some(p_id) = self.plugin_ids.read().lookup(scope) else {
+            return 0;
+        };
+        self.meta_state
+            .read()
+            .usage
+            .get(&p_id)
+            .map(|u| u.bytes)
+            .unwrap_or(0)
+    }
+
+    pub fn scope_interned_key_count(&self, scope: &str) -> usize {
+        let Some(p_id) = self.plugin_ids.read().lookup(scope) else {
+            return 0;
+        };
+        self.meta_state
+            .read()
+            .interners
+            .get(&p_id)
+            .map(KeyInterner::len)
+            .unwrap_or(0)
+    }
+
+    pub fn total_interned_key_count(&self) -> usize {
+        self.meta_state
+            .read()
+            .interners
+            .values()
+            .map(KeyInterner::len)
+            .sum()
     }
 
     pub fn compile_template(&self, def: &TemplateDef) -> CompiledTemplate {
@@ -685,23 +980,150 @@ impl FastMetaStore {
         allow_store_read: bool,
     ) -> CompiledTemplate {
         let plugin_id_num = self.intern_plugin(&def.plugin_id);
-        let mut interner = self.interner.write();
-        CompiledTemplate::compile_with_store_access(def, plugin_id_num, &mut interner, allow_store_read)
+        let mut meta_state = self.meta_state.write();
+        let mut setting_state = self.setting_state.write();
+        let meta_interner = meta_state.interners.entry(plugin_id_num).or_default();
+        let setting_interner = setting_state.interners.entry(plugin_id_num).or_default();
+        CompiledTemplate::compile_with_store_access_scoped(
+            def,
+            plugin_id_num,
+            meta_interner,
+            setting_interner,
+            allow_store_read,
+        )
     }
 
-    pub fn set_meta_value(&self, scope: &str, id: Snowflake, key: &str, value: ExprValue) {
+    fn set_meta_inner(
+        &self,
+        scope: &str,
+        id: Snowflake,
+        key: &str,
+        value: ExprValue,
+        value_bytes: usize,
+    ) -> Result<(), BridgeError> {
+        if key.len() > MAX_META_KEY_BYTES {
+            return Err(BridgeError::QuotaExceeded(format!(
+                "metadata key length {} exceeds limit of {} bytes",
+                key.len(),
+                MAX_META_KEY_BYTES
+            )));
+        }
+        if value_bytes > MAX_META_VALUE_BYTES {
+            return Err(BridgeError::QuotaExceeded(format!(
+                "metadata value length {} exceeds limit of {} bytes",
+                value_bytes, MAX_META_VALUE_BYTES
+            )));
+        }
+
         let p_id = self.intern_plugin(scope);
-        let k_id = self.intern_key(key);
-        let mut map = self.entries.write();
-        let entry = map
+        let mut state = self.meta_state.write();
+
+        let existing_key_id = state
+            .interners
+            .get(&p_id)
+            .and_then(|interner| interner.lookup(key));
+
+        if existing_key_id.is_none() {
+            let current_keys = state
+                .interners
+                .get(&p_id)
+                .map(KeyInterner::len)
+                .unwrap_or(0);
+            if current_keys >= MAX_META_KEYS_PER_PLUGIN {
+                return Err(BridgeError::QuotaExceeded(format!(
+                    "plugin '{scope}' unique metadata keys ({}) exceed limit of {MAX_META_KEYS_PER_PLUGIN}",
+                    current_keys + 1
+                )));
+            }
+        }
+
+        let current_usage = state.usage.get(&p_id).copied().unwrap_or_default();
+        let existing_entry_bytes = existing_key_id.and_then(|k_id| {
+            state
+                .entries
+                .get(&(p_id, id))
+                .and_then(|entry| entry.size_of(k_id))
+        });
+
+        let new_entry_bytes = key.len().saturating_add(value_bytes);
+        let (next_entries, next_bytes) = match existing_entry_bytes {
+            Some(old_bytes) => (
+                current_usage.entries,
+                current_usage
+                    .bytes
+                    .saturating_sub(old_bytes)
+                    .saturating_add(new_entry_bytes),
+            ),
+            None => (
+                current_usage.entries.saturating_add(1),
+                current_usage.bytes.saturating_add(new_entry_bytes),
+            ),
+        };
+
+        if next_entries > MAX_META_ENTRIES_PER_PLUGIN {
+            return Err(BridgeError::QuotaExceeded(format!(
+                "plugin '{scope}' metadata entries ({next_entries}) exceed limit of {MAX_META_ENTRIES_PER_PLUGIN}"
+            )));
+        }
+        if next_bytes > MAX_META_BYTES_PER_PLUGIN {
+            return Err(BridgeError::QuotaExceeded(format!(
+                "plugin '{scope}' metadata bytes ({next_bytes}) exceed limit of {MAX_META_BYTES_PER_PLUGIN}"
+            )));
+        }
+
+        let k_id = match existing_key_id {
+            Some(id) => id,
+            None => state.interners.entry(p_id).or_default().intern(key),
+        };
+        let entry = state
+            .entries
             .entry((p_id, id))
-            .or_insert_with(|| CompactMetaEntry { values: Vec::new() });
-        entry.set(k_id, value);
+            .or_insert_with(CompactMetaEntry::new);
+        entry.set_with_size(k_id, value, new_entry_bytes as u32);
+        state.usage.insert(
+            p_id,
+            PluginMetaUsage {
+                entries: next_entries,
+                bytes: next_bytes,
+            },
+        );
+        Ok(())
     }
 
-    pub fn set_meta_json(&self, scope: &str, id: Snowflake, key: &str, value_json: &str) {
+    pub fn set_meta_value(
+        &self,
+        scope: &str,
+        id: Snowflake,
+        key: &str,
+        value: ExprValue,
+    ) -> Result<(), BridgeError> {
+        let value_bytes = expr_value_byte_len(&value);
+        self.set_meta_inner(scope, id, key, value, value_bytes)
+    }
+
+    pub fn set_meta_json(
+        &self,
+        scope: &str,
+        id: Snowflake,
+        key: &str,
+        value_json: &str,
+    ) -> Result<(), BridgeError> {
+        if key.len() > MAX_META_KEY_BYTES {
+            return Err(BridgeError::QuotaExceeded(format!(
+                "metadata key length {} exceeds limit of {} bytes",
+                key.len(),
+                MAX_META_KEY_BYTES
+            )));
+        }
+        if value_json.len() > MAX_META_VALUE_BYTES {
+            return Err(BridgeError::QuotaExceeded(format!(
+                "metadata value length {} exceeds limit of {} bytes",
+                value_json.len(),
+                MAX_META_VALUE_BYTES
+            )));
+        }
         let value = parse_expr_value_json(value_json);
-        self.set_meta_value(scope, id, key, value);
+        self.set_meta_inner(scope, id, key, value, value_json.len())
     }
 
     pub fn remove_meta(&self, scope: &str, id: Snowflake, key: &str) {
@@ -709,32 +1131,71 @@ impl FastMetaStore {
             Some(id) => id,
             None => return,
         };
-        let k_id = match self.interner.read().lookup(key) {
+        let mut state = self.meta_state.write();
+        let k_id = match state.interners.get(&p_id).and_then(|i| i.lookup(key)) {
             Some(id) => id,
             None => return,
         };
-        let mut map = self.entries.write();
-        if let Some(entry) = map.get_mut(&(p_id, id)) {
-            entry.remove(k_id);
-            if entry.values.is_empty() {
-                map.remove(&(p_id, id));
+        let mut removed_bytes = None;
+        let mut empty = false;
+        if let Some(entry) = state.entries.get_mut(&(p_id, id)) {
+            removed_bytes = entry.remove_with_size(k_id);
+            empty = entry.values.is_empty();
+        }
+        if empty {
+            state.entries.remove(&(p_id, id));
+        }
+        if let Some(bytes) = removed_bytes {
+            if let Some(usage) = state.usage.get_mut(&p_id) {
+                usage.entries = usage.entries.saturating_sub(1);
+                usage.bytes = usage.bytes.saturating_sub(bytes);
+                if usage.entries == 0 {
+                    state.usage.remove(&p_id);
+                }
             }
         }
     }
 
+    /// Clears all metadata entries and non-template-pinned interned keys for `scope`.
+    /// Compiled templates referencing pinned keys for `scope` remain valid while loaded.
     pub fn clear_scope(&self, scope: &str) {
         let p_id = match self.plugin_ids.read().lookup(scope) {
             Some(id) => id,
             None => return,
         };
-        self.entries.write().retain(|(pid, _), _| *pid != p_id);
+        let mut state = self.meta_state.write();
+        state.entries.retain(|(pid, _), _| *pid != p_id);
+        state.usage.remove(&p_id);
+        let remove_interner = if let Some(interner) = state.interners.get_mut(&p_id) {
+            interner.clear_unpinned();
+            interner.is_empty()
+        } else {
+            false
+        };
+        if remove_interner {
+            state.interners.remove(&p_id);
+        }
+    }
+
+    /// Clears all metadata entries, quota accounting, and all interned meta keys (including
+    /// template-pinned keys) for `scope`. Called when a plugin is unmounted and its compiled
+    /// templates have been dropped.
+    pub fn clear_plugin_meta(&self, scope: &str) {
+        let p_id = match self.plugin_ids.read().lookup(scope) {
+            Some(id) => id,
+            None => return,
+        };
+        let mut state = self.meta_state.write();
+        state.entries.retain(|(pid, _), _| *pid != p_id);
+        state.usage.remove(&p_id);
+        state.interners.remove(&p_id);
     }
 
     pub fn set_setting_value(&self, plugin_id: &str, key: &str, value: ExprValue) {
         let p_id = self.intern_plugin(plugin_id);
-        let k_id = self.intern_key(key);
-        let mut map = self.settings.write();
-        let list = map.entry(p_id).or_default();
+        let mut state = self.setting_state.write();
+        let k_id = state.interners.entry(p_id).or_default().intern(key);
+        let list = state.settings.entry(p_id).or_default();
         for (k, v) in list.iter_mut() {
             if *k == k_id {
                 *v = value;
@@ -755,21 +1216,23 @@ impl FastMetaStore {
         f: impl FnOnce(&FastMetaLookup<'_>) -> R,
     ) -> R {
         let plugin_id_num = self.plugin_ids.read().lookup(plugin_id);
-        let interner = self.interner.read();
-        let entries = self.entries.read();
-        let settings = self.settings.read();
+        let meta_state = self.meta_state.read();
+        let setting_state = self.setting_state.read();
 
+        let meta_interner = plugin_id_num.and_then(|pid| meta_state.interners.get(&pid));
+        let setting_interner = plugin_id_num.and_then(|pid| setting_state.interners.get(&pid));
         let meta = plugin_id_num
-            .and_then(|pid| entries.get(&(pid, target_id)))
+            .and_then(|pid| meta_state.entries.get(&(pid, target_id)))
             .map(|e| e.values.as_slice())
             .unwrap_or(&[]);
         let settings_slice = plugin_id_num
-            .and_then(|pid| settings.get(&pid))
+            .and_then(|pid| setting_state.settings.get(&pid))
             .map(Vec::as_slice)
             .unwrap_or(&[]);
 
         let lookup = FastMetaLookup {
-            interner: &interner,
+            meta_interner,
+            setting_interner,
             meta,
             settings: settings_slice,
         };
@@ -783,13 +1246,15 @@ impl FastMetaStore {
         store: Option<&dyn ShadowStoreReader>,
         f: impl FnOnce(&LockedTemplateEnv<'_>) -> R,
     ) -> R {
-        let entries = self.entries.read();
-        let settings = self.settings.read();
-        let meta_slice = entries
+        let meta_state = self.meta_state.read();
+        let setting_state = self.setting_state.read();
+        let meta_slice = meta_state
+            .entries
             .get(&(plugin_id_num, target_id))
             .map(|e| e.values.as_slice())
             .unwrap_or(&[]);
-        let settings_slice = settings
+        let settings_slice = setting_state
+            .settings
             .get(&plugin_id_num)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
@@ -809,14 +1274,16 @@ impl FastMetaStore {
         store: Option<&dyn ShadowStoreReader>,
         out: &mut Vec<RenderedTemplate>,
     ) {
-        let entries = self.entries.read();
-        let settings = self.settings.read();
+        let meta_state = self.meta_state.read();
+        let setting_state = self.setting_state.read();
         for template in templates {
-            let meta_slice = entries
+            let meta_slice = meta_state
+                .entries
                 .get(&(template.plugin_id_num, target_id))
                 .map(|e| e.values.as_slice())
                 .unwrap_or(&[]);
-            let settings_slice = settings
+            let settings_slice = setting_state
+                .settings
                 .get(&template.plugin_id_num)
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
@@ -839,13 +1306,15 @@ impl FastMetaStore {
         store: Option<&dyn ShadowStoreReader>,
         scratch: &mut TemplateScratch,
     ) -> bool {
-        let entries = self.entries.read();
-        let settings = self.settings.read();
-        let meta_slice = entries
+        let meta_state = self.meta_state.read();
+        let setting_state = self.setting_state.read();
+        let meta_slice = meta_state
+            .entries
             .get(&(template.plugin_id_num, target_id))
             .map(|e| e.values.as_slice())
             .unwrap_or(&[]);
-        let settings_slice = settings
+        let settings_slice = setting_state
+            .settings
             .get(&template.plugin_id_num)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
@@ -863,7 +1332,8 @@ impl FastMetaStore {
 ///
 /// Created on the stack by [`FastMetaStore::with_scoped_lookup`] with zero heap allocations.
 pub struct FastMetaLookup<'a> {
-    interner: &'a KeyInterner,
+    meta_interner: Option<&'a KeyInterner>,
+    setting_interner: Option<&'a KeyInterner>,
     meta: &'a [(u32, ExprValue)],
     settings: &'a [(u32, ExprValue)],
 }
@@ -871,7 +1341,7 @@ pub struct FastMetaLookup<'a> {
 impl<'a> FastMetaLookup<'a> {
     #[inline]
     pub fn get_meta(&self, key: &str) -> Option<&'a ExprValue> {
-        let key_id = self.interner.lookup(key)?;
+        let key_id = self.meta_interner?.lookup(key)?;
         for (k, v) in self.meta {
             if *k == key_id {
                 return Some(v);
@@ -882,7 +1352,7 @@ impl<'a> FastMetaLookup<'a> {
 
     #[inline]
     pub fn get_setting(&self, key: &str) -> Option<&'a ExprValue> {
-        let key_id = self.interner.lookup(key)?;
+        let key_id = self.setting_interner?.lookup(key)?;
         for (k, v) in self.settings {
             if *k == key_id {
                 return Some(v);
@@ -1054,14 +1524,14 @@ mod tests {
             assert_eq!(lookup.get_setting("enabled"), None);
         });
 
-        store.set_meta_json("plugin-a", 100, "latency_ms", "250");
-        store.set_meta_json("plugin-b", 100, "latency_ms", "999");
+        store.set_meta_json("plugin-a", 100, "latency_ms", "250").unwrap();
+        store.set_meta_json("plugin-b", 100, "latency_ms", "999").unwrap();
         store.set_setting_value("plugin-a", "enabled", ExprValue::Bool(true));
         store.set_setting_value("plugin-b", "enabled", ExprValue::Bool(false));
 
         let pid_a = store.intern_plugin("plugin-a");
-        let k_latency = store.intern_key("latency_ms");
-        let k_enabled = store.intern_key("enabled");
+        let k_latency = store.lookup_meta_key("plugin-a", "latency_ms").unwrap();
+        let k_enabled = store.lookup_setting_key("plugin-a", "enabled").unwrap();
 
         let (env_meta, env_setting) = store.with_eval_env(pid_a, 100, None, |env| {
             (
@@ -1088,7 +1558,7 @@ mod tests {
         });
 
         // Update and remove are immediately visible on the next read.
-        store.set_meta_json("plugin-a", 100, "latency_ms", "500");
+        store.set_meta_json("plugin-a", 100, "latency_ms", "500").unwrap();
         store.set_setting_value("plugin-a", "enabled", ExprValue::Bool(false));
         store.with_scoped_lookup("plugin-a", 100, |lookup| {
             assert_eq!(lookup.get_meta("latency_ms"), Some(&ExprValue::Int(500)));
@@ -1103,6 +1573,151 @@ mod tests {
         store.with_scoped_lookup("plugin-b", 100, |lookup| {
             assert_eq!(lookup.get_meta("latency_ms"), Some(&ExprValue::Int(999)));
             assert_eq!(lookup.get_setting("enabled"), Some(&ExprValue::Bool(false)));
+        });
+    }
+
+    #[test]
+    fn fast_meta_store_enforces_quotas_and_reclaims_keys_while_preserving_pinned_templates() {
+        let store = FastMetaStore::new();
+
+        // 1. Oversized key rejected without mutating interner or entries.
+        let long_key = "k".repeat(MAX_META_KEY_BYTES + 1);
+        assert!(matches!(
+            store.set_meta_json("plugin-a", 1, &long_key, "1"),
+            Err(BridgeError::QuotaExceeded(_))
+        ));
+        assert_eq!(store.scope_entry_count("plugin-a"), 0);
+        assert_eq!(store.scope_interned_key_count("plugin-a"), 0);
+
+        // 2. Oversized value rejected (both JSON and ExprValue paths).
+        let long_val = format!("\"{}\"", "v".repeat(MAX_META_VALUE_BYTES));
+        assert!(matches!(
+            store.set_meta_json("plugin-a", 1, "ok", &long_val),
+            Err(BridgeError::QuotaExceeded(_))
+        ));
+        assert!(matches!(
+            store.set_meta_value(
+                "plugin-a",
+                1,
+                "ok",
+                ExprValue::Str("v".repeat(MAX_META_VALUE_BYTES + 1)),
+            ),
+            Err(BridgeError::QuotaExceeded(_))
+        ));
+        assert_eq!(store.scope_entry_count("plugin-a"), 0);
+        assert_eq!(store.scope_interned_key_count("plugin-a"), 0);
+
+        // 3. Unique interned key cap enforced per plugin.
+        for i in 0..MAX_META_KEYS_PER_PLUGIN {
+            store
+                .set_meta_json("plugin-a", 1, &format!("k_{i}"), "1")
+                .expect("within unique key quota");
+        }
+        assert_eq!(store.scope_interned_key_count("plugin-a"), MAX_META_KEYS_PER_PLUGIN);
+        assert!(matches!(
+            store.set_meta_json("plugin-a", 1, "k_overflow", "1"),
+            Err(BridgeError::QuotaExceeded(_))
+        ));
+        assert_eq!(store.scope_interned_key_count("plugin-a"), MAX_META_KEYS_PER_PLUGIN);
+
+        // Victim plugin has its own independent key quota.
+        store
+            .set_meta_json("plugin-b", 1, "victim_key", r#""alive""#)
+            .expect("plugin-b unaffected by plugin-a key quota");
+
+        // clear_scope reclaims all unpinned keys and entries for plugin-a.
+        store.clear_scope("plugin-a");
+        assert_eq!(store.scope_entry_count("plugin-a"), 0);
+        assert_eq!(store.scope_byte_count("plugin-a"), 0);
+        assert_eq!(store.scope_interned_key_count("plugin-a"), 0);
+        assert_eq!(store.scope_entry_count("plugin-b"), 1);
+
+        // 4. Entry count quota enforced, and overwrites do not double-count entries or bytes.
+        for i in 0..MAX_META_ENTRIES_PER_PLUGIN {
+            store
+                .set_meta_json("plugin-a", i as u64 + 1, "k", "1")
+                .expect("within entry quota");
+        }
+        assert_eq!(store.scope_entry_count("plugin-a"), MAX_META_ENTRIES_PER_PLUGIN);
+        assert!(matches!(
+            store.set_meta_json("plugin-a", 99_999, "k", "1"),
+            Err(BridgeError::QuotaExceeded(_))
+        ));
+        // Overwriting an existing entry succeeds and updates byte count by delta.
+        let bytes_before = store.scope_byte_count("plugin-a");
+        store
+            .set_meta_json("plugin-a", 1, "k", r#""longer-value""#)
+            .expect("overwrite existing entry must succeed");
+        assert_eq!(store.scope_entry_count("plugin-a"), MAX_META_ENTRIES_PER_PLUGIN);
+        assert_eq!(
+            store.scope_byte_count("plugin-a"),
+            bytes_before - 1 + r#""longer-value""#.len()
+        );
+        // Removing an entry frees quota for a new entry.
+        store.remove_meta("plugin-a", 1, "k");
+        assert_eq!(store.scope_entry_count("plugin-a"), MAX_META_ENTRIES_PER_PLUGIN - 1);
+        store
+            .set_meta_json("plugin-a", 99_999, "k", "1")
+            .expect("new entry fits after remove_meta");
+        store.clear_scope("plugin-a");
+
+        // 5. Total byte quota enforced per plugin.
+        let payload = format!("\"{}\"", "a".repeat(4096));
+        let mut accepted = 0usize;
+        let mut rejected = false;
+        for i in 0..500u64 {
+            match store.set_meta_json("plugin-a", i + 1, "blob", &payload) {
+                Ok(()) => accepted += 1,
+                Err(BridgeError::QuotaExceeded(_)) => {
+                    rejected = true;
+                    break;
+                }
+                Err(other) => panic!("unexpected error: {other}"),
+            }
+        }
+        assert!(rejected, "expected total byte quota rejection");
+        assert!(accepted > 0 && accepted < 500);
+        assert!(store.scope_byte_count("plugin-a") <= MAX_META_BYTES_PER_PLUGIN);
+        store.clear_scope("plugin-a");
+
+        // 6. Compiled template pinned keys survive clear_scope and are reclaimed on clear_plugin_meta.
+        let tpl = TemplateDef {
+            plugin_id: "plugin-a".to_owned(),
+            slot_id: "message.header".to_owned(),
+            when_expr: Some(TemplateExpr::Meta("pinned_key".to_owned())),
+            badge_text: Some(TemplateExpr::Meta("pinned_key".to_owned())),
+            ..TemplateDef::default()
+        };
+        let compiled = store.compile_template(&tpl);
+        store
+            .set_meta_json("plugin-a", 42, "pinned_key", r#""hello""#)
+            .unwrap();
+        store
+            .set_meta_json("plugin-a", 42, "temp_key", r#""ephemeral""#)
+            .unwrap();
+        assert_eq!(store.scope_interned_key_count("plugin-a"), 2);
+
+        store.clear_scope("plugin-a");
+        // Unpinned temp_key was reclaimed, pinned_key remains valid for compiled template.
+        assert_eq!(store.scope_entry_count("plugin-a"), 0);
+        assert_eq!(store.scope_interned_key_count("plugin-a"), 1);
+
+        store
+            .set_meta_json("plugin-a", 42, "pinned_key", r#""world""#)
+            .unwrap();
+        let mut scratch = TemplateScratch::default();
+        assert!(store.eval_template_into_with_locks(&compiled, 42, None, &mut scratch));
+        assert_eq!(scratch.text, "world");
+
+        // Dropping template and calling clear_plugin_meta reclaims all keys including pinned.
+        drop(compiled);
+        store.clear_plugin_meta("plugin-a");
+        assert_eq!(store.scope_entry_count("plugin-a"), 0);
+        assert_eq!(store.scope_byte_count("plugin-a"), 0);
+        assert_eq!(store.scope_interned_key_count("plugin-a"), 0);
+        // Plugin B remains intact.
+        store.with_scoped_lookup("plugin-b", 1, |lookup| {
+            assert_eq!(lookup.get_meta("victim_key"), Some(&ExprValue::Str("alive".to_owned())));
         });
     }
 }
