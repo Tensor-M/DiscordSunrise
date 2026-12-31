@@ -42,24 +42,6 @@ impl BoundedExpressionNames {
         self.map.insert(id, name.into());
         self.order.push_back(id);
     }
-
-    fn insert_owned(&mut self, id: Snowflake, name: Box<str>) {
-        if let Some(existing) = self.map.get_mut(&id) {
-            if existing.as_ref() != name.as_ref() {
-                *existing = name;
-            }
-            return;
-        }
-        while self.map.len() >= self.capacity {
-            if let Some(oldest) = self.order.pop_front() {
-                self.map.remove(&oldest);
-            } else {
-                break;
-            }
-        }
-        self.map.insert(id, name);
-        self.order.push_back(id);
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -158,16 +140,6 @@ impl ShadowStore {
         }
     }
 
-    pub(super) fn index_message_expressions_batch(&self, extracted: Vec<(Snowflake, Box<str>)>) {
-        if extracted.is_empty() {
-            return;
-        }
-        let mut index = self.message_expression_names.write();
-        for (id, name) in extracted {
-            index.insert_owned(id, name);
-        }
-    }
-
     /// What an emoji or sticker is called in the user's servers or in the messages that Discord
     /// has loaded.
     pub fn expression_name(&self, id: Snowflake) -> Option<String> {
@@ -178,7 +150,7 @@ impl ShadowStore {
     }
 }
 
-pub(super) fn extract_message_expressions<'a>(
+fn extract_message_expressions<'a>(
     message: &'a Value,
     depth: u8,
     out: &mut Vec<(Snowflake, &'a str)>,

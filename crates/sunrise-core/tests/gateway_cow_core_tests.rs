@@ -392,4 +392,3 @@ fn gateway_dispatch_flushes_loaded_messages_before_delete_and_update_hooks() {
         ]
     );
 }
-

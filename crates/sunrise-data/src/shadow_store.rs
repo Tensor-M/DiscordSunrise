@@ -131,13 +131,6 @@ impl ShadowEventKind {
     }
 }
 
-struct ParsedLoadedMessage {
-    author: UserRecord,
-    message: MessageRecord,
-    json: Arc<str>,
-    expressions: Vec<(Snowflake, Box<str>)>,
-}
-
 struct LruNode {
     record: MessageRecord,
     json: Arc<str>,
@@ -452,132 +445,50 @@ impl ShadowStore {
         Ok(())
     }
 
-    fn parse_loaded_message(
-        &self,
-        json: &str,
-        last_channel: &mut Option<(Snowflake, Option<Snowflake>)>,
-    ) -> Option<ParsedLoadedMessage> {
+    pub fn ingest_loaded_message(&self, json: &str) -> Option<Arc<str>> {
         let mut value: Value = serde_json::from_str(json).ok()?;
         let author = value.get("author").and_then(parse_user)?;
         let mut message = parse_message(&value)?;
-        if message.channel_id == 0 {
+        if message.channel_id == 0 || self.is_message_deleted(message.id) {
             return None;
+        }
+        let known = self.get_message(message.id);
+        if known
+            .as_ref()
+            .is_some_and(|known| known.edited_timestamp >= message.edited_timestamp)
+        {
+            return None;
+        }
+        if let Some(known) = known.filter(|known| known.content != message.content) {
+            self.record_edit(
+                message.id,
+                MessageEdit {
+                    edited_at: message.edited_timestamp.clone().unwrap_or_default(),
+                    previous_content: known.content,
+                    new_content: message.content.clone(),
+                },
+            );
         }
         let mut modified = false;
         if message.guild_id.is_none() {
-            let guild_id = match *last_channel {
-                Some((cached_ch, cached_gid)) if cached_ch == message.channel_id => cached_gid,
-                _ => {
-                    let looked_up = self
-                        .channels
-                        .get(&message.channel_id)
-                        .and_then(|channel| channel.guild_id);
-                    *last_channel = Some((message.channel_id, looked_up));
-                    looked_up
-                }
-            };
-            message.guild_id = guild_id;
+            message.guild_id = self
+                .channels
+                .get(&message.channel_id)
+                .and_then(|channel| channel.guild_id);
             if let (Some(guild_id), Some(fields)) = (message.guild_id, value.as_object_mut()) {
                 fields.insert("guild_id".to_owned(), guild_id.to_string().into());
                 modified = true;
             }
         }
-        let mut raw_exprs = Vec::new();
-        expressions::extract_message_expressions(&value, 0, &mut raw_exprs);
-        let expressions = if raw_exprs.is_empty() {
-            Vec::new()
-        } else {
-            raw_exprs
-                .into_iter()
-                .map(|(id, name)| (id, Box::<str>::from(name)))
-                .collect()
-        };
+        self.users.entry(author.id).or_insert(author);
+        self.index_message_expressions(&value);
         let json: Arc<str> = if modified {
             value.to_string().into()
         } else {
             Arc::from(json)
         };
-        Some(ParsedLoadedMessage {
-            author,
-            message,
-            json,
-            expressions,
-        })
-    }
-
-    pub fn ingest_loaded_messages_batch<S: AsRef<str>>(&self, payloads: &[S]) -> Vec<Arc<str>> {
-        if payloads.is_empty() {
-            return Vec::new();
-        }
-        let mut last_channel = None;
-        let mut parsed = Vec::with_capacity(payloads.len());
-        for raw in payloads {
-            if let Some(item) = self.parse_loaded_message(raw.as_ref(), &mut last_channel) {
-                parsed.push(item);
-            }
-        }
-        if parsed.is_empty() {
-            return Vec::new();
-        }
-        {
-            let deleted = self.deleted_messages.read();
-            if !deleted.is_empty() {
-                parsed.retain(|item| !deleted.contains(&item.message.id));
-            }
-        }
-        if parsed.is_empty() {
-            return Vec::new();
-        }
-
-        let mut out = Vec::with_capacity(parsed.len());
-        let mut authors = Vec::with_capacity(parsed.len());
-        let mut expressions_to_index = Vec::new();
-        let mut edits_to_record = Vec::new();
-        {
-            let mut messages = self.messages.write();
-            for item in parsed {
-                let ParsedLoadedMessage {
-                    author,
-                    message,
-                    json,
-                    expressions,
-                } = item;
-                if let Some(known) = messages.get(message.id) {
-                    if known.edited_timestamp >= message.edited_timestamp {
-                        continue;
-                    }
-                    if known.content != message.content {
-                        edits_to_record.push((
-                            message.id,
-                            MessageEdit {
-                                edited_at: message.edited_timestamp.clone().unwrap_or_default(),
-                                previous_content: known.content.clone(),
-                                new_content: message.content.clone(),
-                            },
-                        ));
-                    }
-                }
-                messages.upsert(message, json.clone());
-                out.push(json);
-                authors.push(author);
-                if !expressions.is_empty() {
-                    expressions_to_index.extend(expressions);
-                }
-            }
-        }
-
-        for author in authors {
-            self.users.entry(author.id).or_insert(author);
-        }
-        self.index_message_expressions_batch(expressions_to_index);
-        self.record_edits_batch(edits_to_record);
-        out
-    }
-
-    pub fn ingest_loaded_message(&self, json: &str) -> Option<Arc<str>> {
-        self.ingest_loaded_messages_batch(&[json])
-            .into_iter()
-            .next()
+        self.messages.write().upsert(message, json.clone());
+        Some(json)
     }
 
     pub fn loaded_messages(&self, channel_id: Option<Snowflake>, limit: usize) -> Vec<Arc<str>> {
@@ -976,25 +887,6 @@ impl ShadowStore {
             order.push_back(msg_id);
         }
         edits.entry(msg_id).or_default().push(edit);
-    }
-
-    fn record_edits_batch(&self, batch: Vec<(Snowflake, MessageEdit)>) {
-        if batch.is_empty() {
-            return;
-        }
-        let mut edits = self.message_edits.write();
-        let mut order = self.edit_order.write();
-        for (msg_id, edit) in batch {
-            if !edits.contains_key(&msg_id) {
-                if order.len() >= DEFAULT_EDIT_HISTORY_CAP {
-                    if let Some(oldest) = order.pop_front() {
-                        edits.remove(&oldest);
-                    }
-                }
-                order.push_back(msg_id);
-            }
-            edits.entry(msg_id).or_default().push(edit);
-        }
     }
 
     pub fn mark_message_deleted(&self, msg_id: Snowflake) {

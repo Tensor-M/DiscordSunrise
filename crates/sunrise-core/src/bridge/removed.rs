@@ -1,4 +1,5 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
+use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex};
@@ -11,7 +12,7 @@ const MAX_TOLD: usize = 256;
 
 #[derive(Default)]
 struct ToldState {
-    in_flight: HashSet<Snowflake>,
+    in_flight: HashMap<Snowflake, ThreadId>,
     told: VecDeque<Snowflake>,
 }
 
@@ -45,9 +46,18 @@ impl ToldDeletes {
     pub(super) fn once<T>(&self, id: Snowflake, tell: impl FnOnce() -> T) -> Option<T> {
         {
             let mut state = self.state.lock();
-            if state.told.contains(&id) || !state.in_flight.insert(id) {
-                return None;
+            let this_thread = std::thread::current().id();
+            loop {
+                if state.told.contains(&id) {
+                    return None;
+                }
+                match state.in_flight.get(&id) {
+                    None => break,
+                    Some(teller) if *teller == this_thread => return None,
+                    Some(_) => self.is_told.wait(&mut state),
+                }
             }
+            state.in_flight.insert(id, this_thread);
         }
         let mut guard = InFlightGuard {
             deletes: self,
@@ -181,11 +191,43 @@ mod tests {
 
         {
             let state = told.state.lock();
-            assert!(!state.in_flight.contains(&99));
+            assert!(!state.in_flight.contains_key(&99));
             assert!(!state.told.contains(&99));
         }
         assert!(!told.wait_for(99, Duration::from_millis(5)));
         assert_eq!(told.once(99, || "recovered"), Some("recovered"));
         assert!(told.wait_for(99, Duration::from_millis(5)));
+    }
+
+    #[test]
+    fn a_second_event_for_the_same_message_waits_until_plugins_know() {
+        let told = ToldDeletes::default();
+        let is_done = std::sync::atomic::AtomicBool::new(false);
+        let (entered, has_entered) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                told.once(7, || {
+                    entered.send(()).unwrap();
+                    std::thread::sleep(Duration::from_millis(200));
+                    is_done.store(true, std::sync::atomic::Ordering::SeqCst);
+                })
+            });
+            has_entered.recv().unwrap();
+            assert_eq!(told.once(7, || ()), None);
+            assert!(is_done.load(std::sync::atomic::Ordering::SeqCst));
+        });
+    }
+
+    #[test]
+    fn a_told_delete_does_not_wait_for_another_one() {
+        let told = ToldDeletes::default();
+        told.once(1, || ());
+        told.once(2, || {
+            std::thread::scope(|scope| {
+                let start = Instant::now();
+                assert!(scope.spawn(|| told.wait_for(1, Duration::from_secs(1))).join().unwrap());
+                assert!(start.elapsed() < Duration::from_millis(500));
+            });
+        });
     }
 }

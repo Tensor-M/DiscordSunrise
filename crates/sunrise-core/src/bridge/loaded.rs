@@ -25,10 +25,6 @@ struct Waiting {
 }
 
 impl LoadedMessageQueue {
-    pub(super) fn has_waiting(&self) -> bool {
-        !self.waiting.lock().messages.is_empty()
-    }
-
     fn push(&self, json: &str) -> bool {
         let mut waiting = self.waiting.lock();
         let is_first = waiting.messages.is_empty();
@@ -44,17 +40,14 @@ impl LoadedMessageQueue {
     }
 
     fn store_waiting(&self, store: &ShadowStore) {
-        let mut waiting = {
-            let mut guard = self.waiting.lock();
-            if guard.messages.is_empty() {
-                return;
-            }
-            std::mem::take(&mut *guard)
-        };
-        let ingested = store.ingest_loaded_messages_batch(waiting.messages.make_contiguous());
-        if !ingested.is_empty() {
-            self.stored.lock().extend(ingested);
-        }
+        let mut stored = self.stored.lock();
+        let waiting = std::mem::take(&mut *self.waiting.lock());
+        stored.extend(
+            waiting
+                .messages
+                .iter()
+                .filter_map(|json| store.ingest_loaded_message(json)),
+        );
     }
 }
 
