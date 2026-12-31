@@ -47,3 +47,8 @@ harness = false
 [[bench]]
 name = "div_prefilter_bench"
 harness = false
+
+[[bench]]
+name = "prepaint_hitbox_bench"
+harness = false
+

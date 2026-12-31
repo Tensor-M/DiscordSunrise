@@ -2380,7 +2380,7 @@ fn settings_sidebar_selection_unstick_breadcrumb_and_close_reset() {
         sunrise_us_nav_item_on_click_detour, sunrise_us_sidebar_row_wrap_detour,
     };
     use sunrise_gpui::prepaint::{
-        clear_committed_hitboxes, handle_passive_native_click,
+        clear_committed_hitboxes, handle_passive_native_click, on_prepaint_frame_committed,
         record_settings_close_hitbox_for_frame,
     };
     use sunrise_gpui::settings_nav::{
@@ -2537,6 +2537,7 @@ fn settings_sidebar_selection_unstick_breadcrumb_and_close_reset() {
         "user-settings-close",
         ClipRectF::new(1180.0, 24.0, 1216.0, 60.0),
     );
+    on_prepaint_frame_committed();
     assert!(handle_passive_native_click(1198.0, 42.0));
     assert!(!is_sunrise_settings_page_active());
 
@@ -2579,7 +2580,7 @@ fn chatbar_detours_splice_multi_anchor_buttons_and_live_toggle() {
     };
     use sunrise_gpui::prepaint::{
         clear_committed_hitboxes, clear_settings_hitboxes, dispatch_native_hitbox_by_id,
-        list_committed_hitboxes, record_native_hitbox_for_frame,
+        list_committed_hitboxes, on_prepaint_frame_committed, record_native_hitbox_for_frame,
     };
     use sunrise_gpui::seams::{SeamCoordinator, register_global_seam_coordinator};
     use sunrise_gpui::splicer::{PhoenixAnyElement, register_global_materializer};
@@ -2755,6 +2756,7 @@ fn chatbar_detours_splice_multi_anchor_buttons_and_live_toggle() {
         "sunrise-market-open-old-card",
         ClipRectF::new(400.0, 300.0, 700.0, 420.0),
     );
+    on_prepaint_frame_committed();
     clear_settings_hitboxes();
     let listed = list_committed_hitboxes();
     assert_eq!(listed.len(), 1);
@@ -2826,7 +2828,7 @@ fn prepaint_prefixed_settings_row_union_and_qa_pipe_helpers() {
     use std::ffi::c_void;
     use sunrise_gpui::prepaint::{
         clear_committed_hitboxes, hit_test_native_clickable, install_div_prepaint_orig_ptr,
-        list_committed_hitboxes, record_native_hitbox_for_frame,
+        list_committed_hitboxes, on_prepaint_frame_committed, record_native_hitbox_for_frame,
     };
     use sunrise_gpui::wndproc::post_ui_thread_task;
     use windows::Win32::Foundation::HWND;
@@ -2843,6 +2845,7 @@ fn prepaint_prefixed_settings_row_union_and_qa_pipe_helpers() {
         "sunrise-plugin-clear-urls",
         ClipRectF::new(300.0, 310.0, 900.0, 366.0),
     );
+    on_prepaint_frame_committed();
     let hits = list_committed_hitboxes();
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].element_id, "sunrise-plugin-clear-urls");
@@ -2859,10 +2862,12 @@ fn what_covers_a_button_does_not_take_its_clicks() {
     let _detour_guard = GLOBAL_DETOUR_TEST_LOCK.lock();
     use sunrise_gpui::prepaint::{
         clear_committed_hitboxes, list_committed_hitboxes, list_committed_picker_elements,
+        on_prepaint_frame_committed,
     };
 
     let place = |id: &'static str| {
         MockPrepaintDiv::new(id, [10.0, 20.0, 32.0, 32.0]).prepaint(std::ptr::null_mut());
+        on_prepaint_frame_committed();
         let is_clickable = list_committed_hitboxes().iter().any(|known| known.element_id == id);
         let is_picked = list_committed_picker_elements().iter().any(|known| known.element_id == id);
         [is_clickable, is_picked]
@@ -2987,7 +2992,7 @@ fn settings_prepaint_and_stateful_paint_record_close_and_plugin_hitboxes() {
         clear_committed_hitboxes, install_div_prepaint_orig_ptr,
         install_stateful_div_paint_orig_ptr, is_stateful_div_paint_hook_installed,
         list_committed_close_hitboxes, list_committed_hitboxes, list_committed_picker_elements,
-        stateful_div_paint_hook_target,
+        on_prepaint_frame_committed, stateful_div_paint_hook_target,
     };
 
     install_div_prepaint_orig_ptr(mock_div_prepaint_noop as *mut c_void);
@@ -2997,6 +3002,7 @@ fn settings_prepaint_and_stateful_paint_record_close_and_plugin_hitboxes() {
     let mut fake_app = [0u8; 64];
     let app_ptr = fake_app.as_mut_ptr() as *mut c_void;
     MockPrepaintDiv::new("user-settings-close", [1940.0, 80.0, 32.0, 32.0]).prepaint(app_ptr);
+    on_prepaint_frame_committed();
     assert_eq!(list_committed_close_hitboxes().len(), 1);
     assert_eq!(list_committed_close_hitboxes()[0].element_id, "user-settings-close");
 
@@ -3006,6 +3012,7 @@ fn settings_prepaint_and_stateful_paint_record_close_and_plugin_hitboxes() {
 
     MockPrepaintDiv::new("control-sunrise-plugin-clear-urls", [1680.0, 560.0, 96.0, 36.0])
         .stateful_paint(app_ptr);
+    on_prepaint_frame_committed();
     assert!(
         list_committed_hitboxes()
             .iter()
@@ -3078,7 +3085,9 @@ fn chatbar_handles_ten_rapid_click_and_dblclk_toggles_without_debounce() {
         global_chatbar_registry, is_chatbar_animation_active, register_chatbar_click_callback,
         register_global_chatbar_registry, reset_chatbar_anim_state_for_tests,
     };
-    use sunrise_gpui::prepaint::{clear_committed_hitboxes, record_native_hitbox_for_frame};
+    use sunrise_gpui::prepaint::{
+        clear_committed_hitboxes, on_prepaint_frame_committed, record_native_hitbox_for_frame,
+    };
     use sunrise_gpui::wndproc::handle_native_pointer_message;
     use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP};
@@ -3122,6 +3131,7 @@ fn chatbar_handles_ten_rapid_click_and_dblclk_toggles_without_debounce() {
         "sunrise-chatbar-rapid-chat-toggle",
         ClipRectF::new(1000.0, 1280.0, 1032.0, 1312.0),
     );
+    on_prepaint_frame_committed();
 
     let clicks_before = chatbar_click_count();
     let lp_chatbar = LPARAM(((1296isize & 0xFFFF) << 16) | (1016isize & 0xFFFF));
@@ -3167,7 +3177,9 @@ fn settings_plugin_toggle_handles_six_rapid_click_and_dblclk_releases_without_de
         deactivate_sunrise_settings_page, native_settings_action_clicks,
         register_native_settings_action_callback, update_native_settings_snapshot,
     };
-    use sunrise_gpui::prepaint::{clear_committed_hitboxes, record_native_hitbox_for_frame};
+    use sunrise_gpui::prepaint::{
+        clear_committed_hitboxes, on_prepaint_frame_committed, record_native_hitbox_for_frame,
+    };
     use sunrise_gpui::wndproc::handle_native_pointer_message;
     use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP};
@@ -3200,6 +3212,7 @@ fn settings_plugin_toggle_handles_six_rapid_click_and_dblclk_releases_without_de
         "sunrise-plugin-toggle-clear-urls",
         ClipRectF::new(600.0, 400.0, 960.0, 448.0),
     );
+    on_prepaint_frame_committed();
     let settings_clicks_before = native_settings_action_clicks();
     let null_hwnd = HWND(std::ptr::null_mut());
     let lp_row = LPARAM(((420isize & 0xFFFF) << 16) | (720isize & 0xFFFF));
@@ -3249,7 +3262,9 @@ fn chatbar_resting_color_hover_pill_teeter_and_click_spring_animation() {
         reset_chatbar_anim_state_for_tests, sunrise_composer_gift_detour,
         tick_chatbar_animations_dt, trigger_chatbar_click_animation,
     };
-    use sunrise_gpui::prepaint::{clear_committed_hitboxes, record_native_hitbox_for_frame};
+    use sunrise_gpui::prepaint::{
+        clear_committed_hitboxes, on_prepaint_frame_committed, record_native_hitbox_for_frame,
+    };
     use sunrise_gpui::seams::{
         SeamCoordinator, global_seam_coordinator, register_global_seam_coordinator,
     };
@@ -3312,6 +3327,7 @@ fn chatbar_resting_color_hover_pill_teeter_and_click_spring_animation() {
         "sunrise-chatbar-hover-plugin::hover-chat-toggle",
         ClipRectF::new(1100.0, 1280.0, 1132.0, 1312.0),
     );
+    on_prepaint_frame_committed();
 
     unsafe extern "C" fn mock_gift_render(
         out: *mut PhoenixAnyElement,
@@ -5794,7 +5810,8 @@ fn what_has_scrolled_out_of_a_box_cannot_be_clicked() {
     let _guard = GLOBAL_DETOUR_TEST_LOCK.lock();
     use sunrise_gpui::interaction::record_measured_anchor;
     use sunrise_gpui::prepaint::{
-        clear_committed_hitboxes, hit_test_native_clickable, record_native_hitbox_for_frame,
+        clear_committed_hitboxes, hit_test_native_clickable, on_prepaint_frame_committed,
+        record_native_hitbox_for_frame,
     };
     use sunrise_gpui::theme_tokens::current_live_tokens;
     use sunrise_gpui::ui_kit::{SwitchStyleMode, col, resolve_node_tree, switch};
@@ -5817,12 +5834,14 @@ fn what_has_scrolled_out_of_a_box_cannot_be_clicked() {
     );
 
     record_native_hitbox_for_frame("sunrise-vnode-clip-switch", at(90.0));
+    on_prepaint_frame_committed();
     assert_eq!(
         hit_test_native_clickable(20.0, 95.0).as_deref(),
         Some("sunrise-vnode-clip-switch")
     );
     assert_eq!(hit_test_native_clickable(20.0, 110.0), None);
     record_native_hitbox_for_frame("sunrise-vnode-clip-switch", at(120.0));
+    on_prepaint_frame_committed();
     assert_eq!(hit_test_native_clickable(20.0, 130.0), None);
     clear_committed_hitboxes();
 }
@@ -6322,8 +6341,8 @@ fn elements_are_only_clickable_where_discord_leaves_them_visible() {
     };
     use sunrise_gpui::prepaint::{
         DRAWABLE_DIV_BOUNDS_OFFSET, DRAWABLE_DIV_INTERACTIVITY_OFFSET, DRAWABLE_DIV_STATE_READY,
-        clear_committed_hitboxes, hit_test_native_clickable, set_picker_active_fast,
-        sunrise_div_prepaint_detour,
+        clear_committed_hitboxes, hit_test_native_clickable, on_prepaint_frame_committed,
+        set_picker_active_fast, sunrise_div_prepaint_detour,
     };
     use sunrise_gpui::redraw::{clear_window_redraw_for_tests, install_window_redraw_from_locators};
     use sunrise_gpui::settings_shell::make_element_id_name_40;
@@ -6377,6 +6396,7 @@ fn elements_are_only_clickable_where_discord_leaves_them_visible() {
                 std::ptr::null_mut(),
             );
         }
+        on_prepaint_frame_committed();
         [100.0, 120.0].map(|y| hit_test_native_clickable(50.0, y).as_deref() == Some(id))
     };
 
@@ -6448,7 +6468,9 @@ fn a_select_can_be_used_with_the_keyboard() {
         update_native_settings_snapshot,
     };
     use sunrise_gpui::interaction::set_disabled;
-    use sunrise_gpui::prepaint::{clear_committed_hitboxes, record_native_hitbox_for_frame};
+    use sunrise_gpui::prepaint::{
+        clear_committed_hitboxes, on_prepaint_frame_committed, record_native_hitbox_for_frame,
+    };
     use sunrise_gpui::theme_tokens::{current_live_tokens, set_reduced_motion_override_for_tests};
     use sunrise_gpui::wndproc::{
         InputRouter, global_input_router, handle_native_pointer_message,
@@ -6537,6 +6559,7 @@ fn a_select_can_be_used_with_the_keyboard() {
     };
     let _ = render();
     record_native_hitbox_for_frame(FIELD, ClipRectF::new(10.0, 10.0, 200.0, 50.0));
+    on_prepaint_frame_committed();
     assert!(!send(WM_KEYDOWN, DOWN), "a select that was never clicked takes no keys");
 
     click(20);
@@ -7952,8 +7975,8 @@ fn visit_committed_bounds_matches_legacy_bounds_tree_snapshot_occlusion() {
     use sunrise_gpui::prepaint::{
         clear_committed_hitboxes, install_div_prepaint_orig_ptr,
         install_stateful_div_paint_orig_ptr, list_committed_close_hitboxes,
-        list_committed_hitboxes, list_committed_picker_elements, set_picker_active_fast,
-        visit_committed_bounds,
+        list_committed_hitboxes, list_committed_picker_elements, on_prepaint_frame_committed,
+        set_picker_active_fast, visit_committed_bounds,
     };
 
     install_div_prepaint_orig_ptr(mock_div_prepaint_noop as *mut c_void);
@@ -7980,6 +8003,7 @@ fn visit_committed_bounds_matches_legacy_bounds_tree_snapshot_occlusion() {
     MockPrepaintDiv::new("channel-dropdown-list", [680.0, 90.0, 180.0, 160.0]).prepaint(app_ptr);
     MockPrepaintDiv::new("us-panel-content", [120.0, 420.0, 300.0, 150.0]).prepaint(app_ptr);
     MockPrepaintDiv::new("zero-area-modal", [20.0, 20.0, 0.0, 50.0]).prepaint(app_ptr);
+    on_prepaint_frame_committed();
 
     // Sanity check: all three stores are populated.
     assert!(!list_committed_hitboxes().is_empty());
@@ -8248,5 +8272,142 @@ fn ui_registries_and_handler_owners_are_scoped_by_plugin_id() {
     unregister_handler_owners_for_plugin("plugin-a");
     assert_eq!(lookup_handler_owner(shared_hid), None);
 }
+
+#[test]
+fn prepaint_staged_updates_commit_atomically_without_blocking_readers_and_enforce_caps() {
+    let _guard = GLOBAL_DETOUR_TEST_LOCK.lock();
+    use sunrise_gpui::prepaint::{
+        clear_committed_hitboxes, clear_settings_hitboxes, committed_hitbox_count,
+        hit_test_native_clickable, hit_test_picker_live_element, list_committed_close_hitboxes,
+        list_committed_hitboxes, list_committed_picker_elements, on_prepaint_frame_committed,
+        record_native_hitbox_for_frame, record_picker_element_for_frame,
+        record_settings_close_hitbox_for_frame, remove_chatbar_hitbox, set_picker_active_fast,
+        visit_committed_bounds,
+    };
+
+    clear_committed_hitboxes();
+    set_picker_active_fast(true);
+
+    // 1. Staged updates are invisible until on_prepaint_frame_committed().
+    record_native_hitbox_for_frame(
+        "sunrise-chatbar-staged-btn",
+        ClipRectF::new(10.0, 10.0, 50.0, 50.0),
+    );
+    record_settings_close_hitbox_for_frame(
+        "user-settings-close",
+        ClipRectF::new(900.0, 20.0, 932.0, 52.0),
+    );
+    record_picker_element_for_frame("picker-staged-row", ClipRectF::new(100.0, 100.0, 200.0, 140.0));
+    assert_eq!(committed_hitbox_count(), 0);
+    assert!(list_committed_close_hitboxes().is_empty());
+    assert!(list_committed_picker_elements().is_empty());
+    assert_eq!(hit_test_native_clickable(25.0, 25.0), None);
+    assert_eq!(hit_test_picker_live_element(150.0, 120.0), None);
+
+    on_prepaint_frame_committed();
+    assert_eq!(committed_hitbox_count(), 1);
+    assert_eq!(list_committed_close_hitboxes().len(), 1);
+    assert_eq!(list_committed_picker_elements().len(), 1);
+    assert_eq!(
+        hit_test_native_clickable(25.0, 25.0).as_deref(),
+        Some("sunrise-chatbar-staged-btn")
+    );
+    assert_eq!(
+        hit_test_picker_live_element(150.0, 120.0)
+            .as_ref()
+            .map(|e| e.element_id.as_str()),
+        Some("picker-staged-row")
+    );
+
+    // 2. Recording during an active PREPAINT_STORE read lock (visit_committed_bounds) must not
+    // block or deadlock, and must not mutate the committed snapshot mid-read.
+    let mut visited_count = 0usize;
+    let mut recorded_while_reading = false;
+    visit_committed_bounds(|_, _| {
+        visited_count += 1;
+        if !recorded_while_reading {
+            record_native_hitbox_for_frame(
+                "sunrise-chatbar-staged-btn",
+                ClipRectF::new(200.0, 200.0, 240.0, 240.0),
+            );
+            record_settings_close_hitbox_for_frame(
+                "us-close",
+                ClipRectF::new(940.0, 20.0, 972.0, 52.0),
+            );
+            record_picker_element_for_frame(
+                "picker-staged-row-2",
+                ClipRectF::new(300.0, 300.0, 400.0, 340.0),
+            );
+            recorded_while_reading = true;
+        }
+    });
+    assert_eq!(visited_count, 3);
+    assert!(recorded_while_reading);
+    // Still shows the previous committed rect until frame commit.
+    assert_eq!(
+        hit_test_native_clickable(25.0, 25.0).as_deref(),
+        Some("sunrise-chatbar-staged-btn")
+    );
+    assert_eq!(hit_test_native_clickable(220.0, 220.0), None);
+
+    on_prepaint_frame_committed();
+    assert_eq!(hit_test_native_clickable(25.0, 25.0), None);
+    assert_eq!(
+        hit_test_native_clickable(220.0, 220.0).as_deref(),
+        Some("sunrise-chatbar-staged-btn")
+    );
+    assert_eq!(list_committed_close_hitboxes().len(), 2);
+    assert_eq!(list_committed_picker_elements().len(), 2);
+
+    // 3. Clear/remove helpers synchronize staging and committed store so cleared entries
+    // cannot reappear on the next commit.
+    record_native_hitbox_for_frame(
+        "sunrise-plugin-toggle-clear-me",
+        ClipRectF::new(10.0, 10.0, 80.0, 40.0),
+    );
+    record_native_hitbox_for_frame(
+        "sunrise-chatbar-remove-me",
+        ClipRectF::new(10.0, 60.0, 80.0, 90.0),
+    );
+    record_picker_element_for_frame("picker-clear-me", ClipRectF::new(10.0, 100.0, 80.0, 130.0));
+    clear_settings_hitboxes();
+    remove_chatbar_hitbox("remove-me");
+    set_picker_active_fast(false);
+    on_prepaint_frame_committed();
+    let hitboxes = list_committed_hitboxes();
+    assert!(!hitboxes.iter().any(|h| h.element_id == "sunrise-plugin-toggle-clear-me"));
+    assert!(!hitboxes.iter().any(|h| h.element_id == "sunrise-chatbar-remove-me"));
+    assert!(list_committed_picker_elements().is_empty());
+
+    // 4. Cap enforcement: 512 native hitboxes, 16 close hitboxes, 4,096 picker elements.
+    clear_committed_hitboxes();
+    set_picker_active_fast(true);
+    for i in 0..600usize {
+        record_native_hitbox_for_frame(
+            &format!("sunrise-chatbar-cap-{i:04}"),
+            ClipRectF::new(0.0, i as f32, 20.0, i as f32 + 10.0),
+        );
+    }
+    for i in 0..24usize {
+        record_settings_close_hitbox_for_frame(
+            &format!("user-settings-close-{i:02}"),
+            ClipRectF::new(0.0, i as f32, 20.0, i as f32 + 10.0),
+        );
+    }
+    for i in 0..4200usize {
+        record_picker_element_for_frame(
+            &format!("picker-cap-{i:04}"),
+            ClipRectF::new(0.0, i as f32, 20.0, i as f32 + 10.0),
+        );
+    }
+    on_prepaint_frame_committed();
+    assert_eq!(committed_hitbox_count(), 512);
+    assert_eq!(list_committed_close_hitboxes().len(), 16);
+    assert_eq!(list_committed_picker_elements().len(), 4096);
+
+    set_picker_active_fast(false);
+    clear_committed_hitboxes();
+}
+
 
 

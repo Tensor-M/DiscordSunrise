@@ -2336,7 +2336,7 @@ mod tests {
         use sunrise_gpui::prepaint::{
             clear_committed_hitboxes, install_div_prepaint_orig_ptr,
             list_committed_close_hitboxes, list_committed_hitboxes,
-            list_committed_picker_elements, set_picker_active_fast,
+            list_committed_picker_elements, on_prepaint_frame_committed, set_picker_active_fast,
         };
         use sunrise_gpui::test_support::{MockPrepaintDiv, mock_div_prepaint_noop};
 
@@ -2349,6 +2349,7 @@ mod tests {
         MockPrepaintDiv::new("user-settings-close", [900.0, 40.0, 32.0, 32.0]).prepaint(app_ptr);
         MockPrepaintDiv::new("popover-actions", [200.0, 200.0, 120.0, 80.0]).prepaint(app_ptr);
         MockPrepaintDiv::new("message-row-1", [40.0, 40.0, 300.0, 32.0]).prepaint(app_ptr);
+        on_prepaint_frame_committed();
 
         let gpui = GpuiSubsystem::new(LocatorTable::default(), None);
         {

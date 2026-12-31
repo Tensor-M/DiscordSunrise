@@ -69,6 +69,51 @@ struct Painted {
     has_close: bool,
 }
 
+#[derive(Clone, Copy)]
+struct StagedHitbox {
+    rect: ClipRectF,
+    is_over_cover: bool,
+    epoch: u64,
+    removed: bool,
+}
+
+#[derive(Clone, Copy)]
+struct StagedRect {
+    rect: ClipRectF,
+    epoch: u64,
+}
+
+struct PrepaintStagingStore {
+    epoch: u64,
+    hitboxes: FxHashMap<String, StagedHitbox>,
+    close_hitboxes: FxHashMap<String, StagedRect>,
+    picker_elements: FxHashMap<String, StagedRect>,
+    dirty_hitboxes: bool,
+    dirty_close: bool,
+    dirty_picker: bool,
+}
+
+impl PrepaintStagingStore {
+    fn new() -> Self {
+        Self {
+            epoch: 1,
+            hitboxes: FxHashMap::default(),
+            close_hitboxes: FxHashMap::default(),
+            picker_elements: FxHashMap::default(),
+            dirty_hitboxes: false,
+            dirty_close: false,
+            dirty_picker: false,
+        }
+    }
+
+    fn advance_epoch(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.epoch = 1;
+        }
+    }
+}
+
 #[derive(Default)]
 struct PrepaintFrameStore {
     hitboxes: FxHashMap<String, Hitbox>,
@@ -79,11 +124,6 @@ struct PrepaintFrameStore {
     chatbar_frame_gen: u64,
     slot_frame_gen: u64,
     close_frame_gen: u64,
-    saw_any_div: bool,
-    saw_settings_div: bool,
-    saw_chatbar_div: bool,
-    saw_slot_div: bool,
-    saw_close_div: bool,
     settings_modal_ever_seen: bool,
     settings_modal_absent_frames: u32,
     /// Discord's settings or a dialog are open on top of the chat.
@@ -115,10 +155,10 @@ impl PrepaintFrameStore {
             all_divs: ALL_PAINTED_DIVS.swap(0, Ordering::Relaxed),
             has_modal: SETTINGS_DIV_SEEN.swap(false, Ordering::Relaxed),
             has_cover: COVER_SEEN.swap(false, Ordering::Relaxed),
-            has_settings: std::mem::take(&mut self.saw_settings_div),
-            has_chatbar: std::mem::take(&mut self.saw_chatbar_div),
-            has_slot: std::mem::take(&mut self.saw_slot_div),
-            has_close: std::mem::take(&mut self.saw_close_div),
+            has_settings: SAW_SETTINGS_DIV.swap(false, Ordering::Relaxed),
+            has_chatbar: SAW_CHATBAR_DIV.swap(false, Ordering::Relaxed),
+            has_slot: SAW_SLOT_DIV.swap(false, Ordering::Relaxed),
+            has_close: SAW_CLOSE_DIV.swap(false, Ordering::Relaxed),
         };
         self.is_chat_covered |= painted.has_cover;
         self.settings_modal_ever_seen |= painted.has_modal;
@@ -206,6 +246,11 @@ static PAINTED_DIVS: AtomicU32 = AtomicU32::new(0);
 static ALL_PAINTED_DIVS: AtomicU32 = AtomicU32::new(0);
 static SETTINGS_DIV_SEEN: AtomicBool = AtomicBool::new(false);
 static COVER_SEEN: AtomicBool = AtomicBool::new(false);
+static SAW_ANY_DIV: AtomicBool = AtomicBool::new(false);
+static SAW_SETTINGS_DIV: AtomicBool = AtomicBool::new(false);
+static SAW_CHATBAR_DIV: AtomicBool = AtomicBool::new(false);
+static SAW_SLOT_DIV: AtomicBool = AtomicBool::new(false);
+static SAW_CLOSE_DIV: AtomicBool = AtomicBool::new(false);
 /// Discord draws its popout windows as frames of their own.
 static FRAME_WINDOW: AtomicUsize = AtomicUsize::new(0);
 static SETTINGS_WINDOW: AtomicUsize = AtomicUsize::new(0);
@@ -213,12 +258,105 @@ static SETTINGS_WINDOW: AtomicUsize = AtomicUsize::new(0);
 static FULL_RENDER_DUE: Mutex<Option<Instant>> = Mutex::new(None);
 /// Set until the render we wait for starts to paint.
 static RENDER_AWAITED: AtomicBool = AtomicBool::new(false);
+/// Lock ordering: always acquire `STAGING_STORE` before `PREPAINT_STORE`.
+/// Readers only lock `PREPAINT_STORE`; paint detours only lock `STAGING_STORE`.
+static STAGING_STORE: OnceLock<Mutex<PrepaintStagingStore>> = OnceLock::new();
 static PREPAINT_STORE: OnceLock<RwLock<PrepaintFrameStore>> = OnceLock::new();
 static PLUGIN_CLICK_CALLBACK: Mutex<Option<Arc<dyn Fn(HandlerId) + Send + Sync>>> =
     Mutex::new(None);
 
+fn staging() -> &'static Mutex<PrepaintStagingStore> {
+    STAGING_STORE.get_or_init(|| Mutex::new(PrepaintStagingStore::new()))
+}
+
 fn store() -> &'static RwLock<PrepaintFrameStore> {
     PREPAINT_STORE.get_or_init(|| RwLock::new(PrepaintFrameStore::default()))
+}
+
+fn commit_staged_into(staging: &mut PrepaintStagingStore, guard: &mut PrepaintFrameStore) {
+    let epoch = staging.epoch;
+    if staging.dirty_hitboxes {
+        for (id, staged) in &staging.hitboxes {
+            if staged.epoch != epoch {
+                continue;
+            }
+            if staged.removed {
+                guard.hitboxes.remove(id.as_str());
+                continue;
+            }
+            let gen_id = match hitbox_group(id) {
+                HitboxGroup::Chatbar => guard.chatbar_frame_gen,
+                HitboxGroup::Slot => guard.slot_frame_gen,
+                HitboxGroup::Settings => guard.settings_frame_gen,
+            };
+            if let Some(existing) = guard.hitboxes.get_mut(id.as_str()) {
+                existing.rect = staged.rect;
+                existing.generation = gen_id;
+                existing.is_over_cover = staged.is_over_cover;
+            } else if guard.hitboxes.len() < MAX_TRACKED_HITBOXES {
+                guard.hitboxes.insert(
+                    id.clone(),
+                    Hitbox {
+                        rect: staged.rect,
+                        generation: gen_id,
+                        is_over_cover: staged.is_over_cover,
+                    },
+                );
+            }
+        }
+        staging.dirty_hitboxes = false;
+    }
+    if staging.dirty_close {
+        let close_gen = guard.close_frame_gen;
+        for (id, staged) in &staging.close_hitboxes {
+            if staged.epoch != epoch {
+                continue;
+            }
+            if let Some(existing) = guard.close_hitboxes.get_mut(id.as_str()) {
+                *existing = (staged.rect, close_gen);
+            } else if guard.close_hitboxes.len() < 16 {
+                guard
+                    .close_hitboxes
+                    .insert(id.clone(), (staged.rect, close_gen));
+            }
+        }
+        staging.dirty_close = false;
+    }
+    if staging.dirty_picker {
+        let frame_gen = guard.frame_gen;
+        for (id, staged) in &staging.picker_elements {
+            if staged.epoch != epoch {
+                continue;
+            }
+            if let Some(existing) = guard.picker_elements.get_mut(id.as_str()) {
+                *existing = (staged.rect, frame_gen);
+            } else if guard.picker_elements.len() < MAX_TRACKED_PICKER_ELEMENTS {
+                guard
+                    .picker_elements
+                    .insert(id.clone(), (staged.rect, frame_gen));
+            }
+        }
+        staging.dirty_picker = false;
+    }
+    staging.advance_epoch();
+}
+
+fn prune_staging_to_committed(staging: &mut PrepaintStagingStore, guard: &PrepaintFrameStore) {
+    if staging.hitboxes.len() != guard.hitboxes.len() {
+        staging
+            .hitboxes
+            .retain(|id, _| guard.hitboxes.contains_key(id.as_str()));
+    }
+    if staging.close_hitboxes.len() != guard.close_hitboxes.len() {
+        staging
+            .close_hitboxes
+            .retain(|id, _| guard.close_hitboxes.contains_key(id.as_str()));
+    }
+    if staging.picker_elements.len() != guard.picker_elements.len() {
+        staging
+            .picker_elements
+            .retain(|id, _| guard.picker_elements.contains_key(id.as_str()));
+    }
 }
 
 pub fn div_prepaint_hook_target() -> *const c_void {
@@ -248,9 +386,11 @@ pub fn is_stateful_div_paint_hook_installed() -> bool {
 pub fn set_picker_active_fast(active: bool) {
     let prev = PICKER_ACTIVE_FAST.swap(active, Ordering::AcqRel);
     if prev && !active {
-        if let Some(mut guard) = store().try_write() {
-            guard.picker_elements.clear();
-        }
+        let mut staging = staging().lock();
+        staging.picker_elements.clear();
+        staging.dirty_picker = false;
+        let mut guard = store().write();
+        guard.picker_elements.clear();
     }
 }
 
@@ -278,71 +418,89 @@ pub fn record_native_hitbox_for_frame(element_id: &str, rect: ClipRectF) {
     {
         return;
     }
-    {
-        let mut guard = store().write();
-        guard.saw_any_div = true;
-        let gen_id = match hitbox_group(element_id) {
-            HitboxGroup::Chatbar => {
-                guard.saw_chatbar_div = true;
-                guard.chatbar_frame_gen
-            }
-            HitboxGroup::Slot => {
-                guard.saw_slot_div = true;
-                guard.slot_frame_gen
-            }
-            HitboxGroup::Settings => {
-                guard.saw_settings_div = true;
-                guard.settings_frame_gen
-            }
-        };
-        if is_legacy_settings_union_row_id(element_id) {
-            if let Some(existing) = guard.hitboxes.get_mut(element_id) {
-                if existing.generation == gen_id {
-                    existing.rect = ClipRectF::new(
-                        existing.rect.left.min(rect.left),
-                        existing.rect.top.min(rect.top),
-                        existing.rect.right.max(rect.right),
-                        existing.rect.bottom.max(rect.bottom),
-                    );
-                    return;
-                }
-            }
+    SAW_ANY_DIV.store(true, Ordering::Relaxed);
+    match hitbox_group(element_id) {
+        HitboxGroup::Chatbar => SAW_CHATBAR_DIV.store(true, Ordering::Relaxed),
+        HitboxGroup::Slot => SAW_SLOT_DIV.store(true, Ordering::Relaxed),
+        HitboxGroup::Settings => SAW_SETTINGS_DIV.store(true, Ordering::Relaxed),
+    }
+    let is_over_cover = COVER_SEEN.load(Ordering::Relaxed);
+    let mut staging = staging().lock();
+    let epoch = staging.epoch;
+    if let Some(existing) = staging.hitboxes.get_mut(element_id) {
+        if is_legacy_settings_union_row_id(element_id)
+            && existing.epoch == epoch
+            && !existing.removed
+        {
+            existing.rect = ClipRectF::new(
+                existing.rect.left.min(rect.left),
+                existing.rect.top.min(rect.top),
+                existing.rect.right.max(rect.right),
+                existing.rect.bottom.max(rect.bottom),
+            );
+            staging.dirty_hitboxes = true;
+            return;
         }
-        if guard.hitboxes.len() < MAX_TRACKED_HITBOXES || guard.hitboxes.contains_key(element_id) {
-            let hitbox = Hitbox {
+        existing.rect = rect;
+        existing.is_over_cover = is_over_cover;
+        existing.epoch = epoch;
+        existing.removed = false;
+        staging.dirty_hitboxes = true;
+    } else if staging.hitboxes.len() < MAX_TRACKED_HITBOXES {
+        staging.hitboxes.insert(
+            element_id.to_owned(),
+            StagedHitbox {
                 rect,
-                generation: gen_id,
-                is_over_cover: COVER_SEEN.load(Ordering::Relaxed),
-            };
-            guard.hitboxes.insert(element_id.to_owned(), hitbox);
-        }
+                is_over_cover,
+                epoch,
+                removed: false,
+            },
+        );
+        staging.dirty_hitboxes = true;
+    }
+}
+
+fn remove_native_hitbox_for_frame(element_id: &str) {
+    SAW_ANY_DIV.store(true, Ordering::Relaxed);
+    let mut staging = staging().lock();
+    let epoch = staging.epoch;
+    if let Some(existing) = staging.hitboxes.get_mut(element_id) {
+        existing.removed = true;
+        existing.epoch = epoch;
+        staging.dirty_hitboxes = true;
     }
 }
 
 pub fn record_settings_close_hitbox_for_frame(element_id: &str, rect: ClipRectF) {
-    {
-        let mut guard = store().write();
-        guard.saw_any_div = true;
-        guard.saw_close_div = true;
-        let gen_id = guard.close_frame_gen;
-        if guard.close_hitboxes.len() < 16 || guard.close_hitboxes.contains_key(element_id) {
-            guard
-                .close_hitboxes
-                .insert(element_id.to_owned(), (rect, gen_id));
-        }
+    SAW_ANY_DIV.store(true, Ordering::Relaxed);
+    SAW_CLOSE_DIV.store(true, Ordering::Relaxed);
+    let mut staging = staging().lock();
+    let epoch = staging.epoch;
+    if let Some(existing) = staging.close_hitboxes.get_mut(element_id) {
+        existing.rect = rect;
+        existing.epoch = epoch;
+        staging.dirty_close = true;
+    } else if staging.close_hitboxes.len() < 16 {
+        staging
+            .close_hitboxes
+            .insert(element_id.to_owned(), StagedRect { rect, epoch });
+        staging.dirty_close = true;
     }
 }
 
 pub fn record_picker_element_for_frame(element_id: &str, rect: ClipRectF) {
-    if let Some(mut guard) = store().try_write() {
-        guard.saw_any_div = true;
-        let gen_id = guard.frame_gen;
-        if guard.picker_elements.len() < MAX_TRACKED_PICKER_ELEMENTS
-            || guard.picker_elements.contains_key(element_id)
-        {
-            guard
+    if let Some(mut staging) = staging().try_lock() {
+        SAW_ANY_DIV.store(true, Ordering::Relaxed);
+        let epoch = staging.epoch;
+        if let Some(existing) = staging.picker_elements.get_mut(element_id) {
+            existing.rect = rect;
+            existing.epoch = epoch;
+            staging.dirty_picker = true;
+        } else if staging.picker_elements.len() < MAX_TRACKED_PICKER_ELEMENTS {
+            staging
                 .picker_elements
-                .insert(element_id.to_owned(), (rect, gen_id));
+                .insert(element_id.to_owned(), StagedRect { rect, epoch });
+            staging.dirty_picker = true;
         }
     }
 }
@@ -364,16 +522,24 @@ pub fn note_settings_modal_div_painted(is_settings_div: bool) {
 }
 
 pub fn on_prepaint_frame_committed() {
+    if !SAW_ANY_DIV.load(Ordering::Relaxed)
+        && ALL_PAINTED_DIVS.load(Ordering::Relaxed) == 0
+        && PAINTED_DIVS.load(Ordering::Relaxed) == 0
+    {
+        return;
+    }
     let mut is_page_closed = false;
     let mut render_all_in = None;
     let painted;
     {
+        let mut staging = staging().lock();
         let mut guard = store().write();
         painted = guard.take_painted();
-        let has_any = std::mem::take(&mut guard.saw_any_div);
+        let has_any = SAW_ANY_DIV.swap(false, Ordering::Relaxed);
         if !has_any && painted.all_divs == 0 && painted.divs == 0 {
             return;
         }
+        commit_staged_into(&mut staging, &mut guard);
         let is_large = painted.all_divs >= MIN_FULL_FRAME_DIVS;
         let is_page_active = is_sunrise_settings_page_active();
         let is_settings_window =
@@ -427,6 +593,7 @@ pub fn on_prepaint_frame_committed() {
             }
         }
         guard.age_hitboxes(&painted);
+        prune_staging_to_committed(&mut staging, &guard);
     }
     if is_page_closed {
         crate::native_settings::deactivate_sunrise_settings_page();
@@ -479,10 +646,14 @@ fn start_full_render() -> bool {
     if !crate::redraw::refresh_windows_now() {
         return false;
     }
+    let mut staging = staging().lock();
     let mut guard = store().write();
     // What was painted before we asked does not count, even if Phoenix has yet to show it.
     let painted = guard.take_painted();
+    SAW_ANY_DIV.store(false, Ordering::Relaxed);
+    commit_staged_into(&mut staging, &mut guard);
     guard.age_hitboxes(&painted);
+    prune_staging_to_committed(&mut staging, &guard);
     guard.full_render_sent = Some(Instant::now());
     await_render();
     true
@@ -542,6 +713,11 @@ pub fn expect_full_frame_for_tests() {
 /// Only for leaving the settings page. While it is open its hitboxes are replaced as it paints;
 /// clearing them earlier would drop clicks until the next frame.
 pub fn clear_settings_hitboxes() {
+    let mut staging = staging().lock();
+    staging
+        .hitboxes
+        .retain(|id, _| hitbox_group(id) != HitboxGroup::Settings);
+    SAW_SETTINGS_DIV.store(false, Ordering::Relaxed);
     store()
         .write()
         .hitboxes
@@ -549,28 +725,36 @@ pub fn clear_settings_hitboxes() {
 }
 
 pub fn remove_chatbar_hitbox(button_id: &str) {
-    store()
-        .write()
-        .hitboxes
-        .remove(&format!("sunrise-chatbar-{button_id}"));
+    let key = format!("sunrise-chatbar-{button_id}");
+    let mut staging = staging().lock();
+    staging.hitboxes.remove(&key);
+    store().write().hitboxes.remove(&key);
 }
 
 pub fn clear_committed_hitboxes() {
+    let mut staging = staging().lock();
+    staging.hitboxes.clear();
+    staging.close_hitboxes.clear();
+    staging.picker_elements.clear();
+    staging.dirty_hitboxes = false;
+    staging.dirty_close = false;
+    staging.dirty_picker = false;
+    staging.advance_epoch();
     let mut guard = store().write();
     guard.hitboxes.clear();
     guard.close_hitboxes.clear();
     guard.picker_elements.clear();
-    guard.saw_any_div = false;
-    guard.saw_settings_div = false;
-    guard.saw_chatbar_div = false;
-    guard.saw_slot_div = false;
-    guard.saw_close_div = false;
     guard.settings_modal_ever_seen = false;
     guard.settings_modal_absent_frames = 0;
     guard.is_chat_covered = false;
     guard.is_pointer_in_chat = false;
     guard.full_render_sent = None;
     guard.full_render_done_at = None;
+    SAW_ANY_DIV.store(false, Ordering::Relaxed);
+    SAW_SETTINGS_DIV.store(false, Ordering::Relaxed);
+    SAW_CHATBAR_DIV.store(false, Ordering::Relaxed);
+    SAW_SLOT_DIV.store(false, Ordering::Relaxed);
+    SAW_CLOSE_DIV.store(false, Ordering::Relaxed);
     PAINTED_DIVS.store(0, Ordering::Relaxed);
     ALL_PAINTED_DIVS.store(0, Ordering::Relaxed);
     SETTINGS_DIV_SEEN.store(false, Ordering::Relaxed);
@@ -973,9 +1157,7 @@ unsafe fn record_drawable_div_hitbox(
             crate::interaction::record_measured_anchor(key, rect);
             match visible_part(rect, crate::redraw::current_content_mask(window)) {
                 Some(visible) => record_native_hitbox_for_frame(key, visible),
-                None => {
-                    store().write().hitboxes.remove(key);
-                }
+                None => remove_native_hitbox_for_frame(key),
             }
         }
         if track_close {
