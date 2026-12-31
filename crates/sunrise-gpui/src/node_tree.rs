@@ -1194,7 +1194,7 @@ mod tests {
             op: GuiMutationOp::Hide,
             priority: 0,
             enabled: true,
-        });
+        }).unwrap();
 
         let saved_current = CURRENT.load(Ordering::Relaxed);
 
