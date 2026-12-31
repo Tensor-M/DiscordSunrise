@@ -245,7 +245,9 @@ mod tests {
     fn a_node_gets_a_ruler_along_with_what_is_added() {
         let engine = GuiMutationEngine::new();
         let planned = |hide_below: Option<f32>| {
-            engine.register_rule(rule(ElementSelector::parse("#account-row"), hide_below));
+            engine
+                .register_rule(rule(ElementSelector::parse("#account-row"), hide_below))
+                .unwrap();
             let mut plan = NodePlan::default();
             engine.plan_node(&[("account-row", true)], &mut plan);
             plan.hosts.iter().map(|(host, _)| *host).collect::<Vec<_>>()
@@ -259,7 +261,7 @@ mod tests {
         let engine = GuiMutationEngine::new();
         let mut row = rule(ElementSelector::parse("#inbox-body"), Some(320.0));
         row.rule_id = "narrow-div".to_owned();
-        engine.register_rule(row);
+        engine.register_rule(row).unwrap();
         let host = Arc::new(SimulatedPhoenixHostOps::new(64));
         let materializer =
             VNodeMaterializer::new(host.clone(), StyleRefinementPatcher::canonical());
