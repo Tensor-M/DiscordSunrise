@@ -297,14 +297,16 @@ mod tests {
                 settings_defs: Vec::new(),
                 settings_values: Default::default(),
             });
-            gpui.mutations.register_rule(GuiMutationRule {
-                rule_id: format!("{id}:hide:0"),
-                plugin_id: id.to_owned(),
-                selector: ElementSelector::parse(&format!("#{id}-place")),
-                op: GuiMutationOp::Hide,
-                priority: 0,
-                enabled: true,
-            });
+            gpui.mutations
+                .register_rule(GuiMutationRule {
+                    rule_id: format!("{id}:hide:0"),
+                    plugin_id: id.to_owned(),
+                    selector: ElementSelector::parse(&format!("#{id}-place")),
+                    op: GuiMutationOp::Hide,
+                    priority: 0,
+                    enabled: true,
+                })
+                .unwrap();
             let button = format!("{id}-button");
             gpui.chatbar.upsert_button(ChatbarButtonSpec::custom_svg(button, id, "", "", None, false, None));
         }

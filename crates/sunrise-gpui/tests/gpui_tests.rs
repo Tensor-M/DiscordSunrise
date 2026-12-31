@@ -1733,49 +1733,57 @@ fn universal_gui_mutation_engine_prepend_append_insert_replace_hide_and_patch_st
         ..Default::default()
     }];
 
-    engine.register_rule(GuiMutationRule {
-        rule_id: "r-append".to_owned(),
-        plugin_id: "silent-typing".to_owned(),
-        selector: ElementSelector::parse("#chat-actions"),
-        op: GuiMutationOp::Append {
-            root: 1,
-            nodes: badge_node.clone(),
-        },
-        priority: 10,
-        enabled: true,
-    });
-    engine.register_rule(GuiMutationRule {
-        rule_id: "r-prepend".to_owned(),
-        plugin_id: "silent-typing".to_owned(),
-        selector: ElementSelector::parse("#chat-actions"),
-        op: GuiMutationOp::Prepend {
-            root: 1,
-            nodes: badge_node.clone(),
-        },
-        priority: 5,
-        enabled: true,
-    });
-    engine.register_rule(GuiMutationRule {
-        rule_id: "r-style".to_owned(),
-        plugin_id: "custom-theme".to_owned(),
-        selector: ElementSelector::parse(r#"[id^="message-row-"]"#),
-        op: GuiMutationOp::PatchStyle {
-            style: StyleProps {
-                padding: Some(Edges::all(8.0)),
-                ..Default::default()
+    engine
+        .register_rule(GuiMutationRule {
+            rule_id: "r-append".to_owned(),
+            plugin_id: "silent-typing".to_owned(),
+            selector: ElementSelector::parse("#chat-actions"),
+            op: GuiMutationOp::Append {
+                root: 1,
+                nodes: badge_node.clone(),
             },
-        },
-        priority: 1,
-        enabled: true,
-    });
-    engine.register_rule(GuiMutationRule {
-        rule_id: "r-hide".to_owned(),
-        plugin_id: "declutter".to_owned(),
-        selector: ElementSelector::parse("#gift-button"),
-        op: GuiMutationOp::Hide,
-        priority: 1,
-        enabled: true,
-    });
+            priority: 10,
+            enabled: true,
+        })
+        .unwrap();
+    engine
+        .register_rule(GuiMutationRule {
+            rule_id: "r-prepend".to_owned(),
+            plugin_id: "silent-typing".to_owned(),
+            selector: ElementSelector::parse("#chat-actions"),
+            op: GuiMutationOp::Prepend {
+                root: 1,
+                nodes: badge_node.clone(),
+            },
+            priority: 5,
+            enabled: true,
+        })
+        .unwrap();
+    engine
+        .register_rule(GuiMutationRule {
+            rule_id: "r-style".to_owned(),
+            plugin_id: "custom-theme".to_owned(),
+            selector: ElementSelector::parse(r#"[id^="message-row-"]"#),
+            op: GuiMutationOp::PatchStyle {
+                style: StyleProps {
+                    padding: Some(Edges::all(8.0)),
+                    ..Default::default()
+                },
+            },
+            priority: 1,
+            enabled: true,
+        })
+        .unwrap();
+    engine
+        .register_rule(GuiMutationRule {
+            rule_id: "r-hide".to_owned(),
+            plugin_id: "declutter".to_owned(),
+            selector: ElementSelector::parse("#gift-button"),
+            op: GuiMutationOp::Hide,
+            priority: 1,
+            enabled: true,
+        })
+        .unwrap();
     assert!(are_dom_mutations_active());
 
     let mut actions_div = [0u8; PHOENIX_DIV_SIZE];
@@ -2172,14 +2180,16 @@ fn us_content_hdr_theme_unwrap_div_request_layout_and_chatbar_rc_vtable() {
     register_global_seam_coordinator(seams);
     clear_composer_gift_orig_ptr();
 
-    engine.register_rule(GuiMutationRule {
-        rule_id: "hide-target".to_owned(),
-        plugin_id: "test-plugin".to_owned(),
-        selector: ElementSelector::parse("#apps-button"),
-        op: GuiMutationOp::Hide,
-        priority: 1,
-        enabled: true,
-    });
+    engine
+        .register_rule(GuiMutationRule {
+            rule_id: "hide-target".to_owned(),
+            plugin_id: "test-plugin".to_owned(),
+            selector: ElementSelector::parse("#apps-button"),
+            op: GuiMutationOp::Hide,
+            priority: 1,
+            enabled: true,
+        })
+        .unwrap();
 
     static DIV_LAYOUT_CALLS: AtomicUsize = AtomicUsize::new(0);
     unsafe extern "C" fn mock_div_req_layout(
@@ -8202,22 +8212,26 @@ fn ui_registries_and_handler_owners_are_scoped_by_plugin_id() {
 
     // 2. GuiMutationEngine scoped by (plugin_id, rule_id)
     let engine = GuiMutationEngine::new();
-    engine.register_rule(GuiMutationRule {
-        rule_id: "shared-rule".to_owned(),
-        plugin_id: "plugin-a".to_owned(),
-        selector: ElementSelector::exact("target-a"),
-        op: GuiMutationOp::Hide,
-        priority: 0,
-        enabled: true,
-    });
-    engine.register_rule(GuiMutationRule {
-        rule_id: "shared-rule".to_owned(),
-        plugin_id: "plugin-b".to_owned(),
-        selector: ElementSelector::exact("target-b"),
-        op: GuiMutationOp::Hide,
-        priority: 0,
-        enabled: true,
-    });
+    engine
+        .register_rule(GuiMutationRule {
+            rule_id: "shared-rule".to_owned(),
+            plugin_id: "plugin-a".to_owned(),
+            selector: ElementSelector::exact("target-a"),
+            op: GuiMutationOp::Hide,
+            priority: 0,
+            enabled: true,
+        })
+        .unwrap();
+    engine
+        .register_rule(GuiMutationRule {
+            rule_id: "shared-rule".to_owned(),
+            plugin_id: "plugin-b".to_owned(),
+            selector: ElementSelector::exact("target-b"),
+            op: GuiMutationOp::Hide,
+            priority: 0,
+            enabled: true,
+        })
+        .unwrap();
     assert_eq!(engine.rule_count(), 2);
     assert!(engine.set_rule_enabled("plugin-b", "shared-rule", false));
     assert_eq!(engine.match_element_id("target-a").len(), 1);

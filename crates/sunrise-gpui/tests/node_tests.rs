@@ -448,7 +448,7 @@ fn rules_reach_nodes_by_any_of_their_names() {
             Named { label: Some(name), children: 2, ..Default::default() },
         ]
     };
-    discord.engine.register_rule(rule("add", "#account-row", append("A")));
+    discord.engine.register_rule(rule("add", "#account-row", append("A"))).unwrap();
     for named in named(ACCOUNT) {
         let children = draw(node(named)).unwrap();
         assert_eq!(children.len(), 3);
@@ -474,7 +474,7 @@ fn additions_go_where_the_rule_says() {
         (GuiMutationOp::InsertAfter { anchor_child_index: 1, root, nodes: nodes.clone() }, 2),
         (GuiMutationOp::Append { root, nodes }, 3),
     ] {
-        discord.engine.register_rule(rule("add", "#account-row", op));
+        discord.engine.register_rule(rule("add", "#account-row", op)).unwrap();
         let children = draw(node(Named { key: Some(ACCOUNT), children: 3, ..Default::default() }));
         let children = children.unwrap();
         assert_eq!(children.iter().position(|child| child.starts_with("snr-")), Some(at));
@@ -493,7 +493,7 @@ fn a_name_deeper_inside_can_be_the_place() {
     let place = |names: &[&str]| {
         names.iter().position(|name| name.starts_with("snr-r"))
     };
-    discord.engine.register_rule(rule("add", "#account-row", before("settings")));
+    discord.engine.register_rule(rule("add", "#account-row", before("settings"))).unwrap();
     let account = || {
         let row = node(Named { key: Some(ACCOUNT), children: 1, ..Default::default() });
         let buttons = node(Named { key: Some("buttons"), children: 2, ..Default::default() });
@@ -524,7 +524,7 @@ fn a_name_deeper_inside_can_be_the_place() {
     assert_eq!(inside(row).len(), 4);
     assert_eq!(shown(inner(shared)).len(), 3, "somebody else still uses it");
 
-    discord.engine.register_rule(rule("add", "#account-row", before("missing")));
+    discord.engine.register_rule(rule("add", "#account-row", before("missing"))).unwrap();
     let (row, _) = account();
     let names = draw(row).unwrap();
     assert_eq!(names.len(), 3);
@@ -535,7 +535,7 @@ fn a_name_deeper_inside_can_be_the_place() {
 fn an_addition_is_see_through_until_it_is_filled() {
     const OPACITY: usize = 256;
     let (_guard, discord) = discord();
-    discord.engine.register_rule(rule("add", "#account-row", append("A")));
+    discord.engine.register_rule(rule("add", "#account-row", append("A"))).unwrap();
     let row = node(Named { id: Some(ACCOUNT), children: 1, ..Default::default() });
     draw(row).unwrap();
     let [_, slot, ..] = unsafe { children_of(inner(row)) }.pop().unwrap();
@@ -548,7 +548,7 @@ fn an_addition_is_see_through_until_it_is_filled() {
 #[test]
 fn an_element_that_was_a_node_gets_its_addition_once() {
     let (_guard, discord) = discord();
-    discord.engine.register_rule(rule("add", "#account-row", append("A")));
+    discord.engine.register_rule(rule("add", "#account-row", append("A"))).unwrap();
     let named = || Named { key: Some(ACCOUNT), id: Some(ACCOUNT), ..Default::default() };
     assert_eq!(draw(node(named())).unwrap().len(), 1);
     assert_eq!(lay_out(discord, ACCOUNT), 0);
@@ -562,7 +562,7 @@ fn an_element_that_was_a_node_gets_its_addition_once() {
 #[test]
 fn hidden_nodes_are_not_drawn() {
     let (_guard, discord) = discord();
-    discord.engine.register_rule(rule("hide", "#account-row", GuiMutationOp::Hide));
+    discord.engine.register_rule(rule("hide", "#account-row", GuiMutationOp::Hide)).unwrap();
     let named = || Named { key: Some(ACCOUNT), ..Default::default() };
     assert_eq!(draw(node(named())), None);
     discord.engine.unregister_rule(PLUGIN, "hide");
@@ -572,7 +572,7 @@ fn hidden_nodes_are_not_drawn() {
 #[test]
 fn a_parent_tells_apart_nodes_with_the_same_name() {
     let (_guard, discord) = discord();
-    discord.engine.register_rule(rule("add", "#account-row #buttons", append("A")));
+    discord.engine.register_rule(rule("add", "#account-row #buttons", append("A"))).unwrap();
     let buttons = || node(Named { key: Some("buttons"), ..Default::default() });
     assert_eq!(draw(buttons()).unwrap().len(), 0);
 
@@ -752,11 +752,14 @@ fn numbers_rest_for_long_before_they_are_used_again() {
 fn buttons_keep_their_id_and_pictures_have_none() {
     let (_guard, discord) = discord();
     let ids = |drawn: UiNode| {
-        discord.engine.register_rule(rule(
-            "add",
-            "#account-row",
-            GuiMutationOp::Append { root: 1, nodes: vec![UiNode { id: 1, ..drawn }] },
-        ));
+        discord
+            .engine
+            .register_rule(rule(
+                "add",
+                "#account-row",
+                GuiMutationOp::Append { root: 1, nodes: vec![UiNode { id: 1, ..drawn }] },
+            ))
+            .unwrap();
         let named = Named { key: Some(ACCOUNT), ..Default::default() };
         let host = draw(node(named)).unwrap().pop().unwrap();
         discord.host.clear_recorded_ids();
@@ -811,7 +814,7 @@ fn a_changed_style_never_reaches_other_nodes() {
     global_decorations().remove(PLUGIN, 7);
     global_decorations().flush();
     let op = GuiMutationOp::PatchStyle { style: faded };
-    discord.engine.register_rule(rule("fade", "[id^=\"message-content-\"]", op));
+    discord.engine.register_rule(rule("fade", "[id^=\"message-content-\"]", op)).unwrap();
     assert!(unsafe { is_changed(styled(new_style(1))) });
     discord.engine.unregister_rule(PLUGIN, "fade");
     assert!(unsafe { !is_changed(styled(new_style(1))) });
@@ -997,7 +1000,7 @@ fn elements_with_a_number_count_as_named() {
 #[test]
 fn a_node_that_looks_wrong_turns_drawing_off() {
     let (_guard, discord) = discord();
-    discord.engine.register_rule(rule("add", "#account-row", append("A")));
+    discord.engine.register_rule(rule("add", "#account-row", append("A"))).unwrap();
     let named = || Named { key: Some(ACCOUNT), children: 2, ..Default::default() };
     let strange = node(named());
     unsafe { word(inner(strange), RARE).write(0x1234_5678_9ABC_DEF1) };
@@ -1483,7 +1486,7 @@ fn cost() {
         time(&format!("off, {what}"), &mut || render(node));
     }
     decorate("member-row-");
-    discord.engine.register_rule(rule("add", "#account-row", append("A")));
+    discord.engine.register_rule(rule("add", "#account-row", append("A"))).unwrap();
     render(nodes[2].1);
     answer(100_000_000_000_000_001, Some("online"));
     for (what, node) in nodes {
@@ -1569,7 +1572,7 @@ fn the_profile_is_drawn_over_the_chat_while_it_is_wider_than_the_sidebar() {
     let set_width = || unsafe { sunrise_profile_width_detour(1, 1, std::ptr::null_mut(), &318.0) };
     install_profile_width_orig_ptr(discords as *mut c_void);
     let style = StyleProps { width: Some(362.0), ..Default::default() };
-    discord.engine.register_rule(rule("wider", "#dm-profile", GuiMutationOp::PatchStyle { style }));
+    discord.engine.register_rule(rule("wider", "#dm-profile", GuiMutationOp::PatchStyle { style })).unwrap();
     set_width();
     assert_eq!((*GIVEN.lock(), row()), (318.0, vec![0, 1, 2, 3]), "in a server");
     open_dm_list_for_tests(true);

@@ -33,12 +33,13 @@ use sunrise_abi::ui::{
 };
 use sunrise_abi::{
     CommandDef, CommandInvocation, CommandResult, DeleteKey, EndpointRuleSpec,
-    GatewayInterceptOutcome, HostBridge, HttpMethod, IntrinsicSize, KeybindDef, LayerOrder,
-    NoticeLevel, NoticeRequest, PluginManifest, PluginPermission, PluginSettingDef,
-    PluginSvgQuotaTracker, PluginTitleBarButtonQuotaTracker, ReplyMove, RestRequest,
-    ScrollPolicy, SlotCommitBatch,
-    Snowflake, StyleProps, TemplateDef, UiEvent, UiNode, UiOp,
-    normalize_and_validate_plugin_svg_path, validate_plugin_svg_bytes,
+    GatewayInterceptOutcome, GuiMutationQuotaOp, HostBridge, HttpMethod, IntrinsicSize, KeybindDef,
+    LayerOrder, MAX_GUI_MUTATION_JSON_BYTES, MAX_GUI_MUTATION_STYLE_JSON_BYTES, NoticeLevel,
+    NoticeRequest, PluginGuiMutationQuotaTracker, PluginManifest, PluginPermission,
+    PluginSettingDef, PluginSvgQuotaTracker, PluginTitleBarButtonQuotaTracker, ReplyMove,
+    RestRequest, ScrollPolicy, SlotCommitBatch, Snowflake, StyleProps, TemplateDef, UiEvent,
+    UiNode, UiOp, normalize_and_validate_plugin_svg_path, validate_gui_selector_raw,
+    validate_plugin_svg_bytes,
 };
 
 use crate::commands::CommandRegistry;
@@ -137,6 +138,48 @@ impl Loader for VirtualModuleStore {
     }
 }
 
+enum GuiRuleChange {
+    Upsert(GuiMutationRule),
+    Remove(String),
+    ClearAll,
+}
+
+impl GuiRuleChange {
+    fn quota_op(&self) -> GuiMutationQuotaOp<'_> {
+        match self {
+            Self::Upsert(rule) => GuiMutationQuotaOp::Upsert(&rule.rule_id),
+            Self::Remove(rule_id) => GuiMutationQuotaOp::Remove(rule_id),
+            Self::ClearAll => GuiMutationQuotaOp::ClearAll,
+        }
+    }
+
+    fn apply(
+        self,
+        bridge: &dyn HostBridge,
+        plugin_id: &str,
+        quotas: &Mutex<PluginGuiMutationQuotaTracker>,
+    ) -> Result<(), sunrise_abi::BridgeError> {
+        match self {
+            Self::Upsert(rule) => {
+                quotas.lock().check_can_upsert(&rule)?;
+                let rule_id = rule.rule_id.clone();
+                bridge.upsert_gui_mutation(rule)?;
+                quotas.lock().record_upserted(plugin_id, rule_id);
+                Ok(())
+            }
+            Self::Remove(rule_id) => {
+                bridge.remove_gui_mutation(plugin_id, &rule_id)?;
+                quotas.lock().record_removed(plugin_id, &rule_id);
+                Ok(())
+            }
+            Self::ClearAll => {
+                quotas.lock().clear_active(plugin_id);
+                bridge.clear_plugin_gui_mutations(plugin_id)
+            }
+        }
+    }
+}
+
 struct PendingHostMutations {
     slot_batches: Vec<SlotCommitBatch>,
     templates: Vec<TemplateDef>,
@@ -148,8 +191,7 @@ struct PendingHostMutations {
     keybinds: Vec<KeybindDef>,
     clear_commands: bool,
     clear_keybinds: bool,
-    gui_rules: Vec<GuiMutationRule>,
-    removed_gui_rules: Vec<String>,
+    gui_rule_changes: Vec<GuiRuleChange>,
     decorators: decorate::Pending,
     expression_menu_item: Option<sunrise_abi::ExpressionMenuItem>,
     delete_key: Option<DeleteKey>,
@@ -182,8 +224,7 @@ impl Default for PendingHostMutations {
             keybinds: Vec::new(),
             clear_commands: false,
             clear_keybinds: false,
-            gui_rules: Vec::new(),
-            removed_gui_rules: Vec::new(),
+            gui_rule_changes: Vec::new(),
             decorators: decorate::Pending::default(),
             expression_menu_item: None,
             delete_key: None,
@@ -226,6 +267,7 @@ struct PluginHostState {
     plugin_ref_slot: Weak<Mutex<Option<JsPluginRef>>>,
     svg_quotas: Arc<Mutex<PluginSvgQuotaTracker>>,
     title_bar_quotas: Arc<Mutex<PluginTitleBarButtonQuotaTracker>>,
+    gui_mutation_quotas: Arc<Mutex<PluginGuiMutationQuotaTracker>>,
     expression_menu_handler: Mutex<Option<sunrise_abi::HandlerId>>,
 }
 
@@ -245,6 +287,7 @@ impl PluginHostState {
         plugin_ref_slot: Weak<Mutex<Option<JsPluginRef>>>,
         svg_quotas: Arc<Mutex<PluginSvgQuotaTracker>>,
         title_bar_quotas: Arc<Mutex<PluginTitleBarButtonQuotaTracker>>,
+        gui_mutation_quotas: Arc<Mutex<PluginGuiMutationQuotaTracker>>,
     ) -> Self {
         Self {
             plugin_id,
@@ -267,6 +310,7 @@ impl PluginHostState {
             plugin_ref_slot,
             svg_quotas,
             title_bar_quotas,
+            gui_mutation_quotas,
             expression_menu_handler: Mutex::new(None),
         }
     }
@@ -416,6 +460,7 @@ impl PluginHostState {
             self.bridge.register_keybind(kb)?;
         }
         if mutations.clear_gui {
+            self.gui_mutation_quotas.lock().clear_active(&self.plugin_id);
             let _ = self.bridge.clear_plugin_gui_mutations(&self.plugin_id);
             let _ = self.bridge.clear_plugin_chatbar_buttons(&self.plugin_id);
             self.title_bar_quotas.lock().clear_active(&self.plugin_id);
@@ -424,11 +469,8 @@ impl PluginHostState {
             let _ = self.bridge.clear_plugin_settings_sections(&self.plugin_id);
             let _ = self.bridge.clear_plugin_modals(&self.plugin_id);
         }
-        for rule_id in mutations.removed_gui_rules {
-            let _ = self.bridge.remove_gui_mutation(&self.plugin_id, &rule_id);
-        }
-        for rule in mutations.gui_rules {
-            self.bridge.upsert_gui_mutation(rule)?;
+        for change in mutations.gui_rule_changes {
+            change.apply(&*self.bridge, &self.plugin_id, &self.gui_mutation_quotas)?;
         }
         mutations.decorators.commit(&*self.bridge, &self.plugin_id)?;
         if let Some(item) = mutations.expression_menu_item {
@@ -496,6 +538,7 @@ impl PluginHostState {
     fn cleanup_bridge_registrations(&self) {
         self.slots.unmount_plugin(&self.plugin_id);
         let _ = self.bridge.unmount_plugin_slots(&self.plugin_id);
+        self.gui_mutation_quotas.lock().clear_active(&self.plugin_id);
         let _ = self.bridge.clear_plugin_gui_mutations(&self.plugin_id);
         self.svg_quotas.lock().clear_active_paths(&self.plugin_id);
         let _ = self.bridge.unregister_plugin_svg_assets(&self.plugin_id);
@@ -721,6 +764,7 @@ pub struct JsHost {
     messages_out_of_reach: Arc<AtomicBool>,
     svg_quotas: Arc<Mutex<PluginSvgQuotaTracker>>,
     title_bar_quotas: Arc<Mutex<PluginTitleBarButtonQuotaTracker>>,
+    gui_mutation_quotas: Arc<Mutex<PluginGuiMutationQuotaTracker>>,
 }
 
 fn opt_null_string(val: rquickjs::function::Opt<Value<'_>>) -> rquickjs::Result<Option<String>> {
@@ -885,6 +929,7 @@ impl JsHost {
             messages_out_of_reach: Arc::default(),
             svg_quotas: Arc::new(Mutex::new(PluginSvgQuotaTracker::new())),
             title_bar_quotas: Arc::new(Mutex::new(PluginTitleBarButtonQuotaTracker::new())),
+            gui_mutation_quotas: Arc::new(Mutex::new(PluginGuiMutationQuotaTracker::new())),
         })
     }
 
@@ -1244,6 +1289,7 @@ impl JsHost {
             Arc::downgrade(&plugin_ref_slot),
             self.svg_quotas.clone(),
             self.title_bar_quotas.clone(),
+            self.gui_mutation_quotas.clone(),
         ));
         let timeout_ms = self.config.load_timeout_ms;
 
@@ -3149,6 +3195,61 @@ fn build_rpc_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result<
     Ok(rpc)
 }
 
+fn parse_gui_selector<'js>(ctx: &Ctx<'js>, selector_raw: &str) -> rquickjs::Result<GuiSelector> {
+    validate_gui_selector_raw(selector_raw).map_err(|e| throw_js(ctx, e.into()))?;
+    GuiSelector::parse(selector_raw).ok_or_else(|| {
+        throw_js(
+            ctx,
+            RuntimeError::InvalidArgument(format!("invalid gui selector: {selector_raw}")),
+        )
+    })
+}
+
+fn parse_gui_nodes<'js>(
+    ctx: &Ctx<'js>,
+    nodes_json: &str,
+    plugin_id: &str,
+) -> rquickjs::Result<Vec<UiNode>> {
+    if nodes_json.len() > MAX_GUI_MUTATION_JSON_BYTES {
+        return Err(throw_js(
+            ctx,
+            RuntimeError::InvalidArgument(format!(
+                "gui mutation nodes_json exceeds maximum size of {MAX_GUI_MUTATION_JSON_BYTES} bytes (got {} bytes)",
+                nodes_json.len()
+            )),
+        ));
+    }
+    let mut nodes: Vec<UiNode> =
+        serde_json::from_str(nodes_json).map_err(|e| throw_js(ctx, e.into()))?;
+    sanitize_ui_nodes(&mut nodes, plugin_id);
+    Ok(nodes)
+}
+
+fn stage_or_apply_gui_rule_change<'js>(
+    ctx: &Ctx<'js>,
+    st: &PluginHostState,
+    change: GuiRuleChange,
+) -> rquickjs::Result<()> {
+    if st.is_staging() {
+        let mut pending = st.pending.lock();
+        if let GuiRuleChange::Upsert(ref rule) = change {
+            st.gui_mutation_quotas
+                .lock()
+                .check_staged_upsert(
+                    &st.plugin_id,
+                    pending.gui_rule_changes.iter().map(GuiRuleChange::quota_op),
+                    rule,
+                )
+                .map_err(|e| throw_js(ctx, e.into()))?;
+        }
+        pending.gui_rule_changes.push(change);
+        return Ok(());
+    }
+    change
+        .apply(&*st.bridge, &st.plugin_id, &st.gui_mutation_quotas)
+        .map_err(|e| throw_js(ctx, e.into()))
+}
+
 fn build_gui_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result<Object<'js>, RuntimeError> {
     let gui = Object::new(ctx.clone()).map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
     let make_err = |e: QjsError| RuntimeError::QuickJs(e.to_string());
@@ -3164,15 +3265,8 @@ fn build_gui_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result<
                 st.broker
                     .require(PluginPermission::UI_SLOTS, method_name)
                     .map_err(|e| throw_js(&ctx, e))?;
-                let selector = GuiSelector::parse(&selector_raw).ok_or_else(|| {
-                    throw_js(
-                        &ctx,
-                        RuntimeError::InvalidArgument(format!("invalid gui selector: {selector_raw}")),
-                    )
-                })?;
-                let mut nodes: Vec<UiNode> = serde_json::from_str(&nodes_json)
-                    .map_err(|e| throw_js(&ctx, e.into()))?;
-                sanitize_ui_nodes(&mut nodes, &st.plugin_id);
+                let selector = parse_gui_selector(&ctx, &selector_raw)?;
+                let nodes = parse_gui_nodes(&ctx, &nodes_json, &st.plugin_id)?;
                 let root = nodes.last().map(|n| n.id);
                 let action = match mode {
                     0 => GuiMutationAction::Prepend { root, nodes },
@@ -3185,14 +3279,7 @@ fn build_gui_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result<
                     selector,
                     action,
                 };
-                if st.is_staging() {
-                    st.pending.lock().gui_rules.push(rule);
-                    Ok(())
-                } else {
-                    st.bridge
-                        .upsert_gui_mutation(rule)
-                        .map_err(|e| throw_js(&ctx, e.into()))
-                }
+                stage_or_apply_gui_rule_change(&ctx, &st, GuiRuleChange::Upsert(rule))
             },
         )
         .map_err(make_err)
@@ -3215,20 +3302,13 @@ fn build_gui_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result<
             st.broker
                 .require(PluginPermission::UI_SLOTS, "gui.insertBefore")
                 .map_err(|e| throw_js(&ctx, e))?;
-            let selector = GuiSelector::parse(&selector_raw).ok_or_else(|| {
-                throw_js(
-                    &ctx,
-                    RuntimeError::InvalidArgument(format!("invalid gui selector: {selector_raw}")),
-                )
-            })?;
+            let selector = parse_gui_selector(&ctx, &selector_raw)?;
             let name = name.trim().trim_start_matches('#').to_owned();
             if name.is_empty() {
                 let err = RuntimeError::InvalidArgument("insertBefore needs a name".to_owned());
                 return Err(throw_js(&ctx, err));
             }
-            let mut nodes: Vec<UiNode> = serde_json::from_str(&nodes_json)
-                .map_err(|e| throw_js(&ctx, e.into()))?;
-            sanitize_ui_nodes(&mut nodes, &st.plugin_id);
+            let nodes = parse_gui_nodes(&ctx, &nodes_json, &st.plugin_id)?;
             let root = nodes.last().map(|n| n.id);
             let rule = GuiMutationRule {
                 rule_id,
@@ -3236,14 +3316,7 @@ fn build_gui_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result<
                 selector,
                 action: GuiMutationAction::InsertBefore { name, root, nodes },
             };
-            if st.is_staging() {
-                st.pending.lock().gui_rules.push(rule);
-                Ok(())
-            } else {
-                st.bridge
-                    .upsert_gui_mutation(rule)
-                    .map_err(|e| throw_js(&ctx, e.into()))
-            }
+            stage_or_apply_gui_rule_change(&ctx, &st, GuiRuleChange::Upsert(rule))
         })
         .map_err(make_err)?,
     )
@@ -3256,26 +3329,14 @@ fn build_gui_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result<
             st.broker
                 .require(PluginPermission::UI_SLOTS, "gui.removeChildren")
                 .map_err(|e| throw_js(&ctx, e))?;
-            let selector = GuiSelector::parse(&selector_raw).ok_or_else(|| {
-                throw_js(
-                    &ctx,
-                    RuntimeError::InvalidArgument(format!("invalid gui selector: {selector_raw}")),
-                )
-            })?;
+            let selector = parse_gui_selector(&ctx, &selector_raw)?;
             let rule = GuiMutationRule {
                 rule_id,
                 plugin_id: st.plugin_id.clone(),
                 selector,
                 action: GuiMutationAction::RemoveChildren,
             };
-            if st.is_staging() {
-                st.pending.lock().gui_rules.push(rule);
-                Ok(())
-            } else {
-                st.bridge
-                    .upsert_gui_mutation(rule)
-                    .map_err(|e| throw_js(&ctx, e.into()))
-            }
+            stage_or_apply_gui_rule_change(&ctx, &st, GuiRuleChange::Upsert(rule))
         })
         .map_err(make_err)?,
     )
@@ -3288,26 +3349,14 @@ fn build_gui_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result<
             st.broker
                 .require(PluginPermission::UI_SLOTS, "gui.hide")
                 .map_err(|e| throw_js(&ctx, e))?;
-            let selector = GuiSelector::parse(&selector_raw).ok_or_else(|| {
-                throw_js(
-                    &ctx,
-                    RuntimeError::InvalidArgument(format!("invalid gui selector: {selector_raw}")),
-                )
-            })?;
+            let selector = parse_gui_selector(&ctx, &selector_raw)?;
             let rule = GuiMutationRule {
                 rule_id,
                 plugin_id: st.plugin_id.clone(),
                 selector,
                 action: GuiMutationAction::Hide,
             };
-            if st.is_staging() {
-                st.pending.lock().gui_rules.push(rule);
-                Ok(())
-            } else {
-                st.bridge
-                    .upsert_gui_mutation(rule)
-                    .map_err(|e| throw_js(&ctx, e.into()))
-            }
+            stage_or_apply_gui_rule_change(&ctx, &st, GuiRuleChange::Upsert(rule))
         })
         .map_err(make_err)?,
     )
@@ -3322,12 +3371,16 @@ fn build_gui_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result<
                 st.broker
                     .require(PluginPermission::UI_SLOTS, "gui.patchStyle")
                     .map_err(|e| throw_js(&ctx, e))?;
-                let selector = GuiSelector::parse(&selector_raw).ok_or_else(|| {
-                    throw_js(
+                let selector = parse_gui_selector(&ctx, &selector_raw)?;
+                if style_json.len() > MAX_GUI_MUTATION_STYLE_JSON_BYTES {
+                    return Err(throw_js(
                         &ctx,
-                        RuntimeError::InvalidArgument(format!("invalid gui selector: {selector_raw}")),
-                    )
-                })?;
+                        RuntimeError::InvalidArgument(format!(
+                            "gui mutation style_json exceeds maximum size of {MAX_GUI_MUTATION_STYLE_JSON_BYTES} bytes (got {} bytes)",
+                            style_json.len()
+                        )),
+                    ));
+                }
                 let style: StyleProps = serde_json::from_str(&style_json)
                     .map_err(|e| throw_js(&ctx, e.into()))?;
                 let rule = GuiMutationRule {
@@ -3336,14 +3389,7 @@ fn build_gui_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result<
                     selector,
                     action: GuiMutationAction::PatchStyle { style },
                 };
-                if st.is_staging() {
-                    st.pending.lock().gui_rules.push(rule);
-                    Ok(())
-                } else {
-                    st.bridge
-                        .upsert_gui_mutation(rule)
-                        .map_err(|e| throw_js(&ctx, e.into()))
-                }
+                stage_or_apply_gui_rule_change(&ctx, &st, GuiRuleChange::Upsert(rule))
             },
         )
         .map_err(make_err)?,
@@ -3357,14 +3403,7 @@ fn build_gui_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result<
             st.broker
                 .require(PluginPermission::UI_SLOTS, "gui.removeRule")
                 .map_err(|e| throw_js(&ctx, e))?;
-            if st.is_staging() {
-                st.pending.lock().removed_gui_rules.push(rule_id);
-                Ok(())
-            } else {
-                st.bridge
-                    .remove_gui_mutation(&st.plugin_id, &rule_id)
-                    .map_err(|e| throw_js(&ctx, e.into()))
-            }
+            stage_or_apply_gui_rule_change(&ctx, &st, GuiRuleChange::Remove(rule_id))
         })
         .map_err(make_err)?,
     )
@@ -3551,9 +3590,12 @@ fn build_gui_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result<
                 .require(PluginPermission::UI_SLOTS, "gui.clearAll")
                 .map_err(|e| throw_js(&ctx, e))?;
             if st.is_staging() {
-                st.pending.lock().clear_gui = true;
+                let mut pending = st.pending.lock();
+                pending.clear_gui = true;
+                pending.gui_rule_changes.push(GuiRuleChange::ClearAll);
                 Ok(())
             } else {
+                st.gui_mutation_quotas.lock().clear_active(&st.plugin_id);
                 let _ = st.bridge.clear_plugin_gui_mutations(&st.plugin_id);
                 let _ = st.bridge.clear_plugin_chatbar_buttons(&st.plugin_id);
                 st.title_bar_quotas.lock().clear_active(&st.plugin_id);
