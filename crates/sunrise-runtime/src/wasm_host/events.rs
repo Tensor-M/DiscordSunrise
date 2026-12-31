@@ -99,13 +99,16 @@ impl WasmHost {
     ) -> Result<Option<ContextMenuItemSpec>, RuntimeError> {
         let slot = find_plugin(&self.plugins, &item.plugin_id)?;
         let look = slot.tell(|plugin| plugin.fit_menu_item(&item.item_id, target));
-        Ok(look.transpose()?.flatten().filter(|look| !look.label.trim().is_empty()).map(|look| {
-            item.label = look.label;
-            item.icon = look.icon;
-            item.danger = look.danger;
-            item.disabled = look.disabled;
-            item
-        }))
+        let Some(look) = look.transpose()?.flatten().filter(|look| !look.label.trim().is_empty())
+        else {
+            return Ok(None);
+        };
+        item.label = look.label;
+        item.icon = look.icon;
+        item.danger = look.danger;
+        item.disabled = look.disabled;
+        item.validate().map_err(RuntimeError::InvalidArgument)?;
+        Ok(Some(item))
     }
 }
 

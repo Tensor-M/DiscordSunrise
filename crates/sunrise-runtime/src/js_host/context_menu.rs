@@ -1,5 +1,8 @@
 use serde::Deserialize;
-use sunrise_abi::{ContextMenuItemSpec, MenuTarget, MenuType};
+use sunrise_abi::{
+    ContextMenuItemSpec, MAX_CONTEXT_MENU_ITEMS_PER_PLUGIN, MAX_CONTEXT_MENU_SPEC_JSON_BYTES,
+    MenuTarget, MenuType,
+};
 
 use super::*;
 
@@ -32,6 +35,11 @@ impl JsHost {
             None | Some("false") => return Ok(None),
             Some("true") => {}
             Some(look) => {
+                if look.len() > MAX_CONTEXT_MENU_SPEC_JSON_BYTES {
+                    return Err(RuntimeError::InvalidArgument(format!(
+                        "menu filter response exceeds maximum size of {MAX_CONTEXT_MENU_SPEC_JSON_BYTES} bytes"
+                    )));
+                }
                 let look: Look = serde_json::from_str(look)?;
                 item.label = look.label.unwrap_or(item.label);
                 item.icon = look.icon.or(item.icon);
@@ -39,7 +47,11 @@ impl JsHost {
                 item.disabled = look.disabled.unwrap_or(item.disabled);
             }
         }
-        Ok(Some(item).filter(|item| !item.label.trim().is_empty()))
+        if item.label.trim().is_empty() {
+            return Ok(None);
+        }
+        item.validate().map_err(RuntimeError::InvalidArgument)?;
+        Ok(Some(item))
     }
 }
 
@@ -75,21 +87,51 @@ fn add_functions<'js>(
             st.broker
                 .require(PluginPermission::UI_SLOTS, "gui.addContextMenuItem")
                 .map_err(|e| throw_js(&ctx, e))?;
+            if item_json.len() > MAX_CONTEXT_MENU_SPEC_JSON_BYTES {
+                return Err(throw_js(
+                    &ctx,
+                    RuntimeError::InvalidArgument(format!(
+                        "context menu item JSON exceeds maximum size of {MAX_CONTEXT_MENU_SPEC_JSON_BYTES} bytes"
+                    )),
+                ));
+            }
             let mut item: ContextMenuItemSpec =
                 serde_json::from_str(&item_json).map_err(|e| throw_js(&ctx, e.into()))?;
             item.plugin_id = st.plugin_id.clone();
             let filter = filter.0.flatten();
             item.has_filter = filter.is_some();
+            item.validate()
+                .map_err(|e| throw_js(&ctx, RuntimeError::InvalidArgument(e)))?;
+            let item_id = item.item_id.clone();
+            if st.is_staging() {
+                let mut pending = st.pending.lock();
+                if let Some(existing) = pending
+                    .context_menu_items
+                    .iter_mut()
+                    .find(|existing| existing.item_id == item.item_id)
+                {
+                    *existing = item;
+                } else if pending.context_menu_items.len() >= MAX_CONTEXT_MENU_ITEMS_PER_PLUGIN {
+                    return Err(throw_js(
+                        &ctx,
+                        RuntimeError::InvalidArgument(format!(
+                            "a plugin can have {MAX_CONTEXT_MENU_ITEMS_PER_PLUGIN} menu items"
+                        )),
+                    ));
+                } else {
+                    pending.context_menu_items.push(item);
+                }
+            } else {
+                st.bridge
+                    .add_context_menu_item(item)
+                    .map_err(|e| throw_js(&ctx, e.into()))?;
+            }
             let filters: Object = ctx.globals().get(FILTERS)?;
             match filter {
-                Some(filter) => filters.set(&item.item_id, filter)?,
-                None => filters.remove(&item.item_id)?,
+                Some(filter) => filters.set(&item_id, filter)?,
+                None => filters.remove(&item_id)?,
             }
-            if st.is_staging() {
-                st.pending.lock().context_menu_items.push(item);
-                return Ok(());
-            }
-            st.bridge.add_context_menu_item(item).map_err(|e| throw_js(&ctx, e.into()))
+            Ok(())
         },
     )?;
     gui.set("addContextMenuItem", add)?;
