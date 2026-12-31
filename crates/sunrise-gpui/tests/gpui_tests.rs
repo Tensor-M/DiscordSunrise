@@ -37,15 +37,16 @@ use sunrise_gpui::splicer::{
     DeferredDrawGuard, PHOENIX_DIV_CHILDREN_DEFAULT_OFFSET, PhoenixHostOps,
     SimulatedPhoenixHostOps, VNodeMaterializer, is_in_deferred_draw,
 };
-use sunrise_gpui::test_support::{MockPrepaintDiv, mock_div_prepaint_noop};
+use sunrise_gpui::test_support::{
+    FfiMockPanicGuard, GLOBAL_DETOUR_TEST_LOCK, MockPrepaintDiv, catch_ffi_mock_panic,
+    mock_div_prepaint_noop,
+};
 use sunrise_gpui::underlay::UnderlayWallpaper;
 use sunrise_gpui::wndproc::{HotkeyAction, InputRouter, OverlayHitRect, WindowInputDecision};
 use sunrise_gpui::{GpuiSubsystem, rect_from_xywh};
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM,
 };
-
-static GLOBAL_DETOUR_TEST_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
 struct ThreadScopedTrackingAllocator;
 
@@ -1344,6 +1345,7 @@ fn wndproc_queued_message_interception_swallows_hotkeys_and_typing_as_wm_null() 
 #[test]
 fn settings_sidebar_native_splice_inserts_sunrise_directly_under_phoenix_and_fires_click() {
     let _detour_guard = GLOBAL_DETOUR_TEST_LOCK.lock();
+    let _mock_guard = FfiMockPanicGuard::new();
     use std::alloc::{Layout, alloc_zeroed, dealloc};
     use std::ffi::c_void;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1361,7 +1363,7 @@ fn settings_sidebar_native_splice_inserts_sunrise_directly_under_phoenix_and_fir
     };
 
     unsafe extern "C" fn mock_grow(vec: *mut RawVec168) {
-        unsafe {
+        catch_ffi_mock_panic((), || unsafe {
             let v = &mut *vec;
             let next_cap = v.cap.saturating_mul(2).max(4);
             let old_layout = Layout::from_size_align(v.cap * SIDEBAR_ENTRY_SIZE, 8).unwrap();
@@ -1371,7 +1373,7 @@ fn settings_sidebar_native_splice_inserts_sunrise_directly_under_phoenix_and_fir
             dealloc(v.ptr, old_layout);
             v.ptr = next_ptr;
             v.cap = next_cap;
-        }
+        });
     }
 
     unsafe extern "C" fn mock_build(
@@ -6188,6 +6190,7 @@ fn a_quick_click_still_looks_pressed_for_a_moment() {
 
 #[test]
 fn long_strings_are_freed_once_phoenix_lets_go_of_them() {
+    let _guard = GLOBAL_DETOUR_TEST_LOCK.lock();
     use sunrise_gpui::settings_nav::read_phoenix_shared_string_24;
     use sunrise_gpui::settings_shell::{PhoenixSharedString24, make_counted_shared_string_24};
 
@@ -6195,18 +6198,27 @@ fn long_strings_are_freed_once_phoenix_lets_go_of_them() {
         let memory = usize::from_le_bytes(s.0[8..16].try_into().unwrap());
         unsafe { &*(memory as *const std::sync::atomic::AtomicUsize) }
     };
+    struct ReleaseSharedText(PhoenixSharedString24);
+    impl Drop for ReleaseSharedText {
+        fn drop(&mut self) {
+            let memory = usize::from_le_bytes(self.0.0[8..16].try_into().unwrap());
+            unsafe { &*(memory as *const std::sync::atomic::AtomicUsize) }
+                .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        }
+    }
+
     let text = "a text that is longer than the twenty-three bytes that fit inside";
-    let first = make_counted_shared_string_24(text);
-    let second = make_counted_shared_string_24(text);
-    assert_eq!(first.0[8..16], second.0[8..16]);
-    assert_eq!(strong(&first).load(std::sync::atomic::Ordering::Acquire), 3);
+    let first = ReleaseSharedText(make_counted_shared_string_24(text));
+    let second = ReleaseSharedText(make_counted_shared_string_24(text));
+    assert_eq!(first.0.0[8..16], second.0.0[8..16]);
+    assert_eq!(strong(&first.0).load(std::sync::atomic::Ordering::Acquire), 3);
     for i in 0..5000 {
         // What Phoenix does when it drops a string.
         let typed = make_counted_shared_string_24(&format!("{text} {i}"));
         strong(&typed).fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
     }
     assert_eq!(
-        unsafe { read_phoenix_shared_string_24(first.0.as_ptr()) },
+        unsafe { read_phoenix_shared_string_24(first.0.0.as_ptr()) },
         Some(text)
     );
 }

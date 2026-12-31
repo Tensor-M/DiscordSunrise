@@ -4,8 +4,15 @@
 //! is enabled (via `[dev-dependencies]`), so production `sunrise_core.dll` and
 //! `sunrise.exe` binaries contain zero test scaffolding.
 
+use std::any::Any;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
+use std::marker::PhantomData;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::thread::LocalKey;
 
+use parking_lot::{Mutex, MutexGuard};
 use sunrise_abi::ffi_guard;
 
 use crate::dom_mutations::{
@@ -278,5 +285,268 @@ pub(crate) fn mock_app_update_bindings() -> AppUpdateBindings {
         pending_updates_off: 0,
         finish_update: mock_finish_update_noop,
         drop_borrow: mock_drop_borrow_noop,
+    }
+}
+
+/// Shared mutex for serializing unit and integration tests that mutate global
+/// detour pointers, hook flags, or the shared Phoenix string pool.
+pub static GLOBAL_DETOUR_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+/// Acquires [`GLOBAL_DETOUR_TEST_LOCK`] to serialize global detour tests.
+pub fn lock_global_detour_tests() -> MutexGuard<'static, ()> {
+    GLOBAL_DETOUR_TEST_LOCK.lock()
+}
+
+/// RAII guard that swaps an [`AtomicPtr`] to a temporary value and restores
+/// the previous pointer on drop.
+pub struct AtomicPtrGuard<'a, T> {
+    target: &'a AtomicPtr<T>,
+    prev: *mut T,
+}
+
+impl<'a, T> AtomicPtrGuard<'a, T> {
+    /// Swaps `target` to `new_ptr` (`Ordering::AcqRel`) and restores the
+    /// previous pointer (`Ordering::Release`) when dropped.
+    pub fn swap(target: &'a AtomicPtr<T>, new_ptr: *mut T) -> Self {
+        let prev = target.swap(new_ptr, Ordering::AcqRel);
+        Self { target, prev }
+    }
+}
+
+impl<T> Drop for AtomicPtrGuard<'_, T> {
+    fn drop(&mut self) {
+        self.target.store(self.prev, Ordering::Release);
+    }
+}
+
+/// RAII guard that swaps an [`AtomicBool`] to a temporary value and restores
+/// the previous boolean on drop.
+pub struct AtomicBoolGuard<'a> {
+    target: &'a AtomicBool,
+    prev: bool,
+}
+
+impl<'a> AtomicBoolGuard<'a> {
+    /// Swaps `target` to `new_val` (`Ordering::AcqRel`) and restores the
+    /// previous boolean (`Ordering::Release`) when dropped.
+    pub fn swap(target: &'a AtomicBool, new_val: bool) -> Self {
+        let prev = target.swap(new_val, Ordering::AcqRel);
+        Self { target, prev }
+    }
+}
+
+impl Drop for AtomicBoolGuard<'_> {
+    fn drop(&mut self) {
+        self.target.store(self.prev, Ordering::Release);
+    }
+}
+
+/// RAII guard that replaces a `thread_local!` [`Cell`] value and restores the
+/// previous value on drop.
+pub struct ThreadLocalCellGuard<T: Copy + 'static> {
+    key: &'static LocalKey<Cell<T>>,
+    prev: T,
+}
+
+impl<T: Copy + 'static> ThreadLocalCellGuard<T> {
+    /// Replaces `key`'s value with `new_val` and restores the previous value
+    /// when dropped.
+    pub fn replace(key: &'static LocalKey<Cell<T>>, new_val: T) -> Self {
+        let prev = key.with(|cell| cell.replace(new_val));
+        Self { key, prev }
+    }
+}
+
+impl<T: Copy + 'static> Drop for ThreadLocalCellGuard<T> {
+    fn drop(&mut self) {
+        self.key.with(|cell| cell.set(self.prev));
+    }
+}
+
+thread_local! {
+    static CAPTURED_FFI_MOCK_PANIC: RefCell<Option<Box<dyn Any + Send + 'static>>> =
+        const { RefCell::new(None) };
+}
+
+/// Executes an `extern "C"` test mock body inside [`catch_unwind`], storing the
+/// first captured panic payload in thread-local state and returning `fallback`
+/// across the FFI boundary so Rust 2024 does not abort the test binary.
+pub fn catch_ffi_mock_panic<T>(fallback: T, f: impl FnOnce() -> T) -> T {
+    match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(value) => value,
+        Err(payload) => {
+            CAPTURED_FFI_MOCK_PANIC.with(|slot| {
+                let mut slot = slot.borrow_mut();
+                if slot.is_none() {
+                    *slot = Some(payload);
+                }
+            });
+            fallback
+        }
+    }
+}
+
+/// Takes any panic payload captured by [`catch_ffi_mock_panic`] on the current thread.
+pub fn take_captured_ffi_mock_panic() -> Option<Box<dyn Any + Send + 'static>> {
+    CAPTURED_FFI_MOCK_PANIC.with(|slot| slot.borrow_mut().take())
+}
+
+/// Resumes unwinding on the Rust side if any `extern "C"` test mock captured a
+/// panic on the current thread.
+pub fn assert_no_ffi_mock_panic() {
+    if let Some(payload) = take_captured_ffi_mock_panic() {
+        resume_unwind(payload);
+    }
+}
+
+/// RAII scope guard that clears any stale captured mock panic on entry and
+/// resumes unwinding on drop if an `extern "C"` test mock panicked during the
+/// scope (unless the thread is already unwinding to avoid double-panics).
+pub struct FfiMockPanicGuard {
+    _not_send: PhantomData<*const ()>,
+}
+
+impl FfiMockPanicGuard {
+    /// Begins a guarded scope for `extern "C"` test mocks on the current thread.
+    pub fn new() -> Self {
+        let _ = take_captured_ffi_mock_panic();
+        Self {
+            _not_send: PhantomData,
+        }
+    }
+
+    /// Explicitly checks for a captured mock panic without waiting for drop.
+    pub fn assert_none(&self) {
+        assert_no_ffi_mock_panic();
+    }
+}
+
+impl Default for FfiMockPanicGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for FfiMockPanicGuard {
+    fn drop(&mut self) {
+        let captured = take_captured_ffi_mock_panic();
+        if !std::thread::panicking() {
+            if let Some(payload) = captured {
+                resume_unwind(payload);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn panic_message(payload: Box<dyn Any + Send + 'static>) -> String {
+        if let Some(msg) = payload.downcast_ref::<&'static str>() {
+            (*msg).to_owned()
+        } else if let Some(msg) = payload.downcast_ref::<String>() {
+            msg.clone()
+        } else {
+            "<non-string panic payload>".to_owned()
+        }
+    }
+
+    #[test]
+    fn ffi_mock_panic_is_captured_without_aborting_and_resumed_on_rust_side() {
+        unsafe extern "C" fn panicking_mock(input: usize) -> usize {
+            catch_ffi_mock_panic(usize::MAX, || {
+                assert_eq!(input, 42, "mock expected 42");
+                input
+            })
+        }
+
+        // Passing case returns the computed value with no captured panic.
+        {
+            let _guard = FfiMockPanicGuard::new();
+            assert_eq!(unsafe { panicking_mock(42) }, 42);
+        }
+
+        // Failing case returns the fallback across FFI without aborting, and
+        // FfiMockPanicGuard resumes unwinding on drop with the original message.
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let _guard = FfiMockPanicGuard::new();
+            let ret = unsafe { panicking_mock(7) };
+            assert_eq!(ret, usize::MAX);
+        }));
+        let err = result.expect_err("guard must resume captured FFI mock panic");
+        let msg = panic_message(err);
+        assert!(
+            msg.contains("mock expected 42"),
+            "unexpected panic message: {msg}"
+        );
+        assert!(
+            take_captured_ffi_mock_panic().is_none(),
+            "captured panic slot must be drained after resume"
+        );
+    }
+
+    #[test]
+    fn ffi_mock_panic_guard_avoids_double_panic_while_unwinding() {
+        unsafe extern "C" fn always_panics() -> u8 {
+            catch_ffi_mock_panic(0, || panic!("mock failure"))
+        }
+
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let _guard = FfiMockPanicGuard::new();
+            assert_eq!(unsafe { always_panics() }, 0);
+            panic!("rust-side failure");
+        }));
+        let err = result.expect_err("outer panic should unwind cleanly without aborting");
+        let msg = panic_message(err);
+        assert!(
+            msg.contains("rust-side failure"),
+            "expected outer panic message, got: {msg}"
+        );
+        assert!(
+            take_captured_ffi_mock_panic().is_none(),
+            "stale mock panic must be cleared even when dropping during unwind"
+        );
+    }
+
+    #[test]
+    fn raii_detour_guards_restore_previous_values_on_exit_and_panic() {
+        static TEST_PTR: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+        static TEST_BOOL: AtomicBool = AtomicBool::new(false);
+        thread_local! {
+            static TEST_FLAG: Cell<bool> = const { Cell::new(false) };
+        }
+
+        let original_ptr = 0x1000 as *mut c_void;
+        let swapped_ptr = 0x2000 as *mut c_void;
+        TEST_PTR.store(original_ptr, Ordering::Release);
+        TEST_BOOL.store(false, Ordering::Release);
+        TEST_FLAG.with(|flag| flag.set(false));
+
+        // Normal exit restores all three values.
+        {
+            let _ptr_guard = AtomicPtrGuard::swap(&TEST_PTR, swapped_ptr);
+            let _bool_guard = AtomicBoolGuard::swap(&TEST_BOOL, true);
+            let _flag_guard = ThreadLocalCellGuard::replace(&TEST_FLAG, true);
+
+            assert_eq!(TEST_PTR.load(Ordering::Acquire), swapped_ptr);
+            assert!(TEST_BOOL.load(Ordering::Acquire));
+            assert!(TEST_FLAG.with(Cell::get));
+        }
+        assert_eq!(TEST_PTR.load(Ordering::Acquire), original_ptr);
+        assert!(!TEST_BOOL.load(Ordering::Acquire));
+        assert!(!TEST_FLAG.with(Cell::get));
+
+        // Panic unwind also restores all three values.
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            let _ptr_guard = AtomicPtrGuard::swap(&TEST_PTR, swapped_ptr);
+            let _bool_guard = AtomicBoolGuard::swap(&TEST_BOOL, true);
+            let _flag_guard = ThreadLocalCellGuard::replace(&TEST_FLAG, true);
+            panic!("simulated assertion failure");
+        }));
+        assert!(res.is_err());
+        assert_eq!(TEST_PTR.load(Ordering::Acquire), original_ptr);
+        assert!(!TEST_BOOL.load(Ordering::Acquire));
+        assert!(!TEST_FLAG.with(Cell::get));
     }
 }

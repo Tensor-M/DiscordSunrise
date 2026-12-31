@@ -220,9 +220,11 @@ mod tests {
     }
 
     unsafe extern "C" fn read(lock: *mut ReadLock, client: *const usize, _: *const SourceLocation) {
-        assert_eq!(unsafe { *client }, CLIENT);
-        LOCKS.fetch_add(1, Ordering::SeqCst);
-        unsafe { (*lock).0[0] = STORE };
+        crate::test_support::catch_ffi_mock_panic((), || {
+            assert_eq!(unsafe { *client }, CLIENT);
+            LOCKS.fetch_add(1, Ordering::SeqCst);
+            unsafe { (*lock).0[0] = STORE };
+        });
     }
 
     unsafe extern "C" fn drop_lock(_: *mut ReadLock) {
@@ -234,12 +236,14 @@ mod tests {
         store: usize,
         message: usize,
     ) -> *mut u8 {
-        assert_eq!((store, LOCKS.load(Ordering::SeqCst)), (STORE + LOCK_HEADER, 1));
-        unsafe {
-            (*rights).fill(1);
-            (*rights)[12] = u8::from(message == OWN_MESSAGE);
-        }
-        rights.cast()
+        crate::test_support::catch_ffi_mock_panic(rights.cast(), || {
+            assert_eq!((store, LOCKS.load(Ordering::SeqCst)), (STORE + LOCK_HEADER, 1));
+            unsafe {
+                (*rights).fill(1);
+                (*rights)[12] = u8::from(message == OWN_MESSAGE);
+            }
+            rights.cast()
+        })
     }
 
     fn bindings() -> Bindings {
@@ -259,12 +263,15 @@ mod tests {
 
     #[test]
     fn discord_decides_which_messages_may_be_deleted() {
+        let _mock_guard = crate::test_support::FfiMockPanicGuard::new();
         let cx = ChatContext {
             app: std::ptr::null_mut(),
             chat: unsafe { std::mem::zeroed() },
         };
         assert!(unsafe { may_delete(bindings(), &cx, OWN_MESSAGE) });
+        crate::test_support::assert_no_ffi_mock_panic();
         assert!(!unsafe { may_delete(bindings(), &cx, OWN_MESSAGE + 8) });
+        crate::test_support::assert_no_ffi_mock_panic();
         assert_eq!(LOCKS.load(Ordering::SeqCst), 0);
     }
 

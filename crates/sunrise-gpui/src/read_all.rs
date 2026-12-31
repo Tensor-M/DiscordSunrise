@@ -197,8 +197,10 @@ mod tests {
     }
 
     unsafe extern "C" fn odd_is_unread(_client: *const usize, servers: *const u64, len: usize) -> u8 {
-        assert_eq!(len, 1);
-        unsafe { (*servers % 2) as u8 }
+        crate::test_support::catch_ffi_mock_panic(0, || {
+            assert_eq!(len, 1);
+            unsafe { (*servers % 2) as u8 }
+        })
     }
 
     unsafe extern "C" fn mark_servers(
@@ -215,17 +217,19 @@ mod tests {
     }
 
     unsafe extern "C" fn mark_two_channels(result: *mut u64, task: *mut u64) -> *mut u64 {
-        unsafe {
-            assert_eq!(*task.cast::<u8>().add(STATE_OFF), 0);
-            let [client, channels, len] = *task.cast::<[usize; 3]>();
-            let channels = std::slice::from_raw_parts(channels as *const u64, len).to_vec();
-            let call = Call::Channels(*(client as *const usize), channels);
-            CALLS.with_borrow_mut(|calls| calls.push(call));
-            *task.cast::<u8>().add(STATE_OFF) = TASK_DONE;
-            result.cast::<u32>().write(RESULT_OK);
-            result.add(1).write(2);
-        }
-        result
+        crate::test_support::catch_ffi_mock_panic(result, || {
+            unsafe {
+                assert_eq!(*task.cast::<u8>().add(STATE_OFF), 0);
+                let [client, channels, len] = *task.cast::<[usize; 3]>();
+                let channels = std::slice::from_raw_parts(channels as *const u64, len).to_vec();
+                let call = Call::Channels(*(client as *const usize), channels);
+                CALLS.with_borrow_mut(|calls| calls.push(call));
+                *task.cast::<u8>().add(STATE_OFF) = TASK_DONE;
+                result.cast::<u32>().write(RESULT_OK);
+                result.add(1).write(2);
+            }
+            result
+        })
     }
 
     unsafe extern "C" fn never_done(result: *mut u64, task: *mut u64) -> *mut u64 {
@@ -243,12 +247,14 @@ mod tests {
     }
 
     fn run_with(bindings: Bindings, targets: ReadTargets, mode: ReadMode) -> (Marked, Vec<Call>) {
+        let _mock_guard = crate::test_support::FfiMockPanicGuard::new();
         let account = Account {
             record: 0,
             client: CLIENT,
             id: [42, 7],
         };
         let marked = unsafe { run(bindings, account, &targets, mode, 0x99 as *mut c_void) };
+        crate::test_support::assert_no_ffi_mock_panic();
         (marked, CALLS.take())
     }
 

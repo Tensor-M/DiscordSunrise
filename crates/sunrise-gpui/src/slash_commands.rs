@@ -1622,41 +1622,43 @@ pub(crate) mod tests {
         window: *mut c_void,
         cx: *mut ViewContext,
     ) {
-        assert_eq!(chat, chat_ptr());
-        if with_chat(|chat| chat.is_list_open && chat.picks != 0) {
-            unsafe { sunrise_chat_enter_detour(chat, window, cx) };
-            return;
-        }
-        let (text, channel_id) =
-            DISCORD.with_borrow(|discord| (discord.message_box.clone(), discord.channel_id));
-        let mut plan = Plan {
-            tag: 0,
-            data: [0; 8],
-        };
-        unsafe {
-            sunrise_chat_plan_detour(
-                &mut plan,
-                std::ptr::null_mut(),
-                channel_id,
-                text.as_ptr(),
-                text.len(),
-            )
-        };
-        DISCORD.with_borrow_mut(|discord| match plan.tag {
-            PLAN_TEXT | PLAN_WITH_FILES => {
-                discord.sent.push(PLANNED.take());
-                discord.message_box.clear();
+        crate::test_support::catch_ffi_mock_panic((), || {
+            assert_eq!(chat, chat_ptr());
+            if with_chat(|chat| chat.is_list_open && chat.picks != 0) {
+                unsafe { sunrise_chat_enter_detour(chat, window, cx) };
+                return;
             }
-            PLAN_REACTION | PLAN_CORRECTION => {
-                discord.used_shortcut += 1;
-                discord.message_box.clear();
-            }
-            PLAN_CLEAR => discord.message_box.clear(),
-            PLAN_BOT_COMMAND | PLAN_DISCORD_COMMAND => {
-                discord.used_own_command += 1;
-                discord.message_box.clear();
-            }
-            _ => {}
+            let (text, channel_id) =
+                DISCORD.with_borrow(|discord| (discord.message_box.clone(), discord.channel_id));
+            let mut plan = Plan {
+                tag: 0,
+                data: [0; 8],
+            };
+            unsafe {
+                sunrise_chat_plan_detour(
+                    &mut plan,
+                    std::ptr::null_mut(),
+                    channel_id,
+                    text.as_ptr(),
+                    text.len(),
+                )
+            };
+            DISCORD.with_borrow_mut(|discord| match plan.tag {
+                PLAN_TEXT | PLAN_WITH_FILES => {
+                    discord.sent.push(PLANNED.take());
+                    discord.message_box.clear();
+                }
+                PLAN_REACTION | PLAN_CORRECTION => {
+                    discord.used_shortcut += 1;
+                    discord.message_box.clear();
+                }
+                PLAN_CLEAR => discord.message_box.clear(),
+                PLAN_BOT_COMMAND | PLAN_DISCORD_COMMAND => {
+                    discord.used_own_command += 1;
+                    discord.message_box.clear();
+                }
+                _ => {}
+            });
         });
     }
 
@@ -1685,22 +1687,24 @@ pub(crate) mod tests {
         text: *const u8,
         text_len: usize,
     ) -> *mut Plan {
-        let text = std::str::from_utf8(unsafe { std::slice::from_raw_parts(text, text_len) });
-        let text = text.unwrap();
-        PLANNED.set(text.to_owned());
-        let has_files = DISCORD.with_borrow(|discord| discord.has_files);
-        let tag = match text {
-            _ if has_files => PLAN_WITH_FILES,
-            "" => PLAN_NOTHING,
-            _ if text.starts_with("/shrug") => PLAN_DISCORD_COMMAND,
-            _ if text.starts_with("/bot") => PLAN_BOT_COMMAND,
-            _ if text.starts_with("+:") => PLAN_REACTION,
-            _ if text.starts_with("s/") => PLAN_CORRECTION,
-            _ if text.len() > 2000 => PLAN_TOO_LONG,
-            _ => PLAN_TEXT,
-        };
-        unsafe { (*plan).tag = tag };
-        plan
+        crate::test_support::catch_ffi_mock_panic(plan, || {
+            let text = std::str::from_utf8(unsafe { std::slice::from_raw_parts(text, text_len) });
+            let text = text.unwrap();
+            PLANNED.set(text.to_owned());
+            let has_files = DISCORD.with_borrow(|discord| discord.has_files);
+            let tag = match text {
+                _ if has_files => PLAN_WITH_FILES,
+                "" => PLAN_NOTHING,
+                _ if text.starts_with("/shrug") => PLAN_DISCORD_COMMAND,
+                _ if text.starts_with("/bot") => PLAN_BOT_COMMAND,
+                _ if text.starts_with("+:") => PLAN_REACTION,
+                _ if text.starts_with("s/") => PLAN_CORRECTION,
+                _ if text.len() > 2000 => PLAN_TOO_LONG,
+                _ => PLAN_TEXT,
+            };
+            unsafe { (*plan).tag = tag };
+            plan
+        })
     }
 
     unsafe extern "C" fn discord_plan_drop(_plan: *mut Plan) {
@@ -1712,17 +1716,19 @@ pub(crate) mod tests {
         index: u32,
         generation: u32,
     ) -> *mut c_void {
-        DISCORD.with_borrow(|discord| match (index, generation) {
-            (7, 3) if discord.is_chat_closed => std::ptr::null_mut(),
-            (7, 3) => chat_ptr(),
-            (8, 5) => {
-                let message_box = MessageBox {
-                    unused: 0,
-                    text: StaticStr::leak(discord.message_box.clone()),
-                };
-                Box::leak(Box::new(message_box)) as *mut MessageBox as *mut c_void
-            }
-            _ => panic!("unknown entity"),
+        crate::test_support::catch_ffi_mock_panic(std::ptr::null_mut(), || {
+            DISCORD.with_borrow(|discord| match (index, generation) {
+                (7, 3) if discord.is_chat_closed => std::ptr::null_mut(),
+                (7, 3) => chat_ptr(),
+                (8, 5) => {
+                    let message_box = MessageBox {
+                        unused: 0,
+                        text: StaticStr::leak(discord.message_box.clone()),
+                    };
+                    Box::leak(Box::new(message_box)) as *mut MessageBox as *mut c_void
+                }
+                _ => panic!("unknown entity"),
+            })
         })
     }
 
@@ -1853,6 +1859,7 @@ pub(crate) mod tests {
     }
 
     fn press_enter() {
+        let _mock_guard = crate::test_support::FfiMockPanicGuard::new();
         let mut cx = view_context();
         unsafe {
             sunrise_chat_submit_detour(
@@ -1866,6 +1873,7 @@ pub(crate) mod tests {
 
     /// Without the window that `finish_command` needs.
     fn finish(command: &TypedCommand, content: Option<&str>) -> bool {
+        let _mock_guard = crate::test_support::FfiMockPanicGuard::new();
         let finish = Finish {
             command: command.clone(),
             content: content.map(str::to_owned),
@@ -2253,27 +2261,31 @@ pub(crate) mod tests {
     }
 
     unsafe extern "C" fn discord_list(list: *mut c_void, rows: *mut CommandRows) -> *mut c_void {
-        let CommandRows { next, end } = unsafe { *rows };
-        let len = (end as usize - next as usize) / std::mem::size_of::<CommandRow>();
-        let rows = unsafe { std::slice::from_raw_parts(next, len) };
-        LISTED.set(
-            rows.iter()
-                .map(|row| {
-                    let name = unsafe { row.name.as_str() }.unwrap().to_owned();
-                    (name, row.id, row.options_len)
-                })
-                .collect(),
-        );
-        list
+        crate::test_support::catch_ffi_mock_panic(list, || {
+            let CommandRows { next, end } = unsafe { *rows };
+            let len = (end as usize - next as usize) / std::mem::size_of::<CommandRow>();
+            let rows = unsafe { std::slice::from_raw_parts(next, len) };
+            LISTED.set(
+                rows.iter()
+                    .map(|row| {
+                        let name = unsafe { row.name.as_str() }.unwrap().to_owned();
+                        (name, row.id, row.options_len)
+                    })
+                    .collect(),
+            );
+            list
+        })
     }
 
     fn list(rows: &[CommandRow]) -> (CommandRows, Vec<(String, u8, usize)>) {
+        let _mock_guard = crate::test_support::FfiMockPanicGuard::new();
         let range = rows.as_ptr_range();
         let mut rows = CommandRows {
             next: range.start,
             end: range.end,
         };
         unsafe { sunrise_command_list_detour(std::ptr::null_mut(), &mut rows) };
+        crate::test_support::assert_no_ffi_mock_panic();
         (rows, LISTED.take())
     }
 
@@ -2323,10 +2335,12 @@ pub(crate) mod tests {
         _language: *mut c_void,
         _language_vtable: *const c_void,
     ) -> *mut FoundCommand {
-        let text = std::str::from_utf8(unsafe { std::slice::from_raw_parts(text, text_len) });
-        let is_own = text.unwrap().starts_with("shrug");
-        unsafe { (*found).command[0] = if is_own { 1 } else { NO_COMMAND } };
-        found
+        crate::test_support::catch_ffi_mock_panic(found, || {
+            let text = std::str::from_utf8(unsafe { std::slice::from_raw_parts(text, text_len) });
+            let is_own = text.unwrap().starts_with("shrug");
+            unsafe { (*found).command[0] = if is_own { 1 } else { NO_COMMAND } };
+            found
+        })
     }
 
     unsafe extern "C" fn discord_by_id(
@@ -2363,12 +2377,16 @@ pub(crate) mod tests {
         _list_len: u64,
         query_len: u64,
     ) {
-        assert_eq!((section, query_len), (255, 3));
-        let source = unsafe { std::str::from_utf8(std::slice::from_raw_parts(source, source_len)) };
-        DISCORD.with_borrow_mut(|discord| discord.reported.push(source.unwrap().to_owned()));
+        crate::test_support::catch_ffi_mock_panic((), || {
+            assert_eq!((section, query_len), (255, 3));
+            let source =
+                unsafe { std::str::from_utf8(std::slice::from_raw_parts(source, source_len)) };
+            DISCORD.with_borrow_mut(|discord| discord.reported.push(source.unwrap().to_owned()));
+        });
     }
 
     fn look_up(text: &str) -> Option<(u64, String)> {
+        let _mock_guard = crate::test_support::FfiMockPanicGuard::new();
         let mut found = std::mem::MaybeUninit::<FoundCommand>::zeroed();
         let nobody = std::ptr::null_mut();
         unsafe {
@@ -2384,6 +2402,7 @@ pub(crate) mod tests {
                 nobody,
                 nobody,
             );
+            crate::test_support::assert_no_ffi_mock_panic();
             let found = found.assume_init();
             let options = found.options.as_str().unwrap_or_default().to_owned();
             (found.command[0] != NO_COMMAND).then_some((found.command[0], options))
@@ -2391,10 +2410,12 @@ pub(crate) mod tests {
     }
 
     fn look_up_id(id: &str) -> Option<u64> {
+        let _mock_guard = crate::test_support::FfiMockPanicGuard::new();
         let mut command = [0; 20];
         let nobody = std::ptr::null_mut();
         let (id, len) = (id.as_ptr(), id.len());
         unsafe { sunrise_command_by_id_detour(&mut command, nobody, 200, id, len, nobody, nobody) };
+        crate::test_support::assert_no_ffi_mock_panic();
         Some(command[0]).filter(|id| *id != NO_COMMAND)
     }
 
@@ -2440,10 +2461,12 @@ pub(crate) mod tests {
 
         install_command_selected_orig_ptr(discord_reports as *mut c_void);
         for (id, is_reported) in [("-255", false), ("-254", false), ("-1", true), ("1234567890", true)] {
+            let _mock_guard = crate::test_support::FfiMockPanicGuard::new();
             let mut command = [0; 20];
             (command[1], command[2]) = (id.as_ptr() as u64, id.len() as u64);
             let nobody = std::ptr::null_mut();
             unsafe { sunrise_command_selected_detour(nobody, &command, id.as_ptr(), id.len(), 255, 0, 3) };
+            crate::test_support::assert_no_ffi_mock_panic();
             let reported = DISCORD.with_borrow_mut(|discord| std::mem::take(&mut discord.reported));
             assert_eq!(reported, is_reported.then_some(id).into_iter().collect::<Vec<_>>());
         }
@@ -2464,16 +2487,18 @@ pub(crate) mod tests {
         text: *const u8,
         text_len: usize,
     ) -> *mut c_void {
-        assert_eq!(channel_id, 200);
-        assert!(!IS_PLANNING.get());
-        let text = unsafe { std::str::from_utf8(std::slice::from_raw_parts(text, text_len)) };
-        let result = match text.unwrap() {
-            "/timestamp gone" => NO_CHAT_OPTIONS.into(),
-            text if text.ends_with(':') => 1,
-            _ => 0,
-        };
-        unsafe { (*options)[0] = result };
-        std::ptr::null_mut()
+        crate::test_support::catch_ffi_mock_panic(std::ptr::null_mut(), || {
+            assert_eq!(channel_id, 200);
+            assert!(!IS_PLANNING.get());
+            let text = unsafe { std::str::from_utf8(std::slice::from_raw_parts(text, text_len)) };
+            let result = match text.unwrap() {
+                "/timestamp gone" => NO_CHAT_OPTIONS.into(),
+                text if text.ends_with(':') => 1,
+                _ => 0,
+            };
+            unsafe { (*options)[0] = result };
+            std::ptr::null_mut()
+        })
     }
 
     unsafe extern "C" fn discord_show_option(
@@ -2482,16 +2507,18 @@ pub(crate) mod tests {
         options: *const ChatOptions,
         cx: *mut ViewContext,
     ) -> u8 {
-        assert_eq!((chat, channel_id), (chat_ptr(), 200));
-        assert_eq!(unsafe { (*cx).entity_index }, 7);
-        let is_wrong = unsafe { (*options)[0] == 1 };
-        if is_wrong {
-            DISCORD.with_borrow_mut(|discord| {
-                let text = discord.message_box.clone();
-                discord.shown_options.push(text);
-            });
-        }
-        is_wrong.into()
+        crate::test_support::catch_ffi_mock_panic(0, || {
+            assert_eq!((chat, channel_id), (chat_ptr(), 200));
+            assert_eq!(unsafe { (*cx).entity_index }, 7);
+            let is_wrong = unsafe { (*options)[0] == 1 };
+            if is_wrong {
+                DISCORD.with_borrow_mut(|discord| {
+                    let text = discord.message_box.clone();
+                    discord.shown_options.push(text);
+                });
+            }
+            is_wrong.into()
+        })
     }
 
     unsafe extern "C" fn discord_options_drop(_options: *mut ChatOptions) -> *mut c_void {
@@ -2727,9 +2754,11 @@ pub(crate) mod tests {
             list: *mut c_void,
             rows: *mut CommandRows,
         ) -> *mut c_void {
-            assert!(rows.is_null());
-            LIST_CALLS.fetch_add(1, Ordering::AcqRel);
-            list
+            crate::test_support::catch_ffi_mock_panic(list, || {
+                assert!(rows.is_null());
+                LIST_CALLS.fetch_add(1, Ordering::AcqRel);
+                list
+            })
         }
 
         unsafe extern "C" fn orig_typed(
@@ -2743,9 +2772,11 @@ pub(crate) mod tests {
             _language: *mut c_void,
             _language_vtable: *const c_void,
         ) -> *mut FoundCommand {
-            assert!(found.is_null());
-            TYPED_CALLS.fetch_add(1, Ordering::AcqRel);
-            found
+            crate::test_support::catch_ffi_mock_panic(found, || {
+                assert!(found.is_null());
+                TYPED_CALLS.fetch_add(1, Ordering::AcqRel);
+                found
+            })
         }
 
         unsafe extern "C" fn orig_by_id(
@@ -2757,9 +2788,11 @@ pub(crate) mod tests {
             _language: *mut c_void,
             _language_vtable: *const c_void,
         ) -> *mut Command {
-            assert!(command.is_null());
-            BY_ID_CALLS.fetch_add(1, Ordering::AcqRel);
-            command
+            crate::test_support::catch_ffi_mock_panic(command, || {
+                assert!(command.is_null());
+                BY_ID_CALLS.fetch_add(1, Ordering::AcqRel);
+                command
+            })
         }
 
         unsafe extern "C" fn orig_selected(
@@ -2771,11 +2804,14 @@ pub(crate) mod tests {
             _list_len: u64,
             _query_len: u64,
         ) {
-            assert!(command.is_null());
-            SELECTED_CALLS.fetch_add(1, Ordering::AcqRel);
+            crate::test_support::catch_ffi_mock_panic((), || {
+                assert!(command.is_null());
+                SELECTED_CALLS.fetch_add(1, Ordering::AcqRel);
+            });
         }
 
         let _lock = ONE_AT_A_TIME.lock();
+        let _mock_guard = crate::test_support::FfiMockPanicGuard::new();
         let _plugins = start_discord(&["timestamp"]);
         LIST_CALLS.store(0, Ordering::Release);
         TYPED_CALLS.store(0, Ordering::Release);
@@ -2990,25 +3026,28 @@ pub(crate) mod tests {
             language: *mut c_void,
             language_vtable: *const c_void,
         ) -> *mut c_void {
-            let is_discord_probe =
-                unsafe { (*row).name.as_str() } == Some("dice");
-            if is_discord_probe && !REENTERED.swap(true, Ordering::AcqRel) {
-                // KNOWS_CHOICES must not be held across command_from_row FFI.
-                assert!(
-                    KNOWS_CHOICES.try_lock().is_some(),
-                    "KNOWS_CHOICES mutex was held across command_from_row FFI"
-                );
-                let nested_row =
-                    find_plugin_row(|row| unsafe { row.name.as_str() } == Some("rules"));
-                let mut nested_cmd = [0; 20];
-                assert!(unsafe {
-                    make_command(&mut nested_cmd, state, nested_row, language, language_vtable)
-                });
-            }
-            unsafe { discord_builds_options(command, state, row, language, language_vtable) }
+            crate::test_support::catch_ffi_mock_panic(command as *mut c_void, || {
+                let is_discord_probe =
+                    unsafe { (*row).name.as_str() } == Some("dice");
+                if is_discord_probe && !REENTERED.swap(true, Ordering::AcqRel) {
+                    // KNOWS_CHOICES must not be held across command_from_row FFI.
+                    assert!(
+                        KNOWS_CHOICES.try_lock().is_some(),
+                        "KNOWS_CHOICES mutex was held across command_from_row FFI"
+                    );
+                    let nested_row =
+                        find_plugin_row(|row| unsafe { row.name.as_str() } == Some("rules"));
+                    let mut nested_cmd = [0; 20];
+                    assert!(unsafe {
+                        make_command(&mut nested_cmd, state, nested_row, language, language_vtable)
+                    });
+                }
+                unsafe { discord_builds_options(command, state, row, language, language_vtable) }
+            })
         }
 
         let _lock = ONE_AT_A_TIME.lock();
+        let _mock_guard = crate::test_support::FfiMockPanicGuard::new();
         let plugins = start_discord(&[]);
         let mut rules = command("rules", "Has choices");
         rules.options.push(CommandOption {

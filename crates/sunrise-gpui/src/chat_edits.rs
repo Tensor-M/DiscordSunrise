@@ -338,10 +338,12 @@ mod tests {
         index: u32,
         generation: u32,
     ) -> *mut c_void {
-        assert_eq!((index, generation), (8, 5));
-        let text = DISCORD.with_borrow(|discord| discord.text.clone());
-        let text = StaticStr::from(&*Box::leak(text.into_boxed_str()));
-        Box::leak(Box::new(text)) as *mut StaticStr as *mut c_void
+        crate::test_support::catch_ffi_mock_panic(std::ptr::null_mut(), || {
+            assert_eq!((index, generation), (8, 5));
+            let text = DISCORD.with_borrow(|discord| discord.text.clone());
+            let text = StaticStr::from(&*Box::leak(text.into_boxed_str()));
+            Box::leak(Box::new(text)) as *mut StaticStr as *mut c_void
+        })
     }
 
     unsafe extern "C" fn discord_has_blank(
@@ -349,9 +351,11 @@ mod tests {
         window: *mut c_void,
         _app: *mut c_void,
     ) -> u8 {
-        assert_eq!(unsafe { *(message_box as *const [u32; 2]) }, [8, 5]);
-        assert_eq!(window, WINDOW);
-        DISCORD.with_borrow(|discord| discord.has_blank.into())
+        crate::test_support::catch_ffi_mock_panic(0, || {
+            assert_eq!(unsafe { *(message_box as *const [u32; 2]) }, [8, 5]);
+            assert_eq!(window, WINDOW);
+            DISCORD.with_borrow(|discord| discord.has_blank.into())
+        })
     }
 
     unsafe extern "C" fn discord_save(
@@ -377,11 +381,13 @@ mod tests {
         text: *const u8,
         text_len: usize,
     ) -> *mut c_void {
-        assert_eq!((channel_id, message_id), (CHANNEL, state().message_id));
-        let text = unsafe { std::slice::from_raw_parts(text, text_len) };
-        let text = String::from_utf8(text.to_vec()).unwrap();
-        DISCORD.with_borrow_mut(|discord| discord.saved.push(text));
-        answer
+        crate::test_support::catch_ffi_mock_panic(answer, || {
+            assert_eq!((channel_id, message_id), (CHANNEL, state().message_id));
+            let text = unsafe { std::slice::from_raw_parts(text, text_len) };
+            let text = String::from_utf8(text.to_vec()).unwrap();
+            DISCORD.with_borrow_mut(|discord| discord.saved.push(text));
+            answer
+        })
     }
 
     #[derive(Default)]
@@ -432,10 +438,12 @@ mod tests {
     }
 
     fn press_enter() {
+        let _mock_guard = crate::test_support::FfiMockPanicGuard::new();
         unsafe { sunrise_save_edit_detour(chat(), WINDOW, &mut view_context()) };
     }
 
     fn finish(message: &TypedCommand, content: &str) -> bool {
+        let _mock_guard = crate::test_support::FfiMockPanicGuard::new();
         let (id, text) = (message.edited.unwrap(), &message.text);
         unsafe { save(chat(), WINDOW, &mut view_context(), id, text, content) }
     }

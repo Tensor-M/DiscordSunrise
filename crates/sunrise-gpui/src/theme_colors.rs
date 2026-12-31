@@ -609,13 +609,17 @@ mod tests {
     }
 
     unsafe extern "C" fn alloc(size: usize, align: usize) -> *mut u8 {
-        LIVE.fetch_add(1, Ordering::Relaxed);
-        unsafe { std::alloc::alloc(Layout::from_size_align(size, align).unwrap()) }
+        crate::test_support::catch_ffi_mock_panic(std::ptr::null_mut(), || {
+            LIVE.fetch_add(1, Ordering::Relaxed);
+            unsafe { std::alloc::alloc(Layout::from_size_align(size, align).unwrap()) }
+        })
     }
 
     unsafe extern "C" fn dealloc(at: *mut u8, size: usize, align: usize) {
-        LIVE.fetch_sub(1, Ordering::Relaxed);
-        unsafe { std::alloc::dealloc(at, Layout::from_size_align(size, align).unwrap()) }
+        crate::test_support::catch_ffi_mock_panic((), || {
+            LIVE.fetch_sub(1, Ordering::Relaxed);
+            unsafe { std::alloc::dealloc(at, Layout::from_size_align(size, align).unwrap()) }
+        });
     }
 
     unsafe extern "C" fn nothing(_: *mut c_void) {}
@@ -647,24 +651,26 @@ mod tests {
     }
 
     unsafe extern "C" fn discord_build(built: *mut Palettes, theme: *mut u8) -> *mut Palettes {
-        let bindings = bindings();
-        let given = unsafe { theme.add(THEME_PALETTE).cast::<Palettes>().read() };
-        let base = if given.original.tag == IS_NONE { given.shown } else { given.original };
-        let is_gray = unsafe { theme.read() } == 1;
-        let none = PaletteRef { tag: IS_NONE, at: 0 };
-        let result = unsafe {
-            bindings.add_ref(base);
-            if is_gray {
-                let colors = bindings.read(bindings.colors_of(base).unwrap());
-                let gray = colors.iter().map(|&[r, _, _, a]| [r, r, r, a]).collect::<Vec<_>>();
-                let at = bindings.new_palette(&gray).unwrap();
-                Palettes { shown: PaletteRef { tag: IS_PALETTE, at }, original: base }
-            } else {
-                Palettes { shown: base, original: none }
-            }
-        };
-        unsafe { built.write(result) };
-        built
+        crate::test_support::catch_ffi_mock_panic(built, || {
+            let bindings = bindings();
+            let given = unsafe { theme.add(THEME_PALETTE).cast::<Palettes>().read() };
+            let base = if given.original.tag == IS_NONE { given.shown } else { given.original };
+            let is_gray = unsafe { theme.read() } == 1;
+            let none = PaletteRef { tag: IS_NONE, at: 0 };
+            let result = unsafe {
+                bindings.add_ref(base);
+                if is_gray {
+                    let colors = bindings.read(bindings.colors_of(base).unwrap());
+                    let gray = colors.iter().map(|&[r, _, _, a]| [r, r, r, a]).collect::<Vec<_>>();
+                    let at = bindings.new_palette(&gray).unwrap();
+                    Palettes { shown: PaletteRef { tag: IS_PALETTE, at }, original: base }
+                } else {
+                    Palettes { shown: base, original: none }
+                }
+            };
+            unsafe { built.write(result) };
+            built
+        })
     }
 
     struct FakeTheme {
@@ -706,6 +712,7 @@ mod tests {
             let before = self.get();
             let mut built = before;
             unsafe { sunrise_palette_build_detour(&mut built, self.words.as_mut_ptr().cast()) };
+            crate::test_support::assert_no_ffi_mock_panic();
             assert_eq!(self.get(), before);
             self.drop_palettes();
             self.set(built);
@@ -717,13 +724,14 @@ mod tests {
         }
     }
 
-    fn start() -> parking_lot::MutexGuard<'static, ()> {
+    fn start() -> (parking_lot::MutexGuard<'static, ()>, crate::test_support::FfiMockPanicGuard) {
         let guard = ONE_AT_A_TIME.lock();
+        let mock_guard = crate::test_support::FfiMockPanicGuard::new();
         *BINDINGS.lock() = Some(bindings());
         *DISCORD_COLORS.lock() = None;
         install_palette_build_orig_ptr(discord_build as *mut c_void);
         set_theme_colors(ThemeColors::default());
-        guard
+        (guard, mock_guard)
     }
 
     fn theme_with(css: &str) -> ThemeColors {

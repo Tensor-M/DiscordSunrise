@@ -1310,14 +1310,17 @@ unsafe extern "C" fn mock_panel_avatar(
     _: usize,
     last: usize,
 ) -> *mut c_void {
-    assert_eq!(last, 13, "Discord gets everything that it handed over");
-    unsafe { word(out, GPUI_AVATAR_PLAYER).write(*PANEL_PLAYER.lock() as u64) };
-    out as *mut c_void
+    sunrise_gpui::test_support::catch_ffi_mock_panic(out as *mut c_void, || {
+        assert_eq!(last, 13, "Discord gets everything that it handed over");
+        unsafe { word(out, GPUI_AVATAR_PLAYER).write(*PANEL_PLAYER.lock() as u64) };
+        out as *mut c_void
+    })
 }
 
 #[test]
 fn the_profile_next_to_a_direct_message_knows_people_without_a_picture() {
     let (_guard, discord) = discord();
+    let _mock_guard = sunrise_gpui::test_support::FfiMockPanicGuard::new();
     discord.draws_avatars();
     install_panel_avatar_orig_ptr(mock_panel_avatar as *mut c_void);
     decorate("avatar-status-");
@@ -1327,6 +1330,7 @@ fn the_profile_next_to_a_direct_message_knows_people_without_a_picture() {
         let out = avatar.at(0);
         sunrise_panel_avatar_detour(out, PERSON, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13);
     }
+    sunrise_gpui::test_support::assert_no_ffi_mock_panic();
     discord.avatar(&mut avatar);
     assert_eq!(questions(), [format!("[\"{PERSON}\"]")]);
 
@@ -1345,13 +1349,16 @@ unsafe extern "C" fn mock_profile_avatar(
     _: usize,
     last: usize,
 ) -> *mut c_void {
-    assert_eq!(last, 7, "Discord gets everything that it handed over");
-    std::ptr::null_mut()
+    sunrise_gpui::test_support::catch_ffi_mock_panic(std::ptr::null_mut(), || {
+        assert_eq!(last, 7, "Discord gets everything that it handed over");
+        std::ptr::null_mut()
+    })
 }
 
 #[test]
 fn an_opened_profile_knows_people_without_a_picture() {
     let (_guard, discord) = discord();
+    let _mock_guard = sunrise_gpui::test_support::FfiMockPanicGuard::new();
     discord.draws_avatars();
     install_profile_avatar_orig_ptr(0, mock_profile_avatar as *mut c_void);
     install_profile_avatar_orig_ptr(1, mock_profile_avatar as *mut c_void);
@@ -1364,6 +1371,7 @@ fn an_opened_profile_knows_people_without_a_picture() {
             sunrise_profile_avatar_detour::<0>(at, 2, 3, 4, 5, 6, 7);
             sunrise_profile_avatar_detour::<1>(at, 2, 3, 4, 5, 6, 7);
         }
+        sunrise_gpui::test_support::assert_no_ffi_mock_panic();
     };
     let asked = |picture: u64| {
         global_decorations().refresh(PLUGIN, 7, None);

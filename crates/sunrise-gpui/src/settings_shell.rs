@@ -939,8 +939,12 @@ mod tests {
 
     #[test]
     fn content_hdr_detour_passes_8_byte_aligned_copy_and_falls_back_on_invalid_ptr() {
-        let prev_orig = ORIG_US_CONTENT_HDR.swap(capture_content_hdr as *mut c_void, Ordering::AcqRel);
-        let prev_active = SUNRISE_PAGE_ACTIVE.swap(true, Ordering::AcqRel);
+        use crate::test_support::{AtomicBoolGuard, AtomicPtrGuard, lock_global_detour_tests};
+
+        let _detour_lock = lock_global_detour_tests();
+        let _orig_guard =
+            AtomicPtrGuard::swap(&ORIG_US_CONTENT_HDR, capture_content_hdr as *mut c_void);
+        let _active_guard = AtomicBoolGuard::swap(&SUNRISE_PAGE_ACTIVE, true);
 
         // Intentionally misaligned input buffer (offset by 1 byte).
         let mut backing = [0xAAu8; US_CONTENT_HDR_COPY_SIZE + 1];
@@ -984,9 +988,6 @@ mod tests {
             );
         }
         assert_eq!(LAST_HDR_PTR_ADDR.load(Ordering::Acquire), 0x100);
-
-        SUNRISE_PAGE_ACTIVE.store(prev_active, Ordering::Release);
-        ORIG_US_CONTENT_HDR.store(prev_orig, Ordering::Release);
     }
 
     #[test]

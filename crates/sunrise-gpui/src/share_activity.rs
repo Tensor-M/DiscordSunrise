@@ -318,9 +318,11 @@ mod tests {
         client: *const usize,
         _from: *const SourceLocation,
     ) {
-        assert_eq!(unsafe { *client }, ACCOUNT.client);
-        DATA.lock()[0] += 1;
-        unsafe { (*data).0[0] = DATA.data_ptr() as usize };
+        crate::test_support::catch_ffi_mock_panic((), || {
+            assert_eq!(unsafe { *client }, ACCOUNT.client);
+            DATA.lock()[0] += 1;
+            unsafe { (*data).0[0] = DATA.data_ptr() as usize };
+        });
     }
 
     unsafe extern "C" fn drop_lock(_data: *mut AccountData) {
@@ -328,8 +330,10 @@ mod tests {
     }
 
     unsafe extern "C" fn is_on(settings: usize) -> u8 {
-        assert_eq!(DATA.lock()[0], 1, "read without the lock");
-        unsafe { *(settings as *const u64) as u8 }
+        crate::test_support::catch_ffi_mock_panic(0, || {
+            assert_eq!(DATA.lock()[0], 1, "read without the lock");
+            unsafe { *(settings as *const u64) as u8 }
+        })
     }
 
     fn share() -> ShareActivity {
@@ -347,12 +351,15 @@ mod tests {
     #[test]
     fn the_switch_is_only_used_for_a_change_and_leaves_the_status_alone() {
         let _guard = TEST.lock();
+        let _mock_guard = crate::test_support::FfiMockPanicGuard::new();
         *DATA.lock() = [0, 1, 1, NO_SESSION];
         SWITCHED.lock().clear();
         let null = std::ptr::null_mut();
         for on in [true, false, false, true] {
             unsafe { share().set(on, ACCOUNT, null, null) };
+            crate::test_support::assert_no_ffi_mock_panic();
             assert_eq!(unsafe { share().is_on(ACCOUNT) }, Some(on));
+            crate::test_support::assert_no_ffi_mock_panic();
         }
         assert_eq!(
             *SWITCHED.lock(),
@@ -364,12 +371,15 @@ mod tests {
     #[test]
     fn discords_defaults_are_not_the_users_choice() {
         let _guard = TEST.lock();
+        let _mock_guard = crate::test_support::FfiMockPanicGuard::new();
         *DATA.lock() = [0, 1, 0, NO_SESSION];
         SWITCHED.lock().clear();
         let null = std::ptr::null_mut();
         assert_eq!(unsafe { share().is_on(ACCOUNT) }, None);
+        crate::test_support::assert_no_ffi_mock_panic();
         for on in [true, false] {
             unsafe { share().set(on, ACCOUNT, null, null) };
+            crate::test_support::assert_no_ffi_mock_panic();
         }
         assert!(SWITCHED.lock().is_empty());
         assert_eq!(DATA.lock()[0], 0, "a lock was kept");
@@ -378,9 +388,11 @@ mod tests {
     #[test]
     fn settings_that_came_with_the_login_are_known() {
         let _guard = TEST.lock();
+        let _mock_guard = crate::test_support::FfiMockPanicGuard::new();
         for is_on in [true, false] {
             *DATA.lock() = [0, is_on.into(), 0, 32];
             assert_eq!(unsafe { share().is_on(ACCOUNT) }, Some(is_on));
+            crate::test_support::assert_no_ffi_mock_panic();
         }
     }
 
@@ -396,18 +408,22 @@ mod tests {
             flag: usize,
             checks_version: usize,
         ) -> *mut c_void {
-            let given = [data as usize, kind.into(), text as usize, len, is_partial];
-            assert_eq!(given, [1, 2, 3, 4, 5]);
-            assert_eq!([events as usize, flag, checks_version], [6, 7, 8]);
-            9 as *mut c_void
+            crate::test_support::catch_ffi_mock_panic(std::ptr::null_mut(), || {
+                let given = [data as usize, kind.into(), text as usize, len, is_partial];
+                assert_eq!(given, [1, 2, 3, 4, 5]);
+                assert_eq!([events as usize, flag, checks_version], [6, 7, 8]);
+                9 as *mut c_void
+            })
         }
+        let _mock_guard = crate::test_support::FfiMockPanicGuard::new();
         install_apply_user_settings_orig_ptr(orig as *mut c_void);
         let returned = unsafe {
             let (data, text) = (1 as *mut c_void, 3 as *const u8);
             sunrise_apply_user_settings_detour(data, 2, text, 4, 5, 6 as *mut c_void, 7, 8)
         };
-        assert_eq!(returned as usize, 9);
         install_apply_user_settings_orig_ptr(std::ptr::null_mut());
+        crate::test_support::assert_no_ffi_mock_panic();
+        assert_eq!(returned as usize, 9);
     }
 
     #[test]
@@ -440,17 +456,22 @@ mod tests {
             error: *mut c_void,
             make_error: *mut c_void,
         ) -> *mut c_void {
-            let given = [out, client, change, error, make_error].map(|word| word as usize);
-            assert_eq!(given, [1, 2, 3, 4, 5]);
-            6 as *mut c_void
+            crate::test_support::catch_ffi_mock_panic(out, || {
+                let given = [out, client, change, error, make_error].map(|word| word as usize);
+                assert_eq!(given, [1, 2, 3, 4, 5]);
+                6 as *mut c_void
+            })
         }
+        let _mock_guard = crate::test_support::FfiMockPanicGuard::new();
         let call = || unsafe {
             let word = |at: usize| at as *mut c_void;
             sunrise_set_user_setting_detour(word(1), word(2), word(3), word(4), word(5)) as usize
         };
         install_set_user_setting_orig_ptr(orig as *mut c_void);
-        assert_eq!(call(), 6);
+        let returned = call();
         install_set_user_setting_orig_ptr(std::ptr::null_mut());
+        crate::test_support::assert_no_ffi_mock_panic();
+        assert_eq!(returned, 6);
         assert_eq!(call(), 1);
     }
 }

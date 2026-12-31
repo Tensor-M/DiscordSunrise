@@ -898,6 +898,10 @@ mod tests {
     fn detour_does_not_reinvoke_orig_when_edit_loaded_icon_panics() {
         use std::sync::atomic::AtomicUsize;
 
+        use crate::test_support::{
+            AtomicPtrGuard, ThreadLocalCellGuard, lock_global_detour_tests,
+        };
+
         static CALL_COUNT: AtomicUsize = AtomicUsize::new(0);
         static SENTINEL_SVG: &[u8] =
             br#"<svg viewBox="0 0 24 24"><path d="M0 0h24v24z"/></svg>"#;
@@ -917,27 +921,28 @@ mod tests {
             out
         }
 
+        let _detour_lock = lock_global_detour_tests();
         CALL_COUNT.store(0, Ordering::SeqCst);
-        let prev_orig = ORIG_COMPOSITE_ASSET_LOAD.swap(
+        let _orig_guard = AtomicPtrGuard::swap(
+            &ORIG_COMPOSITE_ASSET_LOAD,
             fake_orig as *const () as *mut c_void,
-            Ordering::AcqRel,
         );
 
         let path = b"icons/panic-guard-test.svg#half=left";
         let mut out = [COW_OPTION_NONE_TAG, 0, 0];
 
-        TEST_PANIC_IN_EDIT_LOADED_ICON.with(|flag| flag.set(true));
-        let returned = unsafe {
-            sunrise_composite_asset_load_detour(
-                &mut out as *mut [u64; 3],
-                std::ptr::null(),
-                path.as_ptr(),
-                path.len(),
-            )
+        let returned = {
+            let _panic_flag_guard =
+                ThreadLocalCellGuard::replace(&TEST_PANIC_IN_EDIT_LOADED_ICON, true);
+            unsafe {
+                sunrise_composite_asset_load_detour(
+                    &mut out as *mut [u64; 3],
+                    std::ptr::null(),
+                    path.as_ptr(),
+                    path.len(),
+                )
+            }
         };
-        TEST_PANIC_IN_EDIT_LOADED_ICON.with(|flag| flag.set(false));
-
-        ORIG_COMPOSITE_ASSET_LOAD.store(prev_orig, Ordering::Release);
 
         assert_eq!(returned, &mut out as *mut [u64; 3]);
         assert_eq!(CALL_COUNT.load(Ordering::SeqCst), 1);
