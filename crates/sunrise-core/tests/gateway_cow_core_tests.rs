@@ -3,7 +3,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use parking_lot::Mutex;
 use serde_json::json;
-use sunrise_abi::{GatewayEventRef, GatewayInterceptOutcome, ShadowStoreReader};
+use sunrise_abi::{
+    GatewayEventRef, GatewayInterceptOutcome, PluginManifest, PluginPermission, ShadowStoreReader,
+    StorageProvider,
+};
 use sunrise_core::{SunriseCoreSession, SunriseSessionConfig};
 use sunrise_data::EventPredicate;
 
@@ -255,7 +258,7 @@ fn gateway_dispatch_skips_loaded_drain_for_create_reactions_and_ack() {
         );
         // None of these events may drain queued loaded messages on the gateway thread.
         assert!(
-            session.bridge().get_message(9001).is_none(),
+            session.bridge().shadow_store().get_message(9001).is_none(),
             "{name} must not drain queued loaded messages on the gateway thread"
         );
     }
@@ -391,4 +394,66 @@ fn gateway_dispatch_flushes_loaded_messages_before_delete_and_update_hooks() {
             ),
         ]
     );
+}
+
+#[test]
+fn a_plugin_finds_loaded_messages_that_still_wait_for_the_ui_worker() {
+    const PLUGIN: &str = r#"globalThis.__sunrise_register({
+        start(ctx) {
+            for (const name of ["MESSAGE_CREATE", "MESSAGE_REACTION_ADD"]) {
+                ctx.gateway.on(name, (event) => {
+                    const { asked } = JSON.parse(JSON.parse(event).payload_json);
+                    ctx.storage.set(name, ctx.store.getMessage(asked) ? "found" : "missing");
+                });
+            }
+        }
+    });"#;
+    let data_dir = tempfile::tempdir().unwrap();
+    let session =
+        SunriseCoreSession::new(SunriseSessionConfig::headless(data_dir.path())).unwrap();
+    let manifest = PluginManifest {
+        id: "reader".to_owned(),
+        name: "Reader".to_owned(),
+        version: "1.0.0".to_owned(),
+        description: String::new(),
+        authors: Vec::new(),
+        entry: "reader.js".to_owned(),
+        builtin: true,
+        is_wasm: false,
+        permissions: PluginPermission::STORAGE_KV
+            | PluginPermission::STORE_READ
+            | PluginPermission::GATEWAY_LISTEN,
+        subscribed_events: Vec::new(),
+    };
+    session.runtime().load_js_plugin(manifest, PLUGIN, "reader.js").unwrap();
+
+    let message = |id: &str| {
+        json!({
+            "id": id, "channel_id": "400", "type": 0, "content": "hi",
+            "author": { "id": "99", "username": "friend" },
+            "timestamp": "2026-12-20T12:00:00Z", "edited_timestamp": null
+        })
+    };
+    let mut created = message("9203");
+    created["asked"] = "9201".into();
+    let reaction = json!({
+        "user_id": "99", "channel_id": "400", "message_id": "9202", "asked": "9202",
+        "emoji": { "id": null, "name": "🔥" }
+    });
+    for (name, waiting, payload) in [
+        ("MESSAGE_CREATE", "9201", created),
+        ("MESSAGE_REACTION_ADD", "9202", reaction),
+    ] {
+        session.bridge().queue_loaded_message(&message(waiting).to_string());
+        session.process_gateway_event_ref(GatewayEventRef {
+            name,
+            domain_id: 0,
+            payload_json: &payload.to_string(),
+            seq: None,
+            synthetic: false,
+        });
+        let answer = session.bridge().kv_get("reader", name).unwrap();
+        assert_eq!(answer.as_deref(), Some("found"), "{name}");
+    }
+    assert_eq!(session.bridge().take_loaded_messages().len(), 2);
 }

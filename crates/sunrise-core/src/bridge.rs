@@ -822,7 +822,10 @@ impl ShadowStoreReader for SunriseHostBridge {
     }
 
     fn get_message(&self, message_id: Snowflake) -> Option<MessageRecord> {
-        self.shadow_store.get_message(message_id)
+        self.shadow_store.get_message(message_id).or_else(|| {
+            self.store_loaded_messages();
+            self.shadow_store.get_message(message_id)
+        })
     }
 
     fn get_voice_state(&self, user_id: Snowflake) -> Option<VoiceStateRecord> {
