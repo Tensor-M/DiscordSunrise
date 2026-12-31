@@ -1,5 +1,6 @@
 use parking_lot::{Mutex, RwLock};
 use rustc_hash::{FxHashMap, FxHashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use sunrise_abi::{BindTarget, HandlerId, OwnedUiEvent, UiEvent};
@@ -252,11 +253,26 @@ type OwnedEventSink = Arc<dyn Fn(OwnedUiEvent) + Send + Sync>;
 type SettingMutator = Arc<dyn Fn(&str, &str, &str) + Send + Sync>;
 
 static INTERACTION_STORE: OnceLock<RwLock<InteractionStore>> = OnceLock::new();
+static TEXT_INPUT_FOCUSED: AtomicBool = AtomicBool::new(false);
+static SLIDER_DRAGGING: AtomicBool = AtomicBool::new(false);
+static HAS_PRESSED_ELEMENT: AtomicBool = AtomicBool::new(false);
+static HAS_HOVERED_ELEMENT: AtomicBool = AtomicBool::new(false);
+static HAS_OPEN_SELECT_OVERLAY: AtomicBool = AtomicBool::new(false);
 static OWNED_EVENT_SINKS: OnceLock<Mutex<Vec<OwnedEventSink>>> = OnceLock::new();
 static LOCAL_SETTINGS_MUTATOR: Mutex<Option<SettingMutator>> = Mutex::new(None);
 
 fn store() -> &'static RwLock<InteractionStore> {
     INTERACTION_STORE.get_or_init(|| RwLock::new(InteractionStore::default()))
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub struct InteractionStoreWriteGuardForTests(
+    #[allow(dead_code)] parking_lot::RwLockWriteGuard<'static, InteractionStore>,
+);
+
+#[cfg(any(test, feature = "test-support"))]
+pub fn lock_interaction_store_write_for_tests() -> InteractionStoreWriteGuardForTests {
+    InteractionStoreWriteGuardForTests(store().write())
 }
 
 fn event_sinks() -> &'static Mutex<Vec<OwnedEventSink>> {
@@ -451,31 +467,47 @@ pub fn register_interactive_target(spec: InteractiveTargetSpec) {
 
 /// The control under the pointer. Rendering reads this to pick hover colours.
 pub fn hovered_element_id() -> Option<String> {
+    if !HAS_HOVERED_ELEMENT.load(Ordering::Acquire) {
+        return None;
+    }
     store().read().hovered.clone()
 }
 
 /// The control the primary button went down on and has not been released from.
 pub fn pressed_element_id() -> Option<String> {
+    if !HAS_PRESSED_ELEMENT.load(Ordering::Acquire) {
+        return None;
+    }
     store().read().pressed.clone()
 }
 
 /// Returns true if an element that looks different while hovered was entered or left.
 pub fn set_hovered_element(id: Option<&str>) -> bool {
+    if id.is_none() && !HAS_HOVERED_ELEMENT.load(Ordering::Acquire) {
+        return false;
+    }
     let mut guard = store().write();
     if guard.hovered.as_deref() == id {
+        HAS_HOVERED_ELEMENT.store(id.is_some(), Ordering::Release);
         return false;
     }
     let left = std::mem::replace(&mut guard.hovered, id.map(str::to_owned));
+    HAS_HOVERED_ELEMENT.store(id.is_some(), Ordering::Release);
     let sensitive = |id: Option<&str>| id.is_some_and(|i| guard.pointer_sensitive.contains(i));
     sensitive(left.as_deref()) || sensitive(id)
 }
 
 pub fn set_pressed_element(id: Option<&str>) -> bool {
+    if id.is_none() && !HAS_PRESSED_ELEMENT.load(Ordering::Acquire) {
+        return false;
+    }
     let mut guard = store().write();
     if guard.pressed.as_deref() == id {
+        HAS_PRESSED_ELEMENT.store(id.is_some(), Ordering::Release);
         return false;
     }
     let was_pressed = std::mem::replace(&mut guard.pressed, id.map(str::to_owned));
+    HAS_PRESSED_ELEMENT.store(id.is_some(), Ordering::Release);
     let since = guard.pressed_since.take();
     guard.pressed_since = id.map(|_| Instant::now());
     guard.released = was_pressed
@@ -717,35 +749,51 @@ pub fn get_measured_anchor(element_id: &str) -> Option<ClipRectF> {
 }
 
 pub fn set_open_select_overlay(select_id: Option<&str>) {
+    if select_id.is_none() && !HAS_OPEN_SELECT_OVERLAY.load(Ordering::Acquire) {
+        return;
+    }
     {
         let mut guard = store().write();
         if guard.open_select_id.as_deref() == select_id {
+            HAS_OPEN_SELECT_OVERLAY.store(select_id.is_some(), Ordering::Release);
             return;
         }
         guard.open_select_id = select_id.map(str::to_owned);
+        HAS_OPEN_SELECT_OVERLAY.store(select_id.is_some(), Ordering::Release);
     }
     crate::animations::request_animation_frame_pace();
 }
 
 pub fn open_select_overlay_id() -> Option<String> {
+    if !HAS_OPEN_SELECT_OVERLAY.load(Ordering::Acquire) {
+        return None;
+    }
     store().read().open_select_id.clone()
 }
 
 pub fn is_text_input_focused() -> bool {
-    store().read().focused_input.is_some()
+    TEXT_INPUT_FOCUSED.load(Ordering::Acquire)
 }
 
 pub fn focused_input_key() -> Option<String> {
+    if !TEXT_INPUT_FOCUSED.load(Ordering::Acquire) {
+        return None;
+    }
     store().read().focused_input.clone()
 }
 
 pub fn set_focused_input_key(key: Option<&str>) {
+    if key.is_none() && !TEXT_INPUT_FOCUSED.load(Ordering::Acquire) {
+        return;
+    }
     {
         let mut guard = store().write();
         if guard.focused_input.as_deref() == key {
+            TEXT_INPUT_FOCUSED.store(key.is_some(), Ordering::Release);
             return;
         }
         guard.focused_input = key.map(str::to_owned);
+        TEXT_INPUT_FOCUSED.store(key.is_some(), Ordering::Release);
     }
     crate::animations::request_animation_frame_pace();
 }
@@ -855,6 +903,7 @@ pub fn handle_focused_input_key_down(vk: u32, ctrl: bool) -> bool {
         }
         if clear_focus {
             guard.focused_input = None;
+            TEXT_INPUT_FOCUSED.store(false, Ordering::Release);
         }
     }
 
@@ -928,6 +977,7 @@ pub fn begin_slider_drag_at(element_id: &str, rect: ClipRectF, logical_x: f32) -
             grab_offset: grab_offset(&spec, rect, logical_x),
             moved: false,
         });
+        SLIDER_DRAGGING.store(true, Ordering::Release);
     }
     update_active_slider_drag(logical_x)
 }
@@ -1019,7 +1069,15 @@ fn emit_slider_value(element_id: &str, value: f32, phase: SliderPhase) {
 }
 
 pub fn end_active_slider_drag() -> bool {
-    let Some(drag) = store().write().active_slider.take() else {
+    if !SLIDER_DRAGGING.load(Ordering::Acquire) {
+        return false;
+    }
+    let Some(drag) = ({
+        let mut guard = store().write();
+        let drag = guard.active_slider.take();
+        SLIDER_DRAGGING.store(false, Ordering::Release);
+        drag
+    }) else {
         return false;
     };
     if drag.moved {
@@ -1037,7 +1095,7 @@ pub fn end_active_slider_drag() -> bool {
 }
 
 pub fn is_slider_dragging() -> bool {
-    store().read().active_slider.is_some()
+    SLIDER_DRAGGING.load(Ordering::Acquire)
 }
 
 pub(crate) fn dragged_slider_id() -> Option<String> {

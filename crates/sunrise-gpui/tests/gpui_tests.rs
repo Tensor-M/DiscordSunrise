@@ -1123,7 +1123,7 @@ fn live_overlay_host_real_d3d11_composition_render_and_close_clear() {
 
     sub.open_drawer_live();
     assert!(sub.drawer.lock().open);
-    assert!(sub.input_router.lock().drawer_open);
+    assert!(sub.input_router.lock().drawer_open());
     assert!(is_live_overlay_active_fast());
 
     let prims = host
@@ -1137,7 +1137,7 @@ fn live_overlay_host_real_d3d11_composition_render_and_close_clear() {
     sub.drawer.lock().set_open(false);
     let active_after_close = sub.sync_post_command_state(false);
     assert!(!active_after_close);
-    assert!(!sub.input_router.lock().drawer_open);
+    assert!(!sub.input_router.lock().drawer_open());
 }
 
 #[test]
@@ -1159,7 +1159,7 @@ fn plugin_shortcuts_run_before_discord_gets_the_keys() {
         register_global_input_router(r.clone());
         r
     });
-    *router.lock() = InputRouter::new();
+    router.lock().reset();
 
     let keybind = |plugin_id: &str, shortcut: &str| Keybind {
         plugin_id: plugin_id.to_owned(),
@@ -1234,7 +1234,7 @@ fn wndproc_queued_message_interception_swallows_hotkeys_and_typing_as_wm_null() 
         register_global_input_router(r.clone());
         r
     });
-    *router.lock() = InputRouter::new();
+    router.lock().reset();
     assert_ne!(peek_message_w_hook_target() as usize, 0);
 
     let mut idle_key = MSG {
@@ -1254,7 +1254,7 @@ fn wndproc_queued_message_interception_swallows_hotkeys_and_typing_as_wm_null() 
     };
     assert!(intercept_queued_message_with_mods(&mut open_hotkey, true, true, false));
     assert_eq!(open_hotkey.message, WM_NULL);
-    assert!(router.lock().drawer_open);
+    assert!(router.lock().drawer_open());
 
     let mut repeat_hotkey = MSG {
         message: WM_KEYDOWN,
@@ -1264,7 +1264,7 @@ fn wndproc_queued_message_interception_swallows_hotkeys_and_typing_as_wm_null() 
     };
     assert!(intercept_queued_message_with_mods(&mut repeat_hotkey, true, true, false));
     assert_eq!(repeat_hotkey.message, WM_NULL);
-    assert!(router.lock().drawer_open);
+    assert!(router.lock().drawer_open());
 
     assert!(!router.lock().hit_test_overlay(100.0, 100.0));
     router.lock().drawer_rect = Some(ClipRectF::new(860.0, 0.0, 1280.0, 720.0));
@@ -1280,7 +1280,7 @@ fn wndproc_queued_message_interception_swallows_hotkeys_and_typing_as_wm_null() 
     assert!(!intercept_queued_message_with_mods(&mut unfocused_char, false, false, false));
     assert_eq!(unfocused_char.message, WM_CHAR);
 
-    router.lock().egui_wants_keyboard = true;
+    router.lock().set_egui_wants_keyboard(true);
     let mut typed_char = MSG {
         message: WM_CHAR,
         wParam: WPARAM('#' as usize),
@@ -1311,7 +1311,7 @@ fn wndproc_queued_message_interception_swallows_hotkeys_and_typing_as_wm_null() 
         egui::Modifiers::default(),
     );
     assert_eq!(outside_click, WindowInputDecision::PassToPhoenix);
-    assert!(!router.lock().egui_wants_keyboard);
+    assert!(!router.lock().egui_wants_keyboard());
 
     let mut picker_hotkey = MSG {
         message: WM_KEYDOWN,
@@ -1321,8 +1321,8 @@ fn wndproc_queued_message_interception_swallows_hotkeys_and_typing_as_wm_null() 
     };
     assert!(intercept_queued_message_with_mods(&mut picker_hotkey, true, true, false));
     assert_eq!(picker_hotkey.message, WM_NULL);
-    assert!(router.lock().picker_active);
-    assert!(!router.lock().drawer_open);
+    assert!(router.lock().picker_active());
+    assert!(!router.lock().drawer_open());
 
     let mut picker = ElementPicker::new();
     picker.set_active(true);
@@ -1337,8 +1337,8 @@ fn wndproc_queued_message_interception_swallows_hotkeys_and_typing_as_wm_null() 
     };
     assert!(intercept_queued_message_with_mods(&mut esc, false, false, false));
     assert_eq!(esc.message, WM_NULL);
-    assert!(!router.lock().drawer_open);
-    assert!(!router.lock().picker_active);
+    assert!(!router.lock().drawer_open());
+    assert!(!router.lock().picker_active());
 }
 
 #[test]
@@ -2545,7 +2545,7 @@ fn settings_sidebar_selection_unstick_breadcrumb_and_close_reset() {
         register_global_input_router(r.clone());
         r
     });
-    *router.lock() = InputRouter::new();
+    router.lock().reset();
     assert!(activate_sunrise_settings_page());
     let mut esc_msg = MSG {
         message: WM_KEYDOWN,
@@ -3813,7 +3813,7 @@ fn native_settings_search_filters_plugins_and_handles_keyboard_editing_and_escap
         register_global_input_router(r.clone());
         r
     });
-    *router.lock() = InputRouter::new();
+    router.lock().reset();
 
     let mut back_msg = MSG {
         message: WM_KEYDOWN,
@@ -4581,7 +4581,7 @@ fn settings_filter_dropdown_filters_enabled_plugins_and_closes_on_escape() {
         register_global_input_router(r.clone());
         r
     });
-    *router.lock() = InputRouter::new();
+    router.lock().reset();
 
     assert!(dispatch_native_settings_hit("sunrise-filter-dropdown-trigger"));
     assert!(is_filter_dropdown_open());
@@ -4789,7 +4789,7 @@ fn plugin_settings_modal_select_slider_reset_and_layered_escape() {
         register_global_input_router(r.clone());
         r
     });
-    *router.lock() = InputRouter::new();
+    router.lock().reset();
 
     let sim_host = SimulatedPhoenixHostOps::default();
     let mut page_div = [0u8; PHOENIX_DIV_SIZE];
@@ -8620,4 +8620,124 @@ fn wallpaper_decode_bounds_reject_oversized_dimensions_frames_and_memory() {
     let mut in_place = sample.clone();
     premultiply_rgba_in_place(&mut in_place);
     assert_eq!(in_place, expected);
+}
+
+#[test]
+fn wndproc_prefilter_and_atomic_flags_preserve_active_routing_and_avoid_contention_stalls() {
+    let _detour_guard = GLOBAL_DETOUR_TEST_LOCK.lock();
+    use parking_lot::Mutex;
+    use std::sync::mpsc;
+    use std::time::Duration;
+    use sunrise_gpui::interaction::{
+        end_active_slider_drag, handle_focused_input_char, handle_focused_input_key_down,
+        is_text_input_focused, lock_interaction_store_write_for_tests,
+        register_interactive_target, set_focused_input_key, set_hovered_element,
+        set_open_select_overlay, set_pressed_element, text_input_caret, InteractiveTargetSpec,
+    };
+    use sunrise_gpui::prepaint::clear_committed_hitboxes;
+    use sunrise_gpui::wndproc::{
+        global_input_router, register_global_input_router, sunrise_wndproc, WM_MOUSELEAVE,
+    };
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        WM_CHAR, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_SETCURSOR,
+        WM_WINDOWPOSCHANGING,
+    };
+
+    let router = global_input_router().unwrap_or_else(|| {
+        let r = Arc::new(Mutex::new(InputRouter::new()));
+        register_global_input_router(r.clone());
+        r
+    });
+    router.lock().reset();
+    set_focused_input_key(None);
+    let _ = set_hovered_element(None);
+    let _ = set_pressed_element(None);
+    set_open_select_overlay(None);
+    let _ = end_active_slider_drag();
+    clear_committed_hitboxes();
+
+    // 1. Contention regression: holding InputRouter.lock() + INTERACTION_STORE.write() on a helper
+    //    thread must not block pass-through dispatch of unhandled or idle input messages.
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let router_for_holder = router.clone();
+    let holder = std::thread::spawn(move || {
+        let _r_guard = router_for_holder.lock();
+        let _i_guard = lock_interaction_store_write_for_tests();
+        ready_tx.send(()).expect("signal locks held");
+        let _ = release_rx.recv();
+    });
+    ready_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("helper thread acquired locks");
+
+    let (done_tx, done_rx) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let hwnd = HWND::default();
+        for (msg, wp, lp) in [
+            (WM_PAINT, WPARAM(0), LPARAM(0)),
+            (WM_NCHITTEST, WPARAM(0), LPARAM(0)),
+            (WM_SETCURSOR, WPARAM(0), LPARAM(0)),
+            (WM_WINDOWPOSCHANGING, WPARAM(0), LPARAM(0)),
+            (WM_MOUSEMOVE, WPARAM(0), LPARAM((12 << 16) | 24)),
+            (WM_LBUTTONDOWN, WPARAM(0), LPARAM((12 << 16) | 24)),
+            (WM_CHAR, WPARAM('z' as usize), LPARAM(0)),
+            (WM_KEYDOWN, WPARAM(b'Z' as usize), LPARAM(0)),
+        ] {
+            let _ = unsafe { sunrise_wndproc(hwnd, msg, wp, lp) };
+        }
+        let _ = done_tx.send(());
+    });
+    let completed = done_rx.recv_timeout(Duration::from_millis(500));
+    let _ = release_tx.send(());
+    let _ = holder.join();
+    let _ = worker.join();
+    assert!(
+        completed.is_ok(),
+        "sunrise_wndproc stalled on contended InputRouter / INTERACTION_STORE locks"
+    );
+
+    // 2. Active drawer pointer routing still consumes hits inside drawer_rect and clears on leave.
+    {
+        let mut r = router.lock();
+        r.set_drawer_open(true);
+        r.drawer_rect = Some(ClipRectF::new(100.0, 50.0, 400.0, 350.0));
+    }
+    let inside_lp = LPARAM((120 << 16) | 150);
+    let move_res = unsafe { sunrise_wndproc(HWND::default(), WM_MOUSEMOVE, WPARAM(0), inside_lp) };
+    assert_eq!(move_res, LRESULT(0));
+    assert!(router.lock().pointer_in_overlay());
+
+    let click_res =
+        unsafe { sunrise_wndproc(HWND::default(), WM_LBUTTONDOWN, WPARAM(0), inside_lp) };
+    assert_eq!(click_res, LRESULT(0));
+
+    let _ = unsafe { sunrise_wndproc(HWND::default(), WM_MOUSELEAVE, WPARAM(0), LPARAM(0)) };
+    assert!(!router.lock().pointer_in_overlay());
+    let evs = router.lock().drain_egui_events();
+    assert!(evs.iter().any(|e| matches!(e, egui::Event::PointerMoved(_))));
+    assert!(evs.iter().any(|e| matches!(e, egui::Event::PointerButton { pressed: true, .. })));
+    assert!(evs.iter().any(|e| matches!(e, egui::Event::PointerGone)));
+    router.lock().reset();
+
+    // 3. Atomic text input focus flag mirrors both write sites (set_focused_input_key and Escape).
+    let input_key = "prefilter-test-input";
+    register_interactive_target(InteractiveTargetSpec {
+        element_id: input_key.to_owned(),
+        node_key: input_key.to_owned(),
+        focus_input_key: Some(input_key.to_owned()),
+        focus_initial_value: Some(String::new()),
+        ..Default::default()
+    });
+    assert!(!is_text_input_focused());
+    set_focused_input_key(Some(input_key));
+    assert!(is_text_input_focused());
+    assert!(handle_focused_input_char('h' as u32));
+    assert!(handle_focused_input_char('i' as u32));
+    assert_eq!(text_input_caret(input_key), Some(("hi".to_owned(), 2)));
+    assert!(handle_focused_input_key_down(VK_ESCAPE.0 as u32, false));
+    assert!(!is_text_input_focused());
+    set_focused_input_key(None);
 }

@@ -187,7 +187,7 @@ impl GpuiSubsystem {
                 d.lock().set_open(true);
             }
             if let Some(r) = router_weak.upgrade() {
-                r.lock().drawer_open = true;
+                r.lock().set_drawer_open(true);
             }
             set_live_overlay_active_fast(true);
             let hwnd = subclassed_hwnd().or_else(|| dcomp_weak.upgrade().and_then(|dc| dc.lock().hwnd()));
@@ -250,11 +250,11 @@ impl GpuiSubsystem {
         let picker_active = self.picker.lock().active;
         {
             let mut router = self.input_router.lock();
-            router.drawer_open = drawer_open;
+            router.set_drawer_open(drawer_open);
             router.drawer_rect = drawer_rect;
-            router.picker_active = picker_active;
+            router.set_picker_active(picker_active);
             if !drawer_open {
-                router.egui_wants_keyboard = false;
+                router.set_egui_wants_keyboard(false);
             }
         }
         let overlay_active = drawer_open || picker_active || has_fallback_batches;
@@ -276,8 +276,8 @@ impl GpuiSubsystem {
         self.drawer.lock().set_open(true);
         {
             let mut router = self.input_router.lock();
-            router.picker_active = false;
-            router.drawer_open = true;
+            router.set_picker_active(false);
+            router.set_drawer_open(true);
         }
         set_live_overlay_active_fast(true);
         self.sync_fast_path_flags();
@@ -297,11 +297,11 @@ impl GpuiSubsystem {
         }
         {
             let mut router = self.input_router.lock();
-            router.drawer_open = now_open;
+            router.set_drawer_open(now_open);
             if now_open {
-                router.picker_active = false;
+                router.set_picker_active(false);
             } else {
-                router.egui_wants_keyboard = false;
+                router.set_egui_wants_keyboard(false);
             }
         }
         set_live_overlay_active_fast(now_open || self.picker.lock().active);
@@ -405,45 +405,43 @@ impl GpuiSubsystem {
                 .build_overlay_fallback_batches(&mut tree, bounds_tree, template_ctx_provider)
         };
 
-        let events = {
+        let (pointer, events) = {
             let mut router = self.input_router.lock();
             router.set_hit_rects(hit_rects);
-            let pointer = router.pointer_pos;
-            let raw_events = router.drain_egui_events();
-            let picker_clicked_primary = raw_events.iter().any(|ev| {
-                matches!(
-                    ev,
-                    egui::Event::PointerButton {
-                        button: egui::PointerButton::Primary,
-                        pressed: true,
-                        ..
-                    }
-                )
-            });
-            let picker_clicked_secondary = raw_events.iter().any(|ev| {
-                matches!(
-                    ev,
-                    egui::Event::PointerButton {
-                        button: egui::PointerButton::Secondary,
-                        pressed: true,
-                        ..
-                    }
-                )
-            });
-            {
-                let tree = self.scope_tree.read();
-                let mut picker = self.picker.lock();
-                if picker.active {
-                    let _ = picker.update_hover_scaled(&tree, pointer.x, pointer.y, pixels_per_point);
-                    if picker_clicked_secondary {
-                        picker.set_active(false);
-                    } else if picker_clicked_primary {
-                        let _ = picker.pick_current(true);
-                    }
+            (router.pointer_pos, router.drain_egui_events())
+        };
+        let picker_clicked_primary = events.iter().any(|ev| {
+            matches!(
+                ev,
+                egui::Event::PointerButton {
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    ..
+                }
+            )
+        });
+        let picker_clicked_secondary = events.iter().any(|ev| {
+            matches!(
+                ev,
+                egui::Event::PointerButton {
+                    button: egui::PointerButton::Secondary,
+                    pressed: true,
+                    ..
+                }
+            )
+        });
+        {
+            let tree = self.scope_tree.read();
+            let mut picker = self.picker.lock();
+            if picker.active {
+                let _ = picker.update_hover_scaled(&tree, pointer.x, pointer.y, pixels_per_point);
+                if picker_clicked_secondary {
+                    picker.set_active(false);
+                } else if picker_clicked_primary {
+                    let _ = picker.pick_current(true);
                 }
             }
-            raw_events
-        };
+        }
 
         crate::theme_tokens::sync_live_tokens_if_changed();
         let tokens = self.seams.theme_tokens.read().clone();
@@ -477,7 +475,9 @@ impl GpuiSubsystem {
             });
             (out, ctx.wants_keyboard_input())
         };
-        self.input_router.lock().egui_wants_keyboard = wants_keyboard;
+        self.input_router
+            .lock()
+            .set_egui_wants_keyboard(wants_keyboard);
 
         if !egui_output.platform_output.copied_text.is_empty() {
             let _ = copy_text_to_windows_clipboard(&egui_output.platform_output.copied_text);
