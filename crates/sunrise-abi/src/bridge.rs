@@ -134,9 +134,9 @@ pub struct NoticeRequest {
 
 pub const MAX_META_KEY_BYTES: usize = 128;
 pub const MAX_META_VALUE_BYTES: usize = 8 * 1024;
-pub const MAX_META_ENTRIES_PER_PLUGIN: usize = 1024;
-pub const MAX_META_BYTES_PER_PLUGIN: usize = 512 * 1024;
-pub const MAX_META_KEYS_PER_PLUGIN: usize = 256;
+pub const MAX_META_ENTRIES_PER_PLUGIN: usize = 65_536;
+pub const MAX_META_BYTES_PER_PLUGIN: usize = 8 * 1024 * 1024;
+pub const MAX_META_KEYS_PER_PLUGIN: usize = 4096;
 
 pub trait MetaStore: Send + Sync {
     fn get_meta(&self, scope: &str, id: Snowflake, key: &str) -> Option<String>;

@@ -84,7 +84,6 @@ struct TestBridge {
     account_actions: Mutex<Vec<sunrise_abi::AccountAction>>,
     shows_activity: Mutex<Option<bool>>,
     media_watches: Mutex<Vec<u32>>,
-    media_watch_calls: Mutex<Vec<(String, u32)>>,
     fail_media_watch: std::sync::atomic::AtomicBool,
     media_commands: Mutex<Vec<MediaCommand>>,
     media_heard: Mutex<Vec<u32>>,
@@ -139,7 +138,6 @@ impl Default for TestBridge {
             account_actions: Mutex::new(Vec::new()),
             shows_activity: Mutex::new(None),
             media_watches: Mutex::new(Vec::new()),
-            media_watch_calls: Mutex::new(Vec::new()),
             fail_media_watch: std::sync::atomic::AtomicBool::new(false),
             media_commands: Mutex::new(Vec::new()),
             media_heard: Mutex::new(Vec::new()),
@@ -765,10 +763,7 @@ impl sunrise_abi::LoadedMessages for TestBridge {
 }
 
 impl sunrise_abi::MediaControl for TestBridge {
-    fn watch_media(&self, _app: MediaApp, plugin_id: &str, watch: u32) -> Result<(), BridgeError> {
-        self.media_watch_calls
-            .lock()
-            .push((plugin_id.to_owned(), watch));
+    fn watch_media(&self, _app: MediaApp, _plugin_id: &str, watch: u32) -> Result<(), BridgeError> {
         if self
             .fail_media_watch
             .load(std::sync::atomic::Ordering::Acquire)
@@ -7345,7 +7340,7 @@ fn js_endpoint_rules_enforce_quotas_and_length_bounds_in_staging_and_live_modes(
                 let rejectedLong = 0;
                 let rejectedQuota = 0;
                 let accepted = 0;
-                for (let i = 0; i < 100; i++) {{
+                for (let i = 0; i < 400; i++) {{
                     try {{
                         ctx.net.setEndpointRule(JSON.stringify({{
                             rule_id: "rule-" + i,
@@ -7418,7 +7413,7 @@ fn js_endpoint_rules_enforce_quotas_and_length_bounds_in_staging_and_live_modes(
             .lock()
             .get(&("endpoint-quota-staging".to_owned(), "rejected_quota".to_owned()))
             .map(String::as_str),
-        Some((99 - MAX_ENDPOINT_RULES_PER_PLUGIN).to_string().as_str())
+        Some((399 - MAX_ENDPOINT_RULES_PER_PLUGIN).to_string().as_str())
     );
     assert_eq!(
         bridge
@@ -7534,6 +7529,38 @@ fn js_endpoint_rules_enforce_quotas_and_length_bounds_in_staging_and_live_modes(
             .count(),
         1
     );
+}
+
+#[test]
+fn endpoint_quota_error_can_run_plugin_code() {
+    let script = format!(
+        r##"globalThis.__sunrise_register({{
+            start(ctx) {{
+                const add = (i) => ctx.net.setEndpointRule(JSON.stringify({{ rule_id: "r" + i, method: "POST", path_pattern: "/a/" + i, action: "pass" }}));
+                let busy = false;
+                Object.defineProperty(Error.prototype, "message", {{
+                    configurable: true,
+                    set() {{
+                        if (busy) return;
+                        busy = true;
+                        try {{ add(9999); }} catch {{}}
+                    }},
+                }});
+                try {{
+                    for (let i = 0; i <= {}; i++) add(i);
+                }} catch {{}}
+            }}
+        }});"##,
+        sunrise_abi::MAX_ENDPOINT_RULES_PER_PLUGIN
+    );
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let (runtime, _bridge, _frames) = make_runtime();
+        let manifest = manifest("quota-setter", false, PluginPermission::REST_INTERCEPT);
+        let _ = runtime.load_js_plugin(manifest, &script, "index.js");
+        let _ = done.send(());
+    });
+    finished.recv_timeout(Duration::from_secs(20)).expect("the plugin load hung");
 }
 
 #[test]
@@ -7715,6 +7742,33 @@ globalThis.__sunrise_register({
     runtime.unload_plugin("tpl-meta-plugin").expect("unload");
     assert_eq!(runtime.slots().meta_store().scope_entry_count("tpl-meta-plugin"), 0);
     assert_eq!(runtime.slots().meta_store().scope_interned_key_count("tpl-meta-plugin"), 0);
+}
+
+#[test]
+fn meta_set_in_start_survives_a_reload_and_goes_on_unload() {
+    let (runtime, bridge, _frames) = make_runtime();
+    let script = r#"
+globalThis.__sunrise_register({
+    start(ctx) {
+        ctx.meta.set("", "100", "badge", JSON.stringify("new"));
+    }
+});
+"#;
+    let load = || {
+        let manifest = manifest("meta-reload", false, PluginPermission::empty());
+        runtime.load_js_plugin(manifest, script, "meta_reload.js").unwrap();
+    };
+    let badge = || sunrise_abi::MetaStore::get_meta(bridge.as_ref(), "meta-reload", 100, "badge");
+    let count = || runtime.slots().meta_store().scope_entry_count("meta-reload");
+
+    load();
+    runtime.reload_js_plugin("meta-reload", script, "meta_reload.js").unwrap();
+    assert_eq!((badge().as_deref(), count()), (Some(r#""new""#), 1));
+    load();
+    assert_eq!((badge().as_deref(), count()), (Some(r#""new""#), 1));
+
+    runtime.unload_plugin("meta-reload").unwrap();
+    assert_eq!((badge(), count()), (None, 0));
 }
 
 #[test]
@@ -7932,9 +7986,9 @@ export default {{
     assert_eq!(kv("staging_quota_errs"), (500 - max).to_string());
     assert_eq!(kv("staging_handlers_after"), "0");
     assert_eq!(
-        bridge.media_watch_calls.lock().len(),
+        bridge.media_watches.lock().len(),
         max,
-        "bridge must receive at most MAX_MEDIA_WATCHERS_PER_PLUGIN calls from staging"
+        "bridge must hold at most MAX_MEDIA_WATCHERS_PER_PLUGIN watches"
     );
 
     runtime

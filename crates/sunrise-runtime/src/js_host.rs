@@ -197,7 +197,6 @@ struct PendingHostMutations {
     expression_menu_item: Option<sunrise_abi::ExpressionMenuItem>,
     delete_key: Option<DeleteKey>,
     presence_handlers: Vec<sunrise_abi::HandlerId>,
-    media_watches: Vec<(sunrise_abi::MediaApp, u32)>,
     svg_assets: Vec<(String, Vec<u8>)>,
     chatbar_buttons: Vec<ChatbarButtonSpec>,
     removed_chatbar_buttons: Vec<String>,
@@ -231,7 +230,6 @@ impl Default for PendingHostMutations {
             expression_menu_item: None,
             delete_key: None,
             presence_handlers: Vec::new(),
-            media_watches: Vec::new(),
             svg_assets: Vec::new(),
             chatbar_buttons: Vec::new(),
             removed_chatbar_buttons: Vec::new(),
@@ -503,9 +501,6 @@ impl PluginHostState {
             self.bridge.watch_presences(&self.plugin_id, handler_id)?;
             self.presence_handlers.lock().insert(handler_id);
         }
-        for (app, watch) in mutations.media_watches {
-            self.bridge.watch_media(app, &self.plugin_id, watch)?;
-        }
         for (asset_path, bytes) in mutations.svg_assets {
             let normalized = normalize_and_validate_plugin_svg_path(&self.plugin_id, &asset_path)?;
             self.svg_quotas
@@ -563,11 +558,15 @@ impl PluginHostState {
         Ok(())
     }
 
+    fn forget_meta(&self) {
+        self.slots.meta_store().clear_plugin_meta(&self.plugin_id);
+        let _ = self.bridge.clear_meta_scope(&self.plugin_id);
+    }
+
     fn cleanup_bridge_registrations(&self) {
         self.slots.unmount_plugin(&self.plugin_id);
         let _ = self.bridge.unmount_plugin_slots(&self.plugin_id);
         self.gui_mutation_quotas.lock().clear_active(&self.plugin_id);
-        let _ = self.bridge.clear_meta_scope(&self.plugin_id);
         let _ = self.bridge.clear_plugin_gui_mutations(&self.plugin_id);
         self.svg_quotas.lock().clear_active_paths(&self.plugin_id);
         let _ = self.bridge.unregister_plugin_svg_assets(&self.plugin_id);
@@ -990,7 +989,9 @@ impl JsHost {
         *loaded.plugin_ref_slot.lock() = Some(handle);
         loaded.host_state.promote();
         if let Err(err) = loaded.host_state.commit_pending() {
+            let state = loaded.host_state.clone();
             loaded.retire();
+            state.forget_meta();
             return Err(err);
         }
         self.plugins.lock().insert(manifest.id.clone(), loaded);
@@ -1034,7 +1035,9 @@ impl JsHost {
         *staging.plugin_ref_slot.lock() = Some(handle);
         staging.host_state.promote();
         if let Err(err) = staging.host_state.commit_pending() {
+            let state = staging.host_state.clone();
             staging.retire();
+            state.forget_meta();
             return Err(err);
         }
         self.plugins.lock().insert(plugin_id.to_owned(), staging);
@@ -1048,7 +1051,9 @@ impl JsHost {
             .lock()
             .remove(plugin_id)
             .ok_or_else(|| RuntimeError::PluginNotFound(plugin_id.to_owned()))?;
+        let state = old.host_state.clone();
         old.retire();
+        state.forget_meta();
         Ok(())
     }
 
@@ -3658,43 +3663,34 @@ fn build_net_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result<
             spec.plugin_id = st.plugin_id.clone();
             validate_endpoint_rule_spec(&spec)
                 .map_err(|e| throw_js(&ctx, BridgeError::InvalidArgument(e).into()))?;
+            let over_quota = || {
+                let message = format!(
+                    "plugin {} exceeded endpoint rule quota of {MAX_ENDPOINT_RULES_PER_PLUGIN}",
+                    st.plugin_id
+                );
+                throw_js(&ctx, BridgeError::QuotaExceeded(message).into())
+            };
             if st.is_staging() {
-                let mut pending = st.pending.lock();
-                if let Some(existing) = pending
-                    .endpoint_rules
-                    .iter_mut()
-                    .find(|r| r.rule_id == spec.rule_id)
                 {
-                    *existing = spec;
-                    return Ok(());
-                }
-                if pending.endpoint_rules.len() >= MAX_ENDPOINT_RULES_PER_PLUGIN {
-                    return Err(throw_js(
-                        &ctx,
-                        BridgeError::QuotaExceeded(format!(
-                            "plugin {} exceeded endpoint rule quota of {MAX_ENDPOINT_RULES_PER_PLUGIN}",
-                            st.plugin_id
-                        ))
-                        .into(),
-                    ));
-                }
-                pending.endpoint_rules.push(spec);
-                Ok(())
-            } else {
-                {
-                    let active = st.active_endpoint_rules.lock();
-                    if !active.contains(&spec.rule_id)
-                        && active.len() >= MAX_ENDPOINT_RULES_PER_PLUGIN
-                    {
-                        return Err(throw_js(
-                            &ctx,
-                            BridgeError::QuotaExceeded(format!(
-                                "plugin {} exceeded endpoint rule quota of {MAX_ENDPOINT_RULES_PER_PLUGIN}",
-                                st.plugin_id
-                            ))
-                            .into(),
-                        ));
+                    let mut pending = st.pending.lock();
+                    let rules = &mut pending.endpoint_rules;
+                    if let Some(existing) = rules.iter_mut().find(|r| r.rule_id == spec.rule_id) {
+                        *existing = spec;
+                        return Ok(());
                     }
+                    if rules.len() < MAX_ENDPOINT_RULES_PER_PLUGIN {
+                        rules.push(spec);
+                        return Ok(());
+                    }
+                }
+                Err(over_quota())
+            } else {
+                let is_full = {
+                    let active = st.active_endpoint_rules.lock();
+                    !active.contains(&spec.rule_id) && active.len() >= MAX_ENDPOINT_RULES_PER_PLUGIN
+                };
+                if is_full {
+                    return Err(over_quota());
                 }
                 let rule_id = spec.rule_id.clone();
                 st.bridge

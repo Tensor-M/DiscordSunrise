@@ -3,8 +3,7 @@ use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use sunrise_abi::{
-    BridgeError, HandlerId, MAX_PENDING_CHANGED_PRESENCES, MAX_PRESENCE_WATCHERS_PER_PLUGIN,
-    PresenceFeed, Snowflake, UiEvent,
+    BridgeError, HandlerId, MAX_PRESENCE_WATCHERS_PER_PLUGIN, PresenceFeed, Snowflake, UiEvent,
 };
 use sunrise_gpui::interaction::emit_owned_ui_event;
 
@@ -74,12 +73,7 @@ impl PresenceWatchers {
     fn tell(&self, changed: &[Snowflake]) {
         let mut to_tell = Vec::new();
         for watcher in self.0.lock().iter_mut() {
-            for &id in changed {
-                if watcher.changed.len() >= MAX_PENDING_CHANGED_PRESENCES {
-                    break;
-                }
-                watcher.changed.insert(id);
-            }
+            watcher.changed.extend(changed);
             if watcher.told.is_none_or(|at| at.elapsed() > REMIND_AFTER) {
                 watcher.told = Some(Instant::now());
                 to_tell.push((watcher.plugin_id.clone(), watcher.handler_id));
@@ -160,23 +154,5 @@ mod tests {
         watchers.remove_plugin("plugin-a");
         assert_eq!(watchers.0.lock().len(), 1);
         watchers.watch("plugin-a", 999).expect("slot freed by remove_plugin");
-    }
-
-    #[test]
-    fn tell_caps_pending_changed_presences() {
-        let watchers = PresenceWatchers::default();
-        watchers.watch("plugin-a", 1).expect("watch");
-
-        let batch: Vec<Snowflake> = (1..=(MAX_PENDING_CHANGED_PRESENCES as u64 + 500)).collect();
-        watchers.tell(&batch);
-
-        {
-            let guard = watchers.0.lock();
-            assert_eq!(guard[0].changed.len(), MAX_PENDING_CHANGED_PRESENCES);
-        }
-
-        let drained = watchers.take_changed("plugin-a", 1);
-        assert_eq!(drained.len(), MAX_PENDING_CHANGED_PRESENCES);
-        assert!(watchers.take_changed("plugin-a", 1).is_empty());
     }
 }

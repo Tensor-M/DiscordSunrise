@@ -1665,7 +1665,7 @@ mod tests {
         let payload = format!("\"{}\"", "a".repeat(4096));
         let mut accepted = 0usize;
         let mut rejected = false;
-        for i in 0..500u64 {
+        for i in 0..5000u64 {
             match store.set_meta_json("plugin-a", i + 1, "blob", &payload) {
                 Ok(()) => accepted += 1,
                 Err(BridgeError::QuotaExceeded(_)) => {
@@ -1676,7 +1676,7 @@ mod tests {
             }
         }
         assert!(rejected, "expected total byte quota rejection");
-        assert!(accepted > 0 && accepted < 500);
+        assert!(accepted > 0 && accepted < 5000);
         assert!(store.scope_byte_count("plugin-a") <= MAX_META_BYTES_PER_PLUGIN);
         store.clear_scope("plugin-a");
 

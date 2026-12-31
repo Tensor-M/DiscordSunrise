@@ -50,9 +50,7 @@ impl Watches {
         let handlers: Object = ctx.globals().get("__sunrise_ui_handlers")?;
         let key = watch.to_string();
         handlers.set(&key, run)?;
-        if self.state.is_staging() {
-            self.state.pending.lock().media_watches.push((app, watch));
-        } else if let Err(err) = self.state.bridge.watch_media(app, &self.state.plugin_id, watch) {
+        if let Err(err) = self.state.bridge.watch_media(app, &self.state.plugin_id, watch) {
             let _ = handlers.remove(&key);
             return Err(throw_js(ctx, err.into()));
         }
@@ -69,15 +67,7 @@ impl Watches {
 
     fn stop(&self, ctx: &Ctx<'_>, watch: u32) -> rquickjs::Result<()> {
         self.started.lock().retain(|(_, known)| *known != watch);
-        if self.state.is_staging() {
-            self.state
-                .pending
-                .lock()
-                .media_watches
-                .retain(|(_, known)| *known != watch);
-        } else {
-            self.state.bridge.unwatch_media(watch);
-        }
+        self.state.bridge.unwatch_media(watch);
         let handlers: Object = ctx.globals().get("__sunrise_ui_handlers")?;
         handlers.remove(watch.to_string())
     }
@@ -85,11 +75,8 @@ impl Watches {
 
 impl Drop for Watches {
     fn drop(&mut self) {
-        let watches: Vec<_> = self.started.lock().drain(..).collect();
-        if !self.state.is_staging() {
-            for (_, watch) in watches {
-                self.state.bridge.unwatch_media(watch);
-            }
+        for (_, watch) in self.started.lock().drain(..) {
+            self.state.bridge.unwatch_media(watch);
         }
     }
 }
