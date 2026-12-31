@@ -1,11 +1,11 @@
 mod events;
 
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use rustc_hash::FxHashMap;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -983,17 +983,76 @@ impl sunrise::plugin::host::Host for WasmPluginState {
     }
 }
 
+struct EpochTickerState {
+    active_calls: usize,
+    stopped: bool,
+}
+
+struct EpochTickerControl {
+    state: Mutex<EpochTickerState>,
+    condvar: Condvar,
+    epoch_ticks: AtomicU64,
+}
+
+struct ActiveEpochGuard {
+    ticker: Arc<EpochTickerControl>,
+}
+
+impl EpochTickerControl {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(EpochTickerState {
+                active_calls: 0,
+                stopped: false,
+            }),
+            condvar: Condvar::new(),
+            epoch_ticks: AtomicU64::new(0),
+        }
+    }
+
+    fn enter(self: &Arc<Self>) -> ActiveEpochGuard {
+        let mut state = self.state.lock();
+        state.active_calls += 1;
+        if state.active_calls == 1 {
+            self.condvar.notify_one();
+        }
+        drop(state);
+        ActiveEpochGuard {
+            ticker: Arc::clone(self),
+        }
+    }
+
+    fn stop(&self) {
+        let mut state = self.state.lock();
+        state.stopped = true;
+        self.condvar.notify_all();
+    }
+
+    fn epoch_ticks(&self) -> u64 {
+        self.epoch_ticks.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for ActiveEpochGuard {
+    fn drop(&mut self) {
+        let mut state = self.ticker.state.lock();
+        state.active_calls = state.active_calls.saturating_sub(1);
+    }
+}
+
 enum LoadedWasmPlugin {
     Component {
         store: Store<WasmPluginState>,
         bindings: SunrisePlugin,
         registered_styles: Arc<Mutex<Vec<String>>>,
         epoch_deadline_ticks: u64,
+        ticker: Arc<EpochTickerControl>,
     },
     Core {
         store: Store<StoreLimits>,
         instance: wasmtime::Instance,
         epoch_deadline_ticks: u64,
+        ticker: Arc<EpochTickerControl>,
     },
 }
 
@@ -1019,7 +1078,9 @@ impl LoadedWasmPlugin {
                 bindings,
                 registered_styles: _,
                 epoch_deadline_ticks,
+                ticker,
             } => {
+                let _epoch_guard = ticker.enter();
                 start_time_limit(store, *epoch_deadline_ticks);
                 let invocation = sunrise::plugin::types::CommandInvocation {
                     command_name: invocation.command_name.clone(),
@@ -1043,7 +1104,9 @@ impl LoadedWasmPlugin {
                 store,
                 instance,
                 epoch_deadline_ticks,
+                ticker,
             } => {
+                let _epoch_guard = ticker.enter();
                 store.set_epoch_deadline(*epoch_deadline_ticks);
                 let func = instance
                     .get_typed_func::<(i32, i32, i32, i32, i64, i64), i64>(
@@ -1122,13 +1185,13 @@ pub fn detect_wasm_format(wasm_bytes: &[u8]) -> Result<WasmArtifactFormat, Runti
 struct EngineBundle {
     engine: Engine,
     linker: Linker<WasmPluginState>,
-    stop_ticker: Arc<AtomicBool>,
+    ticker: Arc<EpochTickerControl>,
     ticker_handle: Option<JoinHandle<()>>,
 }
 
 impl Drop for EngineBundle {
     fn drop(&mut self) {
-        self.stop_ticker.store(true, Ordering::Release);
+        self.ticker.stop();
         if let Some(handle) = self.ticker_handle.take() {
             let _ = handle.join();
         }
@@ -1187,6 +1250,10 @@ impl WasmHost {
         self.cache_misses.load(Ordering::Relaxed)
     }
 
+    pub fn epoch_tick_count(&self) -> u64 {
+        self.engine.get().map_or(0, |bundle| bundle.ticker.epoch_ticks())
+    }
+
     pub fn loaded_plugin_ids(&self) -> Vec<String> {
         self.plugins.lock().keys().cloned().collect()
     }
@@ -1212,16 +1279,38 @@ impl WasmHost {
         )
         .map_err(|e| RuntimeError::Wasm(e.to_string()))?;
 
-        let stop_ticker = Arc::new(AtomicBool::new(false));
-        let stop_clone = stop_ticker.clone();
+        let ticker = Arc::new(EpochTickerControl::new());
+        let ticker_clone = ticker.clone();
         let engine_clone = engine.clone();
-        let tick_ms = self.config.epoch_tick_ms.max(1);
+        let tick_duration = Duration::from_millis(self.config.epoch_tick_ms.max(1));
         let ticker_handle = std::thread::Builder::new()
             .name("sunrise-wasm-epoch".to_owned())
             .spawn(move || {
-                while !stop_clone.load(Ordering::Acquire) {
-                    std::thread::sleep(Duration::from_millis(tick_ms));
+                let mut state = ticker_clone.state.lock();
+                loop {
+                    while !state.stopped && state.active_calls == 0 {
+                        ticker_clone.condvar.wait(&mut state);
+                    }
+                    if state.stopped {
+                        break;
+                    }
+                    let next_tick = Instant::now() + tick_duration;
+                    while !state.stopped && state.active_calls > 0 {
+                        let wait_result = ticker_clone.condvar.wait_until(&mut state, next_tick);
+                        if wait_result.timed_out() || Instant::now() >= next_tick {
+                            break;
+                        }
+                    }
+                    if state.stopped {
+                        break;
+                    }
+                    if state.active_calls == 0 {
+                        continue;
+                    }
+                    drop(state);
                     engine_clone.increment_epoch();
+                    ticker_clone.epoch_ticks.fetch_add(1, Ordering::Relaxed);
+                    state = ticker_clone.state.lock();
                 }
             })
             .map_err(|e| RuntimeError::Wasm(e.to_string()))?;
@@ -1229,7 +1318,7 @@ impl WasmHost {
         let _ = self.engine.set(EngineBundle {
             engine,
             linker,
-            stop_ticker,
+            ticker,
             ticker_handle: Some(ticker_handle),
         });
         self.engine
@@ -1333,6 +1422,7 @@ impl WasmHost {
         let module = self.load_or_compile_core_module(&bundle.engine, wasm_bytes)?;
         let mut store = Store::new(&bundle.engine, self.make_limits());
         store.limiter(|lim| lim);
+        let _epoch_guard = bundle.ticker.enter();
         store.set_epoch_deadline(self.config.epoch_deadline_ticks);
         let instance = wasmtime::Instance::new(&mut store, &module, &[])
             .map_err(|e| RuntimeError::Wasm(e.to_string()))?;
@@ -1352,10 +1442,12 @@ impl WasmHost {
             });
         }
         let commands = read_core_commands(&mut store, &instance)?;
+        drop(_epoch_guard);
         let plugin = LoadedWasmPlugin::Core {
             store,
             instance,
             epoch_deadline_ticks: self.config.epoch_deadline_ticks,
+            ticker: bundle.ticker.clone(),
         };
         self.add_plugin(info, plugin, Arc::default(), events::Hears::new(&broker, &info.events));
         if commands.is_empty() {
@@ -1418,6 +1510,7 @@ impl WasmHost {
             let ticks = left.as_millis() as u64 / tick_ms + 1;
             Ok(UpdateDeadline::Continue(ticks))
         });
+        let _epoch_guard = bundle.ticker.enter();
         start_time_limit(&mut store, self.config.epoch_deadline_ticks);
         let bindings = SunrisePlugin::instantiate(&mut store, &component, &bundle.linker)
             .map_err(|e| RuntimeError::Wasm(e.to_string()))?;
@@ -1434,6 +1527,7 @@ impl WasmHost {
                     message: msg,
                 })
             });
+        drop(_epoch_guard);
         if let Err(err) = started {
             let styles = std::mem::take(&mut *registered_styles.lock());
             self.remove_registrations(&plugin_id, styles);
@@ -1444,6 +1538,7 @@ impl WasmHost {
             bindings,
             registered_styles,
             epoch_deadline_ticks: self.config.epoch_deadline_ticks,
+            ticker: bundle.ticker.clone(),
         };
         self.add_plugin(info, plugin, is_waiting, hears);
         Ok(())
@@ -1477,7 +1572,9 @@ impl WasmHost {
                 bindings,
                 registered_styles,
                 epoch_deadline_ticks,
+                ticker,
             } => {
+                let _epoch_guard = ticker.enter();
                 start_time_limit(&mut store, epoch_deadline_ticks);
                 let _ = bindings.sunrise_plugin_lifecycle().call_on_stop(&mut store);
                 styles_to_remove = std::mem::take(&mut *registered_styles.lock());
@@ -1486,7 +1583,9 @@ impl WasmHost {
                 mut store,
                 instance,
                 epoch_deadline_ticks,
+                ticker,
             } => {
+                let _epoch_guard = ticker.enter();
                 store.set_epoch_deadline(epoch_deadline_ticks);
                 if let Ok(stop_fn) = instance.get_typed_func::<(), ()>(&mut store, "sunrise_on_stop") {
                     let _ = stop_fn.call(&mut store, ());
@@ -1534,7 +1633,9 @@ impl WasmHost {
                 bindings,
                 registered_styles: _,
                 epoch_deadline_ticks,
+                ticker,
             } => {
+                let _epoch_guard = ticker.enter();
                 start_time_limit(store, *epoch_deadline_ticks);
                 bindings
                     .sunrise_plugin_lifecycle()
@@ -1549,7 +1650,9 @@ impl WasmHost {
                 store,
                 instance,
                 epoch_deadline_ticks,
+                ticker,
             } => {
+                let _epoch_guard = ticker.enter();
                 store.set_epoch_deadline(*epoch_deadline_ticks);
                 let (k_ptr, k_len) = write_guest_bytes(store, instance, key.as_bytes())?;
                 let (v_ptr, v_len) = write_guest_bytes(store, instance, value_json.as_bytes())?;
@@ -1593,7 +1696,9 @@ impl WasmHost {
                 bindings,
                 registered_styles: _,
                 epoch_deadline_ticks,
+                ticker,
             } => {
+                let _epoch_guard = ticker.enter();
                 start_time_limit(store, *epoch_deadline_ticks);
                 store.data_mut().modal_gesture_armed =
                     matches!(event, UiEvent::Click | UiEvent::Toggle(_) | UiEvent::MenuClick(_));
@@ -1626,7 +1731,9 @@ impl WasmHost {
                 store,
                 instance,
                 epoch_deadline_ticks,
+                ticker,
             } => {
+                let _epoch_guard = ticker.enter();
                 store.set_epoch_deadline(*epoch_deadline_ticks);
                 let event_json = serde_json::to_vec(event)?;
                 let (ptr, len) = write_guest_bytes(store, instance, &event_json)?;
@@ -1660,6 +1767,7 @@ impl WasmHost {
         let limits = self.make_limits();
         let mut store = Store::new(&bundle.engine, limits);
         store.limiter(|lim| lim);
+        let _epoch_guard = bundle.ticker.enter();
         store.set_epoch_deadline(self.config.epoch_deadline_ticks);
         let instance = wasmtime::Instance::new(&mut store, &module, &[])
             .map_err(|e| RuntimeError::Wasm(e.to_string()))?;
@@ -1682,6 +1790,7 @@ impl WasmHost {
         let limits = self.make_limits();
         let mut store = Store::new(&bundle.engine, limits);
         store.limiter(|lim| lim);
+        let _epoch_guard = bundle.ticker.enter();
         store.set_epoch_deadline(self.config.epoch_deadline_ticks);
         let instance = wasmtime::Instance::new(&mut store, &module, &[])
             .map_err(|e| RuntimeError::Wasm(e.to_string()))?;

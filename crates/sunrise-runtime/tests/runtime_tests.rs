@@ -2413,6 +2413,68 @@ fn wasmtime_lazy_init_resource_limiter_epoch_trap_and_cache_key() {
 }
 
 #[test]
+fn wasm_epoch_ticker_parks_when_idle_and_after_unload() {
+    let (runtime, _bridge, _frames) = make_runtime();
+    assert_eq!(runtime.wasm_host().epoch_tick_count(), 0);
+
+    let bytes = build_command_component();
+    let broker = PermissionBroker::from_scopes("echo", &["commands"]).expect("broker");
+    runtime.wasm_host().load_wasm_plugin_bytes(broker, &bytes).expect("load plugin");
+    assert!(runtime.wasm_host().is_initialized());
+
+    let result = runtime
+        .execute_command("/echo times:Twice", Some(10), Some(1))
+        .expect("run command")
+        .expect("command result");
+    assert!(result.ok);
+
+    let ticks_after_call = runtime.wasm_host().epoch_tick_count();
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    assert_eq!(
+        runtime.wasm_host().epoch_tick_count(),
+        ticks_after_call,
+        "epoch ticker must not tick while plugins are idle"
+    );
+
+    runtime.unload_plugin("echo").expect("unload plugin");
+    let ticks_after_unload = runtime.wasm_host().epoch_tick_count();
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    assert_eq!(
+        runtime.wasm_host().epoch_tick_count(),
+        ticks_after_unload,
+        "epoch ticker must not tick after all plugins unload"
+    );
+
+    // Confirm the parked ticker wakes up and enforces deadlines on active calls.
+    let infinite_loop_wasm: &[u8] = &[
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+        0x01, 0x04, 0x01, 0x60, 0x00, 0x00,
+        0x03, 0x02, 0x01, 0x00,
+        0x07, 0x08, 0x01, 0x04, b's', b'p', b'i', b'n', 0x00, 0x00,
+        0x0a, 0x09, 0x01, 0x07, 0x00, 0x03, 0x40, 0x0c, 0x00, 0x0b, 0x0b,
+    ];
+    let started = Instant::now();
+    let loop_err = runtime
+        .wasm_host()
+        .execute_core_wasm_sandbox_check(infinite_loop_wasm, "spin")
+        .expect_err("epoch interruption must trap loop after waking from park");
+    assert!(matches!(loop_err, RuntimeError::Wasm(_)), "got {loop_err:?}");
+    assert!(started.elapsed().as_millis() < 2000);
+
+    let ticks_after_trap = runtime.wasm_host().epoch_tick_count();
+    assert!(
+        ticks_after_trap > ticks_after_unload,
+        "epoch ticker must advance while an active WASM call is running"
+    );
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    assert_eq!(
+        runtime.wasm_host().epoch_tick_count(),
+        ticks_after_trap,
+        "epoch ticker must park again once the active call ends"
+    );
+}
+
+#[test]
 fn permission_broker_blocks_undeclared_scopes_and_runtime_calls() {
     let broker = PermissionBroker::from_scopes(
         "restricted",
