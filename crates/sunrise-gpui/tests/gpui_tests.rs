@@ -7522,6 +7522,272 @@ fn batch_upsert_stylesheets_rebuilds_index_and_side_effects_once_preserving_casc
     );
 }
 
+mod wallpaper_reload {
+    use super::*;
+    use std::path::PathBuf;
+    use std::time::{Duration, SystemTime};
+    use sunrise_abi::CompiledStylesheet;
+
+    struct TempWallpaperFile {
+        path: PathBuf,
+    }
+
+    impl TempWallpaperFile {
+        fn new(name: &str, bytes: &[u8]) -> Self {
+            let unique = format!(
+                "sunrise_wp_memo_{}_{}_{}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos(),
+                name
+            );
+            let path = std::env::temp_dir().join(unique);
+            std::fs::write(&path, bytes).expect("write temp wallpaper");
+            Self { path }
+        }
+
+        fn path_str(&self) -> String {
+            self.path
+                .to_str()
+                .expect("utf-8 temp wallpaper path")
+                .to_owned()
+        }
+    }
+
+    impl Drop for TempWallpaperFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+
+    fn encode_png(width: u32, height: u32, rgba: [u8; 4]) -> Vec<u8> {
+        let img = image::RgbaImage::from_pixel(width, height, image::Rgba(rgba));
+        let mut bytes = Vec::new();
+        img.write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Png)
+            .expect("encode png");
+        bytes
+    }
+
+    fn encode_animated_gif() -> Vec<u8> {
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = image::codecs::gif::GifEncoder::new(&mut bytes);
+            let f1 = image::Frame::from_parts(
+                image::RgbaImage::from_pixel(2, 2, image::Rgba([255, 0, 0, 255])),
+                0,
+                0,
+                image::Delay::from_numer_denom_ms(50, 1),
+            );
+            let f2 = image::Frame::from_parts(
+                image::RgbaImage::from_pixel(2, 2, image::Rgba([0, 255, 0, 255])),
+                0,
+                0,
+                image::Delay::from_numer_denom_ms(50, 1),
+            );
+            encoder.encode_frames([f1, f2]).expect("encode gif");
+        }
+        bytes
+    }
+
+    fn wallpaper_sheet(id: &str, path: &str, opacity: f32, blur_px: f32, animated: bool) -> CompiledStylesheet {
+        let mut sheet = CompiledStylesheet::default();
+        sheet.id = id.to_owned();
+        sheet.layer_order = LayerOrder::Theme;
+        sheet.wallpaper = Some(WallpaperSpec {
+            url_or_path: path.to_owned(),
+            opacity,
+            blur_px,
+            animated,
+        });
+        sheet
+    }
+
+    fn token_sheet(id: &str, layer: LayerOrder, value: &str) -> CompiledStylesheet {
+        let mut sheet = CompiledStylesheet::default();
+        sheet.id = id.to_owned();
+        sheet.layer_order = layer;
+        sheet.tokens.insert("--bg-primary".to_owned(), value.to_owned());
+        sheet
+    }
+
+    #[test]
+    fn repeated_stylesheet_mutations_with_unchanged_wallpaper_decode_once() {
+        let file = TempWallpaperFile::new("static.png", &encode_png(4, 4, [20, 40, 60, 255]));
+        let sub = GpuiSubsystem::new(LocatorTable::default(), None);
+
+        sub.upsert_stylesheet(wallpaper_sheet(
+            "wp-theme",
+            &file.path_str(),
+            0.5,
+            4.0,
+            false,
+        ))
+        .expect("upsert wallpaper theme");
+        assert_eq!(sub.wallpaper_load_count(), 1);
+        assert!(sub.loaded_wallpaper_source().is_some());
+
+        // Clear dirty to verify unrelated mutations do not re-dirty the underlay.
+        sub.underlay.write().dirty = false;
+
+        // Repeated QuickCSS upserts and unrelated theme toggles must not re-decode.
+        for i in 0..5 {
+            sub.upsert_stylesheet(token_sheet(
+                "quick-css",
+                LayerOrder::User,
+                &format!("#{i:02}1122"),
+            ))
+            .expect("upsert quickcss");
+        }
+        sub.upsert_stylesheet(token_sheet("extra-theme", LayerOrder::Theme, "#223344"))
+            .expect("upsert extra theme");
+        sub.set_stylesheet_enabled("extra-theme", false)
+            .expect("disable extra theme");
+        sub.set_stylesheet_enabled("extra-theme", true)
+            .expect("enable extra theme");
+
+        assert_eq!(
+            sub.wallpaper_load_count(),
+            1,
+            "unchanged wallpaper must only be decoded once across stylesheet mutations"
+        );
+        assert!(!sub.underlay.read().dirty);
+    }
+
+    #[test]
+    fn updating_wallpaper_opacity_or_blur_updates_in_place_without_resetting_frame() {
+        let file = TempWallpaperFile::new("anim.gif", &encode_animated_gif());
+        let sub = GpuiSubsystem::new(LocatorTable::default(), None);
+
+        sub.upsert_stylesheet(wallpaper_sheet(
+            "wp-theme",
+            &file.path_str(),
+            0.5,
+            2.0,
+            true,
+        ))
+        .expect("upsert animated wallpaper");
+        assert_eq!(sub.wallpaper_load_count(), 1);
+
+        {
+            let mut wl = sub.underlay.write();
+            assert!(wl.tick(60), "animated gif should advance to frame 1");
+            assert_eq!(wl.current_frame, 1);
+            wl.dirty = false;
+        }
+
+        // Update scalar opacity and blur on the same path (including whitespace around path).
+        sub.upsert_stylesheet(wallpaper_sheet(
+            "wp-theme",
+            &format!("  {}  ", file.path_str()),
+            0.85,
+            10.0,
+            true,
+        ))
+        .expect("update wallpaper opacity and blur");
+
+        assert_eq!(
+            sub.wallpaper_load_count(),
+            1,
+            "scalar opacity/blur change must not re-decode wallpaper"
+        );
+        let wl = sub.underlay.read();
+        assert_eq!(wl.current_frame, 1, "GIF playback frame must be preserved");
+        assert_eq!(wl.opacity, 0.85);
+        assert_eq!(wl.blur_px, 10.0);
+        assert!(wl.dirty, "scalar parameter change must mark underlay dirty");
+    }
+
+    #[test]
+    fn modifying_wallpaper_file_or_switching_path_reloads_and_updates_fingerprint() {
+        let file_a = TempWallpaperFile::new("a.png", &encode_png(2, 2, [200, 10, 10, 255]));
+        let file_b = TempWallpaperFile::new("b.png", &encode_png(6, 4, [10, 200, 10, 255]));
+        let sub = GpuiSubsystem::new(LocatorTable::default(), None);
+
+        sub.upsert_stylesheet(wallpaper_sheet(
+            "wp-theme",
+            &file_a.path_str(),
+            0.7,
+            0.0,
+            false,
+        ))
+        .expect("load file A");
+        assert_eq!(sub.wallpaper_load_count(), 1);
+        let fp_a1 = sub.loaded_wallpaper_source().expect("fp A1");
+        assert_eq!(sub.underlay.read().current().unwrap().width, 2);
+
+        // 1. Overwrite file A on disk with different content/dimensions.
+        std::fs::write(&file_a.path, encode_png(8, 8, [10, 10, 200, 255]))
+            .expect("overwrite file A");
+        let opened = std::fs::File::options()
+            .write(true)
+            .open(&file_a.path)
+            .expect("open file A for mtime");
+        opened
+            .set_modified(fp_a1.modified + Duration::from_secs(5))
+            .expect("bump mtime");
+        drop(opened);
+
+        sub.upsert_stylesheet(token_sheet("quick-css", LayerOrder::User, "#abcdef"))
+            .expect("trigger side effects after file A modification");
+        assert_eq!(sub.wallpaper_load_count(), 2);
+        let fp_a2 = sub.loaded_wallpaper_source().expect("fp A2");
+        assert_ne!(fp_a1, fp_a2);
+        assert_eq!(sub.underlay.read().current().unwrap().width, 8);
+
+        // 2. Switch to a different wallpaper path (file B).
+        sub.upsert_stylesheet(wallpaper_sheet(
+            "wp-theme",
+            &file_b.path_str(),
+            0.7,
+            0.0,
+            false,
+        ))
+        .expect("switch to file B");
+        assert_eq!(sub.wallpaper_load_count(), 3);
+        let fp_b = sub.loaded_wallpaper_source().expect("fp B");
+        assert_eq!(fp_b.path, file_b.path_str());
+        assert_ne!(fp_a2, fp_b);
+        assert_eq!(sub.underlay.read().current().unwrap().width, 6);
+        assert_eq!(sub.underlay.read().current().unwrap().height, 4);
+    }
+
+    #[test]
+    fn unsafe_path_is_rejected_and_none_wallpaper_preserves_existing_behavior() {
+        let file = TempWallpaperFile::new("safe.png", &encode_png(3, 3, [50, 100, 150, 255]));
+        let sub = GpuiSubsystem::new(LocatorTable::default(), None);
+
+        sub.upsert_stylesheet(wallpaper_sheet(
+            "wp-theme",
+            &file.path_str(),
+            0.6,
+            1.0,
+            false,
+        ))
+        .expect("load safe wallpaper");
+        assert_eq!(sub.wallpaper_load_count(), 1);
+
+        // Unsafe path must not trigger a reload or corrupt loaded state.
+        sub.upsert_stylesheet(wallpaper_sheet(
+            "wp-theme",
+            "https://example.com/evil.png",
+            0.6,
+            1.0,
+            false,
+        ))
+        .expect("upsert unsafe wallpaper");
+        assert_eq!(sub.wallpaper_load_count(), 1);
+        assert_eq!(sub.underlay.read().current().unwrap().width, 3);
+
+        // Removing wallpaper stylesheet (merged.wallpaper == None) preserves existing behavior.
+        sub.remove_stylesheet("wp-theme")
+            .expect("remove wallpaper theme");
+        assert_eq!(sub.wallpaper_load_count(), 1);
+        assert_eq!(sub.underlay.read().current().unwrap().width, 3);
+    }
+}
+
 #[test]
 fn evaluate_template_tree_evaluates_each_child_once() {
     use std::cell::RefCell;
@@ -8204,4 +8470,154 @@ fn ui_registries_and_handler_owners_are_scoped_by_plugin_id() {
     assert_eq!(lookup_handler_owner(shared_hid), None);
 }
 
+#[test]
+fn wallpaper_decode_bounds_reject_oversized_dimensions_frames_and_memory() {
+    use sunrise_gpui::error::GpuiError;
+    use sunrise_gpui::underlay::{
+        MAX_WALLPAPER_DECODED_BYTES, MAX_WALLPAPER_GIF_FRAMES, MAX_WALLPAPER_HEIGHT,
+        MAX_WALLPAPER_WIDTH, premultiply_rgba, premultiply_rgba_in_place,
+    };
 
+    fn crc32_ieee(bytes: &[u8]) -> u32 {
+        let mut crc: u32 = 0xFFFF_FFFF;
+        for &b in bytes {
+            crc ^= b as u32;
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    fn png_with_patched_ihdr_dims(width: u32, height: u32) -> Vec<u8> {
+        let img = image::RgbaImage::from_pixel(1, 1, image::Rgba([255, 0, 0, 255]));
+        let mut bytes = Vec::new();
+        img.write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Png)
+            .expect("encode base png");
+        assert_eq!(&bytes[12..16], b"IHDR");
+        bytes[16..20].copy_from_slice(&width.to_be_bytes());
+        bytes[20..24].copy_from_slice(&height.to_be_bytes());
+        let crc = crc32_ieee(&bytes[12..29]);
+        bytes[29..33].copy_from_slice(&crc.to_be_bytes());
+        bytes
+    }
+
+    fn gif_with_frames_and_canvas(frame_count: usize, canvas_w: u16, canvas_h: u16) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = image::codecs::gif::GifEncoder::new(&mut bytes);
+            for i in 0..frame_count {
+                let frame = image::Frame::from_parts(
+                    image::RgbaImage::from_pixel(
+                        1,
+                        1,
+                        image::Rgba([(i % 255) as u8, 64, 128, 255]),
+                    ),
+                    0,
+                    0,
+                    image::Delay::from_numer_denom_ms(30, 1),
+                );
+                encoder.encode_frame(frame).expect("encode gif frame");
+            }
+        }
+        assert!(bytes.len() >= 10);
+        bytes[6..8].copy_from_slice(&canvas_w.to_le_bytes());
+        bytes[8..10].copy_from_slice(&canvas_h.to_le_bytes());
+        bytes
+    }
+
+    let spec = WallpaperSpec {
+        url_or_path: "bounds-test".to_owned(),
+        opacity: 1.0,
+        blur_px: 0.0,
+        animated: true,
+    };
+
+    // 1. Oversized static PNG dimensions (width > MAX_WALLPAPER_WIDTH, height > MAX_WALLPAPER_HEIGHT).
+    let mut wide_png = Vec::new();
+    image::RgbaImage::new(MAX_WALLPAPER_WIDTH + 1, 1)
+        .write_to(&mut Cursor::new(&mut wide_png), image::ImageFormat::Png)
+        .expect("encode wide png");
+    let err = UnderlayWallpaper::load_from_bytes(&wide_png, &spec)
+        .expect_err("oversized-width PNG must be rejected");
+    assert!(matches!(err, GpuiError::WallpaperDecode(_)));
+
+    let mut tall_png = Vec::new();
+    image::RgbaImage::new(1, MAX_WALLPAPER_HEIGHT + 1)
+        .write_to(&mut Cursor::new(&mut tall_png), image::ImageFormat::Png)
+        .expect("encode tall png");
+    let err = UnderlayWallpaper::load_from_bytes(&tall_png, &spec)
+        .expect_err("oversized-height PNG must be rejected");
+    assert!(matches!(err, GpuiError::WallpaperDecode(_)));
+
+    // Static PNG within per-axis bounds but exceeding MAX_WALLPAPER_DECODED_BYTES (16384*16384*4 = 1 GiB > 128 MiB).
+    let huge_area_png = png_with_patched_ihdr_dims(MAX_WALLPAPER_WIDTH, MAX_WALLPAPER_HEIGHT);
+    let err = UnderlayWallpaper::load_from_bytes(&huge_area_png, &spec)
+        .expect_err("PNG exceeding decoded byte budget must be rejected before decode");
+    assert!(err.to_string().contains("wallpaper decoded size"), "{err}");
+
+    // Zero-dimension PNG.
+    let zero_png = png_with_patched_ihdr_dims(0, 1);
+    let err = UnderlayWallpaper::load_from_bytes(&zero_png, &spec)
+        .expect_err("zero-width PNG must be rejected");
+    assert!(matches!(err, GpuiError::WallpaperDecode(_)));
+
+    // 2. Oversized-dimension GIF.
+    let wide_gif = gif_with_frames_and_canvas(1, (MAX_WALLPAPER_WIDTH + 1) as u16, 1);
+    let err = UnderlayWallpaper::load_from_bytes(&wide_gif, &spec)
+        .expect_err("oversized-width GIF must be rejected");
+    assert!(matches!(err, GpuiError::WallpaperDecode(_)));
+
+    let zero_gif = gif_with_frames_and_canvas(1, 0, 1);
+    let err = UnderlayWallpaper::load_from_bytes(&zero_gif, &spec)
+        .expect_err("zero-width GIF must be rejected");
+    assert!(matches!(err, GpuiError::WallpaperDecode(_)));
+
+    // 3. Multi-frame GIF exceeding MAX_WALLPAPER_GIF_FRAMES.
+    let too_many_frames_gif = gif_with_frames_and_canvas(MAX_WALLPAPER_GIF_FRAMES + 1, 1, 1);
+    let still = UnderlayWallpaper::load_from_bytes(&too_many_frames_gif, &spec)
+        .expect("GIF with too many frames becomes a still image");
+    assert_eq!(still.frames.len(), 1);
+
+    // 4. Multi-frame GIF within dimension and frame count caps, but exceeding MAX_WALLPAPER_DECODED_BYTES.
+    // 2048x2048x4 = 16 MiB per frame; 9 frames = 144 MiB > 128 MiB.
+    let frames_over_budget = (MAX_WALLPAPER_DECODED_BYTES / (2048 * 2048 * 4)) + 1;
+    assert!(frames_over_budget <= MAX_WALLPAPER_GIF_FRAMES);
+    let mem_bomb_gif = gif_with_frames_and_canvas(frames_over_budget, 2048, 2048);
+    let still = UnderlayWallpaper::load_from_bytes(&mem_bomb_gif, &spec)
+        .expect("GIF over the memory budget becomes a still image");
+    assert_eq!(still.frames.len(), 1);
+    assert!(!still.is_animated());
+    assert_eq!((still.frames[0].width, still.frames[0].height), (2048, 2048));
+
+    // 5. Normal static PNG and normal animated GIF continue to decode and premultiply properly.
+    let mut normal_png = Vec::new();
+    image::RgbaImage::from_pixel(4, 3, image::Rgba([200, 100, 50, 128]))
+        .write_to(&mut Cursor::new(&mut normal_png), image::ImageFormat::Png)
+        .expect("encode normal png");
+    let static_wp =
+        UnderlayWallpaper::load_from_bytes(&normal_png, &spec).expect("decode normal png");
+    assert_eq!(static_wp.frames.len(), 1);
+    assert_eq!(static_wp.frames[0].width, 4);
+    assert_eq!(static_wp.frames[0].height, 3);
+    assert_eq!(
+        &static_wp.frames[0].rgba_premultiplied[..4],
+        &[100, 50, 25, 128]
+    );
+
+    let normal_gif = gif_with_frames_and_canvas(3, 4, 4);
+    let anim_wp =
+        UnderlayWallpaper::load_from_bytes(&normal_gif, &spec).expect("decode normal gif");
+    assert!(anim_wp.is_animated());
+    assert_eq!(anim_wp.frames.len(), 3);
+    assert_eq!(anim_wp.frames[0].width, 4);
+    assert_eq!(anim_wp.frames[0].height, 4);
+
+    // 6. premultiply_rgba_in_place matches premultiply_rgba.
+    let sample = vec![255, 128, 64, 128, 10, 20, 30, 0, 200, 150, 100, 255];
+    let expected = premultiply_rgba(&sample);
+    let mut in_place = sample.clone();
+    premultiply_rgba_in_place(&mut in_place);
+    assert_eq!(in_place, expected);
+}
