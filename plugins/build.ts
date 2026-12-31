@@ -83,6 +83,7 @@ const compatBuild = await Bun.build({
   format: "esm",
   target: "browser",
   minify: true,
+  external: PLUGIN_EXTERNALS,
 });
 if (!compatBuild.success) {
   console.error("vencord-compat build failed", compatBuild.logs);
