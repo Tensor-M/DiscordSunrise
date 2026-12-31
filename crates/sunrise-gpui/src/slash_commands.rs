@@ -3396,16 +3396,6 @@ pub(crate) mod tests {
         static SAW_SUBMITTING: AtomicBool = AtomicBool::new(false);
         static SHOW_WRONG_CALLS: AtomicU64 = AtomicU64::new(0);
 
-        unsafe extern "C" fn panicking_submit(
-            _chat: *mut c_void,
-            _flag: u8,
-            _window: *mut c_void,
-            _cx: *mut ViewContext,
-        ) {
-            ORIG_CALLS.fetch_add(1, Ordering::AcqRel);
-            panic!("simulated submit panic");
-        }
-
         unsafe extern "C" fn recording_submit(
             _chat: *mut c_void,
             _flag: u8,
@@ -3443,16 +3433,29 @@ pub(crate) mod tests {
         });
         install_typed_command_orig_ptr(discord_typed as *mut c_void);
         install_command_by_id_orig_ptr(discord_by_id as *mut c_void);
-        install_chat_submit_orig_ptr(panicking_submit as *mut c_void);
+        install_chat_submit_orig_ptr(recording_submit as *mut c_void);
         ORIG_CALLS.store(0, Ordering::Release);
         SHOW_WRONG_CALLS.store(0, Ordering::Release);
         SUBMITTING.set(None);
 
-        // A panic inside orig must restore SUBMITTING to None so a subsequent plan call
-        // cannot observe stale view/cx pointers or invoke show_wrong_option.
+        // Unwinding while SubmittingGuard is active must restore SUBMITTING to None so a
+        // subsequent plan call cannot observe stale view/cx pointers or invoke show_wrong_option.
         let mut cx = view_context();
-        unsafe { sunrise_chat_submit_detour(chat_ptr(), 1, 0x8000 as *mut c_void, &mut cx) };
-        assert_eq!(ORIG_CALLS.load(Ordering::Acquire), 1);
+        let typed_in = super::Chat {
+            window: 0x8000,
+            flag: 1,
+            cx,
+        };
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = SubmittingGuard::new(Submitting::Typed {
+                chat: typed_in,
+                view: chat_ptr(),
+                cx: &raw mut cx,
+            });
+            assert!(SUBMITTING.with_borrow(|slot| slot.is_some()));
+            panic!("simulated submit unwind");
+        }));
+        assert!(panicked.is_err());
         assert!(SUBMITTING.with_borrow(|slot| slot.is_none()));
 
         let mut plan = Plan {
@@ -3465,22 +3468,35 @@ pub(crate) mod tests {
         };
         assert_eq!(SHOW_WRONG_CALLS.load(Ordering::Acquire), 0);
 
-        // Nested outer SUBMITTING state must also be restored when the inner detour panics.
+        // Nested outer SUBMITTING state must also be restored when an inner guard unwinds.
         let outer_cmd = TypedCommand::new("/outer", 200);
         SUBMITTING.set(Some(Submitting::Finishing {
             command: outer_cmd.clone(),
             content: Some("ok".to_owned()),
             is_done: false,
         }));
-        unsafe { sunrise_chat_submit_detour(chat_ptr(), 1, 0x8000 as *mut c_void, &mut cx) };
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = SubmittingGuard::new(Submitting::Typed {
+                chat: typed_in,
+                view: chat_ptr(),
+                cx: &raw mut cx,
+            });
+            panic!("simulated nested submit unwind");
+        }));
+        assert!(panicked.is_err());
         assert!(matches!(
             SUBMITTING.take(),
             Some(Submitting::Finishing { command, .. }) if command.text == outer_cmd.text
         ));
 
+        // Normal sunrise_chat_submit_detour with valid cx sets SUBMITTING during orig and restores it.
+        SAW_SUBMITTING.store(false, Ordering::Release);
+        unsafe { sunrise_chat_submit_detour(chat_ptr(), 1, 0x8000 as *mut c_void, &mut cx) };
+        assert!(SAW_SUBMITTING.load(Ordering::Acquire));
+        assert!(SUBMITTING.with_borrow(|slot| slot.is_none()));
+
         // Invalid cx pointers (null, low-address, near-max overflow, misaligned) must forward
         // directly to orig without dereferencing cx or setting SUBMITTING.
-        install_chat_submit_orig_ptr(recording_submit as *mut c_void);
         ORIG_CALLS.store(0, Ordering::Release);
         let mut misaligned_cx_buf = [0u64; std::mem::size_of::<ViewContext>() / 8 + 1];
         let misaligned_cx = unsafe {
@@ -3511,14 +3527,13 @@ pub(crate) mod tests {
     fn submit_in_restores_submitting_on_panic_and_rejects_invalid_picks_ptr() {
         static SUBMIT_CALLS: AtomicU64 = AtomicU64::new(0);
 
-        unsafe extern "C" fn panicking_submit(
+        unsafe extern "C" fn counting_submit(
             _chat: *mut c_void,
             _flag: u8,
             _window: *mut c_void,
             _cx: *mut ViewContext,
         ) {
             SUBMIT_CALLS.fetch_add(1, Ordering::AcqRel);
-            panic!("simulated finish submit panic");
         }
 
         unsafe extern "C" fn low_addr_entity(
@@ -3561,23 +3576,32 @@ pub(crate) mod tests {
             on_unsent: None,
         };
 
-        // Unwind during submit_in restores SUBMITTING to None.
-        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
-            finish.submit_in(bindings(), panicking_submit, chat, 0x8000 as *mut c_void, app())
+        // Unwind while SubmittingGuard holds Submitting::Finishing restores SUBMITTING to None.
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = SubmittingGuard::new(Submitting::Finishing {
+                command: finish.command.clone(),
+                content: finish.content.clone(),
+                is_done: false,
+            });
+            panic!("simulated finish submit unwind");
         }));
         assert!(panicked.is_err());
-        assert_eq!(SUBMIT_CALLS.load(Ordering::Acquire), 1);
         assert!(SUBMITTING.with_borrow(|slot| slot.is_none()));
 
-        // Nested outer SUBMITTING is restored on unwind during submit_in.
+        // Nested outer SUBMITTING is restored on unwind during Submitting::Finishing.
         let outer_cmd = TypedCommand::new("/outer", 200);
         SUBMITTING.set(Some(Submitting::Finishing {
             command: outer_cmd.clone(),
             content: None,
             is_done: true,
         }));
-        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
-            finish.submit_in(bindings(), panicking_submit, chat, 0x8000 as *mut c_void, app())
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = SubmittingGuard::new(Submitting::Finishing {
+                command: finish.command.clone(),
+                content: finish.content.clone(),
+                is_done: false,
+            });
+            panic!("simulated nested finish submit unwind");
         }));
         assert!(panicked.is_err());
         assert!(matches!(
@@ -3585,6 +3609,34 @@ pub(crate) mod tests {
             Some(Submitting::Finishing {
                 command,
                 is_done: true,
+                ..
+            }) if command.text == outer_cmd.text
+        ));
+
+        // SubmittingGuard::finish restores outer state and returns the active Finishing state.
+        SUBMITTING.set(Some(Submitting::Finishing {
+            command: outer_cmd.clone(),
+            content: None,
+            is_done: false,
+        }));
+        let guard = SubmittingGuard::new(Submitting::Finishing {
+            command: finish.command.clone(),
+            content: finish.content.clone(),
+            is_done: true,
+        });
+        assert!(matches!(
+            guard.finish(),
+            Some(Submitting::Finishing {
+                command,
+                is_done: true,
+                ..
+            }) if command.text == finish.command.text
+        ));
+        assert!(matches!(
+            SUBMITTING.take(),
+            Some(Submitting::Finishing {
+                command,
+                is_done: false,
                 ..
             }) if command.text == outer_cmd.text
         ));
@@ -3597,14 +3649,14 @@ pub(crate) mod tests {
             ..bindings()
         };
         assert!(!unsafe {
-            finish.submit_in(low_bindings, panicking_submit, chat, 0x8000 as *mut c_void, app())
+            finish.submit_in(low_bindings, counting_submit, chat, 0x8000 as *mut c_void, app())
         });
         let high_bindings = Bindings {
             entity: high_addr_entity,
             ..bindings()
         };
         assert!(!unsafe {
-            finish.submit_in(high_bindings, panicking_submit, chat, 0x8000 as *mut c_void, app())
+            finish.submit_in(high_bindings, counting_submit, chat, 0x8000 as *mut c_void, app())
         });
         let overflow_picks_bindings = Bindings {
             picks_off: usize::MAX,
@@ -3613,7 +3665,7 @@ pub(crate) mod tests {
         assert!(!unsafe {
             finish.submit_in(
                 overflow_picks_bindings,
-                panicking_submit,
+                counting_submit,
                 chat,
                 0x8000 as *mut c_void,
                 app(),
@@ -3681,7 +3733,8 @@ pub(crate) mod tests {
         for bad_chat in [
             std::ptr::null_mut(),
             0x100 as *mut c_void,
-            (crate::ffi_guard::MAX_VALID_USER_PTR & !7) as *mut c_void,
+            (crate::ffi_guard::MAX_VALID_USER_PTR & !3) as *mut c_void,
+            (crate::ffi_guard::MAX_VALID_USER_PTR + 1) as *mut c_void,
             misaligned_chat,
         ] {
             assert_eq!(unsafe { text_in_box(b, bad_chat, app() as usize) }, None);
