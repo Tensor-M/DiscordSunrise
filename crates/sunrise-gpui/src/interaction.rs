@@ -496,6 +496,15 @@ pub(crate) fn pressed_look() -> (Option<String>, bool) {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn expire_released_press_for_tests() {
+    let mut guard = store().write();
+    if let Some((_, until)) = guard.released.as_mut() {
+        *until = Instant::now();
+    }
+}
+
 /// Notes the element that crops `id`. What has scrolled out of it cannot be clicked.
 pub(crate) fn set_clip_container(id: &str, container: Option<&str>) {
     let known = store().read().clip_containers.get(id).map(String::as_str) == container;
