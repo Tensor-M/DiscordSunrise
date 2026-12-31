@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import type { ClickedExpression, ModalSpec, UiNode } from "@sunrise/sdk";
+import { createSunriseClient, setSunriseHost, type ClickedExpression, type ModalSpec, type UiNode } from "@sunrise/sdk";
 import cloner, { cleanName, initials, whyNot } from "../builtin/emoji-cloner.ts";
 import { createMockHost } from "./mock-host.ts";
 
@@ -212,5 +212,156 @@ describe("emoji-cloner", () => {
     expect(openModalCalls - callsBeforeSearch).toBe(query.length);
     expect(texts()).toContain("Sunrise Guild");
     expect(addButton().disabled).toBe(false);
+  });
+
+  test("expressions.load and expressions.add return cancel handles that unregister listeners and block late callbacks", () => {
+    const client = createSunriseClient();
+
+    let loadCalled = 0;
+    const cancelLoad = client.expressions.load(EMOJI, () => {
+      loadCalled += 1;
+    });
+    const loadHandlerId = host.expressions.state.loads.at(-1)!.handlerId;
+    expect(host.state.uiHandlers.has(loadHandlerId)).toBe(true);
+
+    cancelLoad();
+    expect(host.state.uiHandlers.has(loadHandlerId)).toBe(false);
+    host.expressions.finishLoad({ picture: "sunrise/pictures/1.gif", name: "late" });
+    expect(loadCalled).toBe(0);
+
+    let addCalled = 0;
+    const cancelAdd = client.expressions.add({ serverId: CATS.id, expression: EMOJI, name: "wave" }, () => {
+      addCalled += 1;
+    });
+    const addHandlerId = host.expressions.state.adds.at(-1)!.handlerId;
+    expect(host.state.uiHandlers.has(addHandlerId)).toBe(true);
+
+    cancelAdd();
+    expect(host.state.uiHandlers.has(addHandlerId)).toBe(false);
+    host.expressions.finishAdd({ ok: true });
+    expect(addCalled).toBe(0);
+  });
+
+  test("throwing raw.expressions.loadServerIcons cancels its listener without leaking", () => {
+    const client = createSunriseClient();
+    const handlersBefore = host.state.uiHandlers.size;
+    host.raw.expressions.loadServerIcons = () => {
+      throw new Error("missing ADD_EXPRESSIONS");
+    };
+
+    expect(() => client.expressions.loadServerIcons(() => {})).toThrow("missing ADD_EXPRESSIONS");
+    expect(host.state.uiHandlers.size).toBe(handlersBefore);
+  });
+
+  test("addMenuItem disposer is idempotent, generation-guarded, and safe after host teardown", () => {
+    const client = createSunriseClient();
+    let hideCalls = 0;
+    const origHide = host.raw.expressions.hideMenuItem;
+    host.raw.expressions.hideMenuItem = () => {
+      hideCalls += 1;
+      origHide();
+    };
+
+    const disposeFirst = client.expressions.addMenuItem({
+      emojiLabel: "First Emoji",
+      stickerLabel: "First Sticker",
+      onClick: () => {},
+    });
+    const firstHandlerId = host.expressions.state.menuItem!.handlerId;
+
+    const disposeSecond = client.expressions.addMenuItem({
+      emojiLabel: "Second Emoji",
+      stickerLabel: "Second Sticker",
+      onClick: () => {},
+    });
+    const secondHandlerId = host.expressions.state.menuItem!.handlerId;
+
+    // Disposing the stale registration twice must not hide the newer menu item.
+    disposeFirst();
+    disposeFirst();
+    expect(host.state.uiHandlers.has(firstHandlerId)).toBe(false);
+    expect(host.state.uiHandlers.has(secondHandlerId)).toBe(true);
+    expect(host.expressions.state.menuItem).toMatchObject({ emojiLabel: "Second Emoji" });
+    expect(hideCalls).toBe(0);
+
+    // Calling the active disposer after host teardown must not throw and remains idempotent.
+    setSunriseHost(null);
+    expect(() => disposeSecond()).not.toThrow();
+    expect(() => disposeSecond()).not.toThrow();
+    expect(host.state.uiHandlers.has(secondHandlerId)).toBe(false);
+    expect(host.expressions.state.menuItem).toBeNull();
+    expect(hideCalls).toBe(1);
+  });
+
+  test("closing the dialog cancels in-flight load and icon requests and blocks stale Add clicks", () => {
+    host.expressions.click(EMOJI);
+    const loadHandlerId = host.expressions.state.loads.at(-1)!.handlerId;
+    const iconHandlerId = host.expressions.state.iconRequests.at(-1)!;
+    expect(host.state.uiHandlers.has(loadHandlerId)).toBe(true);
+    expect(host.state.uiHandlers.has(iconHandlerId)).toBe(true);
+
+    // Close the modal while load and icon requests are in flight.
+    host.fireUiEvent(modal()!.on_close!, "Click");
+    host.state.modals.clear();
+    expect(host.state.uiHandlers.has(loadHandlerId)).toBe(false);
+    expect(host.state.uiHandlers.has(iconHandlerId)).toBe(false);
+
+    // Open a dialog, make Add enabled, retain the Add button handler, then close and fire it.
+    host.expressions.click(EMOJI);
+    host.expressions.finishLoad({ picture: "sunrise/pictures/1.gif", name: "party_cat" });
+    click(`server-${CATS.id}`);
+    const retainedAddHandler = node("add").on_click!;
+    expect(addButton().disabled).toBe(false);
+
+    host.fireUiEvent(modal()!.on_close!, "Click");
+    host.state.modals.clear();
+    host.fireUiEvent(retainedAddHandler, "Click");
+    expect(host.expressions.state.adds).toHaveLength(0);
+
+    // Also verify retained Add handler after cloner.stop() dispatches zero adds.
+    host.expressions.click(EMOJI);
+    host.expressions.finishLoad({ picture: "sunrise/pictures/1.gif", name: "party_cat" });
+    click(`server-${CATS.id}`);
+    const retainedAddBeforeStop = node("add").on_click!;
+    cloner.stop();
+    host.fireUiEvent(retainedAddBeforeStop, "Click");
+    expect(host.expressions.state.adds).toHaveLength(0);
+  });
+
+  test("stopping cloner cancels pending add requests and suppresses late success or error notices", () => {
+    for (const response of [{ ok: true } as const, { ok: false, message: "late failure" } as const]) {
+      host.state.notices.length = 0;
+      host.expressions.click(EMOJI);
+      host.expressions.finishLoad({ picture: "sunrise/pictures/1.gif", name: "party_cat" });
+      click(`server-${CATS.id}`);
+      click("add");
+
+      const addHandlerId = host.expressions.state.adds.at(-1)!.handlerId;
+      expect(host.state.uiHandlers.has(addHandlerId)).toBe(true);
+
+      cloner.stop();
+      expect(host.state.uiHandlers.has(addHandlerId)).toBe(false);
+
+      host.expressions.finishAdd(response);
+      expect(host.state.notices).toEqual([]);
+      expect(modal()).toBeUndefined();
+
+      cloner.start();
+    }
+  });
+
+  test("starts cleanly and returns a safe cleanup function when host.expressions is absent", () => {
+    cloner.stop();
+    host.cleanup();
+
+    const olderHost = createMockHost("emoji-cloner", cloner.permissions);
+    // Simulate an older Sunrise host without the expressions bridge.
+    delete (olderHost.raw as { expressions?: unknown }).expressions;
+    const handlersBefore = olderHost.state.uiHandlers.size;
+
+    expect(() => cloner.start()).not.toThrow();
+    expect(olderHost.state.uiHandlers.size).toBe(handlersBefore);
+    expect(() => cloner.stop()).not.toThrow();
+    olderHost.cleanup();
   });
 });

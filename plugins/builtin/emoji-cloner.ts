@@ -41,8 +41,11 @@ interface Dialog {
   error: string | null;
 }
 
+let active = false;
 let dialog: Dialog | null = null;
+let stopLoad: (() => void) | null = null;
 let stopIcons: (() => void) | null = null;
+const pendingAdds = new Set<() => void>();
 
 export function cleanName(kind: ClickedExpression["kind"], name: string): string {
   const cleaned = kind === "emoji" ? name.trim().replace(/[^A-Za-z0-9_]+/g, "_") : name.trim();
@@ -217,7 +220,13 @@ function show(ctx: SunriseClient, open: Dialog): void {
     body: body(ctx, open),
     footer: ui.row(
       { style: { gap: 8 } },
-      ui.button({ label: "Cancel", variant: "secondary", onClick: () => close(ctx) }),
+      ui.button({
+        label: "Cancel",
+        variant: "secondary",
+        onClick: () => {
+          if (active && dialog === open) close(ctx);
+        },
+      }),
       ui.button({
         key: "add",
         label: open.isAdding ? "Adding…" : "Add to Server",
@@ -231,15 +240,22 @@ function show(ctx: SunriseClient, open: Dialog): void {
 }
 
 function change(ctx: SunriseClient, open: Dialog, changes: Partial<Dialog>): void {
-  if (dialog !== open) return;
+  if (!active || dialog !== open) return;
   Object.assign(open, changes);
   show(ctx, open);
 }
 
 function forget(): void {
   dialog = null;
+  stopLoad?.();
+  stopLoad = null;
   stopIcons?.();
   stopIcons = null;
+}
+
+function cancelPendingAdds(): void {
+  for (const cancel of pendingAdds) cancel();
+  pendingAdds.clear();
 }
 
 function close(ctx: SunriseClient): void {
@@ -248,12 +264,18 @@ function close(ctx: SunriseClient): void {
 }
 
 function add(ctx: SunriseClient, open: Dialog): void {
+  if (!active || dialog !== open) return;
   const server = open.servers.find(({ id }) => id === open.serverId);
   if (!server || !canAdd(open)) return;
   const { expression } = open;
   const name = cleanName(expression.kind, open.name);
   try {
-    ctx.expressions.add({ serverId: server.id, expression, name }, (added) => {
+    let settled = false;
+    let cancelAdd: (() => void) | null = null;
+    cancelAdd = ctx.expressions.add({ serverId: server.id, expression, name }, (added) => {
+      settled = true;
+      if (cancelAdd) pendingAdds.delete(cancelAdd);
+      if (!active) return;
       if (added.ok) {
         const what = expression.kind === "emoji" ? `:${name}:` : name;
         ctx.notices.success(`Added ${what} to ${server.name}`);
@@ -264,7 +286,10 @@ function add(ctx: SunriseClient, open: Dialog): void {
         ctx.notices.error(whyNot(added));
       }
     });
-    change(ctx, open, { name, isAdding: true, error: null });
+    if (!settled) {
+      pendingAdds.add(cancelAdd);
+      change(ctx, open, { name, isAdding: true, error: null });
+    }
   } catch (error) {
     ctx.log("error", String(error));
     change(ctx, open, { error: whyNot({ ok: false }) });
@@ -272,6 +297,7 @@ function add(ctx: SunriseClient, open: Dialog): void {
 }
 
 function open(ctx: SunriseClient, expression: ClickedExpression): void {
+  if (!active) return;
   forget();
   const canLoad = expression.format !== "lottie";
   const servers: DialogServer[] = ctx.expressions.servers().map((server) => ({
@@ -297,12 +323,17 @@ function open(ctx: SunriseClient, expression: ClickedExpression): void {
   dialog = opened;
   show(ctx, opened);
   if (!canLoad) return;
-  ctx.expressions.load(expression, ({ picture, name }) => {
+  let loadSettled = false;
+  const cancelLoad = ctx.expressions.load(expression, ({ picture, name }) => {
+    loadSettled = true;
+    stopLoad = null;
+    if (!active || dialog !== opened) return;
     const known = opened.name || cleanName(expression.kind, name ?? expression.kind);
     change(ctx, opened, { picture, name: known, isLoading: false });
   });
+  if (!loadSettled && dialog === opened) stopLoad = cancelLoad;
   stopIcons = ctx.expressions.loadServerIcons(() => {
-    if (dialog !== opened) return;
+    if (!active || dialog !== opened) return;
     const updated = new Set<string>();
     for (const { id, icon } of ctx.expressions.servers()) {
       const server = opened.serversById.get(id);
@@ -324,15 +355,27 @@ export default definePlugin({
   permissions: ["ADD_EXPRESSIONS", "UI_SLOTS"],
 
   start(ctx) {
-    dialog = null;
-    const removeItem = ctx.expressions.addMenuItem({
-      emojiLabel: "Clone Emoji",
-      stickerLabel: "Clone Sticker",
-      onClick: (clicked) => open(ctx, clicked),
-    });
+    forget();
+    cancelPendingAdds();
+    active = true;
+    let removeItem: (() => void) | null = null;
+    try {
+      removeItem = ctx.expressions.addMenuItem({
+        emojiLabel: "Clone Emoji",
+        stickerLabel: "Clone Sticker",
+        onClick: (clicked) => open(ctx, clicked),
+      });
+    } catch (error) {
+      active = false;
+      ctx.log("warn", `EmojiCloner could not register menu item: ${String(error)}`);
+    }
     return () => {
-      removeItem();
+      active = false;
+      removeItem?.();
+      removeItem = null;
+      cancelPendingAdds();
       if (dialog) close(ctx);
+      else forget();
     };
   },
 });

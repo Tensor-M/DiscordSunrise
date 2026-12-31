@@ -47,9 +47,9 @@ export interface ExpressionsClient {
   servers(): ExpressionServer[];
   /** `loaded` runs each time a few more of the icons in `servers()` are there. */
   loadServerIcons(loaded: () => void): () => void;
-  load(expression: ClickedExpression, done: (loaded: LoadedExpression) => void): void;
+  load(expression: ClickedExpression, done: (loaded: LoadedExpression) => void): () => void;
   /** Works once for each click, for an emoji or sticker that was loaded before. */
-  add(options: NewExpression, done: (added: AddedExpression) => void): void;
+  add(options: NewExpression, done: (added: AddedExpression) => void): () => void;
 }
 
 export interface RawExpressions {
@@ -68,7 +68,9 @@ function answerIn<T>(event: UiEvent): T | null {
 }
 
 export function createExpressions(raw: () => RawExpressions, listen: Listen): ExpressionsClient {
-  const ask = <T>(send: (handlerId: HandlerId) => void, done: (answer: T) => void) => {
+  let menuItems = 0;
+
+  const ask = <T>(send: (handlerId: HandlerId) => void, done: (answer: T) => void): (() => void) => {
     const { id, cancel } = listen((event, stop) => {
       const answer = answerIn<T>(event);
       if (!answer) return;
@@ -81,24 +83,30 @@ export function createExpressions(raw: () => RawExpressions, listen: Listen): Ex
       cancel();
       throw error;
     }
+    return cancel;
   };
 
   return {
     addMenuItem({ emojiLabel, stickerLabel, onClick }) {
+      const host = raw();
       const { id, cancel } = listen((event) => {
         if (typeof event !== "object" || !("Submit" in event)) return;
         const clicked = parseJsonOrNull<ClickedExpression>(event.Submit);
         if (clicked) onClick(clicked);
       });
       try {
-        raw().showMenuItem(emojiLabel, stickerLabel, id);
+        host.showMenuItem(emojiLabel, stickerLabel, id);
       } catch (error) {
         cancel();
         throw error;
       }
+      const generation = ++menuItems;
+      let disposed = false;
       return () => {
+        if (disposed) return;
+        disposed = true;
         cancel();
-        raw().hideMenuItem();
+        if (generation === menuItems) host.hideMenuItem();
       };
     },
     servers: () => parseJsonOrNull<ExpressionServer[]>(raw().servers()) ?? [],
@@ -109,7 +117,12 @@ export function createExpressions(raw: () => RawExpressions, listen: Listen): Ex
         if (answer.done) stop();
         loaded();
       });
-      raw().loadServerIcons(id);
+      try {
+        raw().loadServerIcons(id);
+      } catch (error) {
+        cancel();
+        throw error;
+      }
       return cancel;
     },
     load: (expression, done) => ask((id) => raw().load(JSON.stringify(expression), id), done),
