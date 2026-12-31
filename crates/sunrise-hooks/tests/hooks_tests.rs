@@ -1487,7 +1487,8 @@ fn http_typing_poll_endpoint_rule_detour_zero_leak() {
         method: "POST".to_owned(),
         path_pattern: "/channels/*/typing".to_owned(),
         action: EndpointRuleAction::Drop,
-    });
+    })
+    .expect("upsert suppress-typing rule");
     assert!(is_typing_drop_fast_path_active());
     assert!(should_drop_endpoint("POST", "/channels/99/typing"));
     assert!(should_drop_endpoint("POST", "/api/v9/channels/99/typing"));
@@ -1526,7 +1527,8 @@ fn http_typing_poll_endpoint_rule_detour_zero_leak() {
         method: "POST".to_owned(),
         path_pattern: "/channels/42/typing".to_owned(),
         action: EndpointRuleAction::Pass,
-    });
+    })
+    .expect("upsert allow-ch-42 rule");
     assert!(is_typing_drop_fast_path_active());
     assert!(!should_drop_endpoint("POST", "/channels/42/typing"));
     assert!(should_drop_endpoint("POST", "/channels/99/typing"));
@@ -1679,4 +1681,97 @@ fn tracking_allocator_bridge_rejects_misaligned_and_overflowing_inputs() {
     }
     assert_eq!(ALLOC_CALLS.load(Ordering::Acquire), 0);
     assert_eq!(DEALLOC_CALLS.load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn endpoint_rule_registry_enforces_per_plugin_quotas_and_field_bounds() {
+    use sunrise_abi::{MAX_ENDPOINT_PATH_PATTERN_LEN, MAX_ENDPOINT_RULES_PER_PLUGIN};
+    use sunrise_hooks::EndpointRuleRegistry;
+
+    let mut reg = EndpointRuleRegistry::new();
+    let make_rule = |plugin_id: &str, rule_id: &str, path: &str, action: EndpointRuleAction| {
+        EndpointRuleSpec {
+            rule_id: rule_id.to_owned(),
+            plugin_id: plugin_id.to_owned(),
+            method: "POST".to_owned(),
+            path_pattern: path.to_owned(),
+            action,
+        }
+    };
+
+    // Oversized path_pattern must be rejected.
+    let oversized = make_rule(
+        "plugin-a",
+        "oversized",
+        &format!("/{}", "a".repeat(MAX_ENDPOINT_PATH_PATTERN_LEN)),
+        EndpointRuleAction::Drop,
+    );
+    assert!(reg.upsert_rule(oversized).is_err());
+    assert!(reg.is_empty());
+
+    // Register up to MAX_ENDPOINT_RULES_PER_PLUGIN distinct rules for plugin-a.
+    for i in 0..MAX_ENDPOINT_RULES_PER_PLUGIN {
+        reg.upsert_rule(make_rule(
+            "plugin-a",
+            &format!("rule-{i}"),
+            &format!("/channels/{i}/typing"),
+            EndpointRuleAction::Pass,
+        ))
+        .expect("rule within quota should succeed");
+    }
+    assert_eq!(reg.len(), MAX_ENDPOINT_RULES_PER_PLUGIN);
+
+    // Updating an existing rule_id while at the cap must succeed in-place.
+    reg.upsert_rule(make_rule(
+        "plugin-a",
+        "rule-0",
+        "/channels/0/typing",
+        EndpointRuleAction::Drop,
+    ))
+    .expect("in-place update at cap should succeed");
+    assert_eq!(reg.len(), MAX_ENDPOINT_RULES_PER_PLUGIN);
+    assert!(reg.should_drop("POST", "/channels/0/typing"));
+
+    // Next distinct rule_id for plugin-a must be rejected.
+    let overflow_err = reg
+        .upsert_rule(make_rule(
+            "plugin-a",
+            "rule-overflow",
+            "/channels/999/typing",
+            EndpointRuleAction::Pass,
+        ))
+        .expect_err("exceeding per-plugin quota should fail");
+    assert!(overflow_err.contains("quota"), "unexpected err: {overflow_err}");
+    assert_eq!(reg.len(), MAX_ENDPOINT_RULES_PER_PLUGIN);
+
+    // A different plugin has its own independent quota.
+    reg.upsert_rule(make_rule(
+        "plugin-b",
+        "rule-0",
+        "/channels/1000/typing",
+        EndpointRuleAction::Pass,
+    ))
+    .expect("plugin-b should have its own quota");
+    assert_eq!(reg.len(), MAX_ENDPOINT_RULES_PER_PLUGIN + 1);
+
+    // Removing a rule frees a slot immediately for plugin-a.
+    assert!(reg.remove_rule("plugin-a", "rule-1"));
+    reg.upsert_rule(make_rule(
+        "plugin-a",
+        "rule-replacement",
+        "/channels/1001/typing",
+        EndpointRuleAction::Pass,
+    ))
+    .expect("slot freed by remove_rule should allow new registration");
+
+    // Clearing plugin-a's rules frees all slots without touching plugin-b.
+    assert_eq!(reg.clear_plugin_rules("plugin-a"), MAX_ENDPOINT_RULES_PER_PLUGIN);
+    assert_eq!(reg.len(), 1);
+    reg.upsert_rule(make_rule(
+        "plugin-a",
+        "rule-fresh",
+        "/channels/1002/typing",
+        EndpointRuleAction::Pass,
+    ))
+    .expect("clear_plugin_rules should free all slots");
 }

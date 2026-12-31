@@ -3,7 +3,7 @@ mod events;
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
@@ -21,7 +21,8 @@ use sunrise_abi::{
     PluginGuiMutationQuotaTracker, PluginPermission, PluginSettingDef, PluginSvgQuotaTracker,
     RestRequest, ScrollPolicy, SettingOptionType, SettingSelectChoice, SlotCommitBatch, StyleProps,
     TemplateDef, UiEvent, UiNode, UiOp, WidgetType, normalize_and_validate_plugin_svg_path,
-    validate_gui_selector_raw, validate_plugin_svg_bytes,
+    validate_gui_selector_raw, validate_plugin_svg_bytes, MAX_ENDPOINT_RULES_PER_PLUGIN,
+    validate_endpoint_rule_spec,
 };
 use wasmtime::component::{Component, Linker};
 use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder, Trap, UpdateDeadline};
@@ -87,6 +88,7 @@ pub struct WasmPluginState {
     pub registered_styles: Arc<Mutex<Vec<String>>>,
     pub svg_quotas: Arc<Mutex<PluginSvgQuotaTracker>>,
     pub gui_mutation_quotas: Arc<Mutex<PluginGuiMutationQuotaTracker>>,
+    pub active_endpoint_rules: BTreeSet<String>,
     pub limits: StoreLimits,
     is_waiting: Arc<AtomicBool>,
     modal_gesture_armed: bool,
@@ -741,9 +743,21 @@ impl sunrise::plugin::host::Host for WasmPluginState {
                 sunrise::plugin::types::EndpointRuleAction::PassRequest => EndpointRuleAction::Pass,
             },
         };
+        validate_endpoint_rule_spec(&converted)?;
+        if !self.active_endpoint_rules.contains(&converted.rule_id)
+            && self.active_endpoint_rules.len() >= MAX_ENDPOINT_RULES_PER_PLUGIN
+        {
+            return Err(format!(
+                "plugin {} exceeded endpoint rule quota of {MAX_ENDPOINT_RULES_PER_PLUGIN}",
+                self.plugin_id
+            ));
+        }
+        let rule_id = converted.rule_id.clone();
         self.bridge
             .upsert_endpoint_rule(converted)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        self.active_endpoint_rules.insert(rule_id);
+        Ok(())
     }
 
     fn remove_endpoint_rule(&mut self, rule_id: String) -> Result<(), String> {
@@ -752,7 +766,9 @@ impl sunrise::plugin::host::Host for WasmPluginState {
             .map_err(|e| e.to_string())?;
         self.bridge
             .remove_endpoint_rule(&self.plugin_id, &rule_id)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        self.active_endpoint_rules.remove(&rule_id);
+        Ok(())
     }
 
     fn upsert_stylesheet(
@@ -1425,6 +1441,7 @@ impl WasmHost {
             registered_styles: registered_styles.clone(),
             svg_quotas: self.svg_quotas.clone(),
             gui_mutation_quotas: self.gui_mutation_quotas.clone(),
+            active_endpoint_rules: BTreeSet::new(),
             limits,
             is_waiting: is_waiting.clone(),
             modal_gesture_armed: false,
@@ -2260,6 +2277,7 @@ mod tests {
             registered_styles: Arc::new(Mutex::new(Vec::new())),
             svg_quotas: Arc::new(Mutex::new(PluginSvgQuotaTracker::new())),
             gui_mutation_quotas: Arc::new(Mutex::new(PluginGuiMutationQuotaTracker::new())),
+            active_endpoint_rules: BTreeSet::new(),
         }
     }
 
@@ -2828,5 +2846,75 @@ mod tests {
             .open_modal(make_spec("m3", "In Settings"))
             .expect("open_modal in settings page should succeed");
         assert_eq!(bridge.modals.lock().last().unwrap().modal_id, "m3");
+    }
+
+    #[test]
+    fn wasm_upsert_endpoint_rule_enforces_validation_and_quota() {
+        use sunrise_abi::MAX_ENDPOINT_PATH_PATTERN_LEN;
+
+        let bridge = Arc::new(RecordingBridge::default());
+        let slots = Arc::new(SlotEvaluator::new(Arc::new(FastMetaStore::new())));
+        let mut state = make_wasm_state("wasm-net", &["rest:intercept"], bridge, slots);
+
+        let make_rule = |id: &str, path: &str, action: sunrise::plugin::types::EndpointRuleAction| {
+            sunrise::plugin::types::EndpointRuleSpec {
+                rule_id: id.to_owned(),
+                method: "POST".to_owned(),
+                path_pattern: path.to_owned(),
+                action,
+            }
+        };
+
+        // Oversized path_pattern is rejected before reaching the bridge.
+        let err = state
+            .upsert_endpoint_rule(make_rule(
+                "oversized",
+                &format!("/{}", "a".repeat(MAX_ENDPOINT_PATH_PATTERN_LEN)),
+                sunrise::plugin::types::EndpointRuleAction::PassRequest,
+            ))
+            .expect_err("oversized path_pattern should fail");
+        assert!(err.contains("path_pattern"), "unexpected err: {err}");
+
+        // Register up to MAX_ENDPOINT_RULES_PER_PLUGIN distinct rules.
+        for i in 0..MAX_ENDPOINT_RULES_PER_PLUGIN {
+            state
+                .upsert_endpoint_rule(make_rule(
+                    &format!("rule-{i}"),
+                    &format!("/channels/{i}/typing"),
+                    sunrise::plugin::types::EndpointRuleAction::PassRequest,
+                ))
+                .expect("rule within quota should succeed");
+        }
+
+        // In-place update at the cap succeeds.
+        state
+            .upsert_endpoint_rule(make_rule(
+                "rule-0",
+                "/channels/0/typing",
+                sunrise::plugin::types::EndpointRuleAction::DropRequest,
+            ))
+            .expect("in-place update at cap should succeed");
+
+        // Next distinct rule_id fails with a quota error.
+        let err = state
+            .upsert_endpoint_rule(make_rule(
+                "rule-overflow",
+                "/channels/overflow/typing",
+                sunrise::plugin::types::EndpointRuleAction::PassRequest,
+            ))
+            .expect_err("exceeding quota should fail");
+        assert!(err.contains("quota"), "unexpected err: {err}");
+
+        // Removing a rule frees a slot immediately.
+        state
+            .remove_endpoint_rule("rule-1".to_owned())
+            .expect("remove_endpoint_rule should succeed");
+        state
+            .upsert_endpoint_rule(make_rule(
+                "rule-replacement",
+                "/channels/replacement/typing",
+                sunrise::plugin::types::EndpointRuleAction::PassRequest,
+            ))
+            .expect("freed slot should allow new rule");
     }
 }

@@ -7286,3 +7286,211 @@ fn gui_rule_quota_error_can_run_plugin_code() {
     });
     finished.recv_timeout(Duration::from_secs(20)).expect("the plugin load hung");
 }
+
+#[test]
+fn js_endpoint_rules_enforce_quotas_and_length_bounds_in_staging_and_live_modes() {
+    use sunrise_abi::{MAX_ENDPOINT_PATH_PATTERN_LEN, MAX_ENDPOINT_RULES_PER_PLUGIN};
+
+    let (runtime, bridge, _ipc) = make_runtime();
+    let perms = PluginPermission::REST_INTERCEPT | PluginPermission::STORAGE_KV;
+
+    // 1. Boundary proof: oversized path_pattern and > MAX_ENDPOINT_RULES_PER_PLUGIN in start(ctx)
+    //    must be rejected rather than silently staging unbounded rules.
+    let boundary_proof_js = format!(
+        r#"
+        globalThis.__sunrise_register({{
+            start(ctx) {{
+                const longPath = "/" + "a".repeat(1024);
+                let rejectedLong = 0;
+                let rejectedQuota = 0;
+                let accepted = 0;
+                for (let i = 0; i < 100; i++) {{
+                    try {{
+                        ctx.net.setEndpointRule(JSON.stringify({{
+                            rule_id: "rule-" + i,
+                            method: "POST",
+                            path_pattern: i === 0 ? longPath : "/channels/" + i + "/typing",
+                            action: "pass"
+                        }}));
+                        accepted += 1;
+                    }} catch (e) {{
+                        const msg = String(e).toLowerCase();
+                        if (i === 0 && msg.includes("path_pattern")) {{
+                            rejectedLong += 1;
+                        }} else if (msg.includes("quota")) {{
+                            rejectedQuota += 1;
+                        }} else {{
+                            throw e;
+                        }}
+                    }}
+                }}
+                // Updating an existing rule at the cap must succeed in-place.
+                ctx.net.setEndpointRule(JSON.stringify({{
+                    rule_id: "rule-1",
+                    method: "POST",
+                    path_pattern: "/channels/1/typing",
+                    action: "drop"
+                }}));
+                // Removing a staged rule frees a slot immediately.
+                ctx.net.removeEndpointRule("rule-2");
+                ctx.net.setEndpointRule(JSON.stringify({{
+                    rule_id: "rule-replacement",
+                    method: "POST",
+                    path_pattern: "/channels/999/typing",
+                    action: "pass"
+                }}));
+                ctx.storage.set("accepted", String(accepted));
+                ctx.storage.set("rejected_long", String(rejectedLong));
+                ctx.storage.set("rejected_quota", String(rejectedQuota));
+            }}
+        }});
+        "#
+    );
+
+    runtime
+        .load_js_plugin(
+            manifest("endpoint-quota-staging", false, perms),
+            &boundary_proof_js,
+            "endpoint-quota-staging.js",
+        )
+        .expect("staging quota test plugin should load");
+
+    assert_eq!(
+        bridge
+            .kv
+            .lock()
+            .get(&("endpoint-quota-staging".to_owned(), "accepted".to_owned()))
+            .map(String::as_str),
+        Some(MAX_ENDPOINT_RULES_PER_PLUGIN.to_string().as_str())
+    );
+    assert_eq!(
+        bridge
+            .kv
+            .lock()
+            .get(&("endpoint-quota-staging".to_owned(), "rejected_long".to_owned()))
+            .map(String::as_str),
+        Some("1")
+    );
+    assert_eq!(
+        bridge
+            .kv
+            .lock()
+            .get(&("endpoint-quota-staging".to_owned(), "rejected_quota".to_owned()))
+            .map(String::as_str),
+        Some((99 - MAX_ENDPOINT_RULES_PER_PLUGIN).to_string().as_str())
+    );
+    assert_eq!(
+        bridge
+            .endpoint_rules
+            .lock()
+            .iter()
+            .filter(|r| r.plugin_id == "endpoint-quota-staging")
+            .count(),
+        MAX_ENDPOINT_RULES_PER_PLUGIN
+    );
+
+    // 2. Live (non-staging) mode via UI event handler: enforces validation, quota, update at cap,
+    //    removeEndpointRule slot release, and clearEndpointRules slot release.
+    let live_js = format!(
+        r#"
+        let liveCtx = null;
+        export default {{
+            start(ctx) {{
+                liveCtx = ctx;
+            }},
+            onUiEvent(_handlerId, _event) {{
+                const ctx = liveCtx;
+                const cap = {MAX_ENDPOINT_RULES_PER_PLUGIN};
+                let longRejected = false;
+                try {{
+                    ctx.net.setEndpointRule(JSON.stringify({{
+                        rule_id: "too-long",
+                        method: "POST",
+                        path_pattern: "/" + "x".repeat({MAX_ENDPOINT_PATH_PATTERN_LEN}),
+                        action: "pass"
+                    }}));
+                }} catch (_e) {{
+                    longRejected = true;
+                }}
+                if (!longRejected) throw new Error("expected oversized path_pattern rejection");
+
+                for (let i = 0; i < cap; i++) {{
+                    ctx.net.setEndpointRule(JSON.stringify({{
+                        rule_id: "live-" + i,
+                        method: "POST",
+                        path_pattern: "/channels/" + i + "/typing",
+                        action: "pass"
+                    }}));
+                }}
+                // In-place update at cap must succeed.
+                ctx.net.setEndpointRule(JSON.stringify({{
+                    rule_id: "live-0",
+                    method: "POST",
+                    path_pattern: "/channels/0/typing",
+                    action: "drop"
+                }}));
+                // Next distinct rule_id must fail with quota error.
+                let quotaRejected = false;
+                try {{
+                    ctx.net.setEndpointRule(JSON.stringify({{
+                        rule_id: "live-overflow",
+                        method: "POST",
+                        path_pattern: "/channels/overflow/typing",
+                        action: "pass"
+                    }}));
+                }} catch (e) {{
+                    quotaRejected = String(e).toLowerCase().includes("quota");
+                }}
+                if (!quotaRejected) throw new Error("expected live quota error");
+
+                // Removing one rule frees a slot immediately.
+                ctx.net.removeEndpointRule("live-1");
+                ctx.net.setEndpointRule(JSON.stringify({{
+                    rule_id: "live-after-remove",
+                    method: "POST",
+                    path_pattern: "/channels/after-remove/typing",
+                    action: "pass"
+                }}));
+
+                // Clearing rules frees all slots immediately.
+                ctx.net.clearEndpointRules();
+                ctx.net.setEndpointRule(JSON.stringify({{
+                    rule_id: "live-after-clear",
+                    method: "POST",
+                    path_pattern: "/channels/after-clear/typing",
+                    action: "pass"
+                }}));
+                ctx.storage.set("live_ok", "1");
+            }}
+        }};
+        "#
+    );
+
+    runtime
+        .load_js_plugin(
+            manifest("endpoint-quota-live", false, perms),
+            &live_js,
+            "endpoint-quota-live.js",
+        )
+        .expect("live quota test plugin should load");
+    runtime
+        .dispatch_ui_event("endpoint-quota-live", 1, UiEvent::Click)
+        .expect("live UI event should succeed");
+    assert_eq!(
+        bridge
+            .kv
+            .lock()
+            .get(&("endpoint-quota-live".to_owned(), "live_ok".to_owned()))
+            .map(String::as_str),
+        Some("1")
+    );
+    assert_eq!(
+        bridge
+            .endpoint_rules
+            .lock()
+            .iter()
+            .filter(|r| r.plugin_id == "endpoint-quota-live")
+            .count(),
+        1
+    );
+}
