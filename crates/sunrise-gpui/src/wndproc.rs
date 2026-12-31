@@ -1874,6 +1874,15 @@ mod tests {
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
     }
 
+    unsafe extern "system" fn test_noop_wndproc(
+        _hwnd: HWND,
+        _msg: u32,
+        _wparam: WPARAM,
+        _lparam: LPARAM,
+    ) -> LRESULT {
+        LRESULT(0)
+    }
+
     unsafe extern "system" fn test_foreign_wndproc(
         hwnd: HWND,
         msg: u32,
@@ -2211,7 +2220,7 @@ mod tests {
         let hwnd = create_test_message_window();
         let base_addr = test_base_wndproc as *const c_void as isize;
         unsafe {
-            SetWindowLongPtrW(hwnd, GWLP_WNDPROC, base_addr);
+            SetWindowLongPtrW(hwnd, GWLP_WNDPROC, test_noop_wndproc as *const c_void as isize);
         }
         subclass_phoenix_window(hwnd).expect("subclass");
 
