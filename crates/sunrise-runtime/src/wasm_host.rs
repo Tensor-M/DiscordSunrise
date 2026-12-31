@@ -1542,6 +1542,7 @@ impl WasmHost {
 
     fn remove_registrations(&self, plugin_id: &str, styles: Vec<String>) {
         self.slots.unmount_plugin(plugin_id);
+        self.slots.meta_store().clear_plugin_meta(plugin_id);
         let _ = self.bridge.unmount_plugin_slots(plugin_id);
         self.gui_mutation_quotas.lock().clear_active(plugin_id);
         let _ = self.bridge.clear_meta_scope(plugin_id);
@@ -2969,7 +2970,7 @@ mod tests {
         let blob = format!("\"{}\"", "a".repeat(4096));
         let mut accepted = 0usize;
         let mut hit_quota = false;
-        for i in 0..500u64 {
+        for i in 0..5000u64 {
             match state.set_target_meta(String::new(), i + 1, "blob".into(), blob.clone()) {
                 Ok(()) => accepted += 1,
                 Err(e) if e.contains("quota exceeded") => {

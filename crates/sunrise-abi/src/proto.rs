@@ -352,7 +352,7 @@ pub enum EndpointRuleAction {
     Pass,
 }
 
-pub const MAX_ENDPOINT_RULES_PER_PLUGIN: usize = 32;
+pub const MAX_ENDPOINT_RULES_PER_PLUGIN: usize = 256;
 pub const MAX_ENDPOINT_RULE_ID_LEN: usize = 128;
 pub const MAX_ENDPOINT_METHOD_LEN: usize = 16;
 pub const MAX_ENDPOINT_PATH_PATTERN_LEN: usize = 256;

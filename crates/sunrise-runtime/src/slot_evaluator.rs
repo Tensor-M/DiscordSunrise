@@ -701,7 +701,6 @@ impl SlotEvaluator {
             list.retain(|t| t.plugin_id.as_ref() != plugin_id);
         }
         self.handlers.write().retain(|_, r| r.plugin_id != plugin_id);
-        self.meta.clear_plugin_meta(plugin_id);
         self.bump_plugin_generation(plugin_id);
     }
 

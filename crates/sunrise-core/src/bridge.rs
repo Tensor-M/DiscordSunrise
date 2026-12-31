@@ -2301,7 +2301,7 @@ mod template_context_tests {
         // 4. Total byte quota enforced.
         let blob = format!("\"{}\"", "a".repeat(4096));
         let mut hit_byte_quota = false;
-        for i in 0..500u64 {
+        for i in 0..5000u64 {
             match bridge.set_meta("attacker", i + 1, "blob", &blob) {
                 Ok(()) => {}
                 Err(BridgeError::QuotaExceeded(_)) => {
