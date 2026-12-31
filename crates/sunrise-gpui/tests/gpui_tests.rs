@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::io::Cursor;
 use std::sync::Arc;
 use sunrise_abi::{
-    A11yMeta, ColorValue, DisplayValue, Edges, EffectPatch, ExprValue, FlexDir,
+    A11yMeta, ColorValue, CompiledStylesheet, DisplayValue, Edges, EffectPatch, ExprValue, FlexDir,
     IntrinsicSize, KeyframeDef, KeyframeStop, LayerOrder, LengthValue, LocatorTable, OverflowValue,
     PluginManifest, PluginPermission, PluginSettingDef, PositionValue,
     SLOT_MESSAGE_ACCESSORY, SLOT_MESSAGE_TIME, SLOT_SETTINGS_PAGE, SLOT_USER_AREA_BUTTON,
@@ -38,9 +38,10 @@ use sunrise_gpui::splicer::{
     SimulatedPhoenixHostOps, VNodeMaterializer, is_in_deferred_draw,
 };
 use sunrise_gpui::test_support::{MockPrepaintDiv, mock_div_prepaint_noop};
-use sunrise_gpui::underlay::UnderlayWallpaper;
+use sunrise_gpui::underlay::{D3D11UnderlayRenderer, UnderlayWallpaper};
 use sunrise_gpui::wndproc::{HotkeyAction, InputRouter, OverlayHitRect, WindowInputDecision};
 use sunrise_gpui::{GpuiSubsystem, rect_from_xywh};
+use windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext;
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM,
 };
@@ -7294,13 +7295,7 @@ fn overlay_renderer_resolves_colors_from_passed_theme_tokens() {
     );
 }
 
-#[test]
-fn underlay_render_borrows_animated_frame_without_buffer_reallocation() {
-    let _detour_guard = GLOBAL_DETOUR_TEST_LOCK.lock();
-
-    use sunrise_gpui::underlay::{
-        D3D11UnderlayRenderer, DecodedWallpaperFrame, WallpaperFitMode,
-    };
+fn new_underlay_renderer() -> (ID3D11DeviceContext, D3D11UnderlayRenderer) {
     use windows::Win32::Foundation::HMODULE;
     use windows::Win32::Graphics::Direct3D::{
         D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0,
@@ -7308,7 +7303,6 @@ fn underlay_render_borrows_animated_frame_without_buffer_reallocation() {
     };
     use windows::Win32::Graphics::Direct3D11::{
         D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device,
-        ID3D11DeviceContext,
     };
     use windows::Win32::Graphics::Dxgi::{IDXGIAdapter, IDXGIDevice, IDXGIFactory2};
     use windows::core::Interface;
@@ -7343,14 +7337,25 @@ fn underlay_render_borrows_animated_frame_without_buffer_reallocation() {
     let adapter: IDXGIAdapter = unsafe { dxgi_device.GetAdapter() }.expect("get IDXGIAdapter");
     let factory: IDXGIFactory2 = unsafe { adapter.GetParent() }.expect("get IDXGIFactory2");
 
-    let mut renderer = D3D11UnderlayRenderer::new(device, context, &factory, 640, 360)
+    let renderer = D3D11UnderlayRenderer::new(device, context.clone(), &factory, 640, 360)
         .expect("create D3D11UnderlayRenderer");
+    (context, renderer)
+}
+
+#[test]
+fn underlay_render_borrows_animated_frame_without_buffer_reallocation() {
+    let _detour_guard = GLOBAL_DETOUR_TEST_LOCK.lock();
+
+    use sunrise_gpui::underlay::{DecodedWallpaperFrame, WallpaperFitMode};
+
+    let (_, mut renderer) = new_underlay_renderer();
 
     let frame_w: u32 = 512;
     let frame_h: u32 = 512;
     let frame_byte_len = (frame_w as usize) * (frame_h as usize) * 4;
 
     let mut wallpaper = UnderlayWallpaper {
+        id: 1,
         source_label: "animated-borrow-test.gif".to_owned(),
         frames: vec![
             DecodedWallpaperFrame {
@@ -7436,6 +7441,95 @@ fn underlay_render_borrows_animated_frame_without_buffer_reallocation() {
         .render(&mut wallpaper)
         .expect("underlay render pass with empty wallpaper");
     assert!(!wallpaper.dirty);
+}
+
+fn sampled_wallpaper_color(context: &ID3D11DeviceContext) -> [u8; 4] {
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC,
+        D3D11_USAGE_STAGING, ID3D11Texture2D,
+    };
+    use windows::core::Interface;
+
+    let mut bound = [None];
+    let mut desc = D3D11_TEXTURE2D_DESC::default();
+    let mut copy = None;
+    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+    unsafe {
+        context.PSGetShaderResources(0, Some(&mut bound));
+        let view = bound[0].as_ref().expect("the shader has a wallpaper");
+        let texture: ID3D11Texture2D =
+            view.GetResource().expect("get the resource").cast().expect("cast to a texture");
+        texture.GetDesc(&mut desc);
+        desc.Usage = D3D11_USAGE_STAGING;
+        desc.BindFlags = 0;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+        let device = context.GetDevice().expect("get the device");
+        device.CreateTexture2D(&desc, None, Some(&mut copy)).expect("create a readable copy");
+        let copy = copy.expect("a readable copy");
+        context.CopyResource(&copy, &texture);
+        context.Map(&copy, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).expect("map the copy");
+        let color = mapped.pData.cast::<[u8; 4]>().read();
+        context.Unmap(&copy, 0);
+        color
+    }
+}
+
+#[test]
+fn a_new_wallpaper_of_the_same_size_replaces_the_old_one() {
+    let _detour_guard = GLOBAL_DETOUR_TEST_LOCK.lock();
+    let gpui = GpuiSubsystem::new(LocatorTable::default(), None);
+    let folder = std::env::temp_dir().join(format!("sunrise-wallpapers-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).expect("make the folder");
+
+    for end in ["png", "gif"] {
+        let (context, mut renderer) = new_underlay_renderer();
+        for (name, color) in [("red", [255, 0, 0, 255]), ("blue", [0, 0, 255, 255])] {
+            let file = folder.join(format!("{name}.{end}"));
+            let picture = |color| image::RgbaImage::from_pixel(4, 4, image::Rgba(color));
+            if end == "gif" {
+                let frames = [color, [0, 0, 0, 255]].map(|color| image::Frame::new(picture(color)));
+                let out = std::fs::File::create(&file).expect("create the gif");
+                image::codecs::gif::GifEncoder::new(out).encode_frames(frames).expect("write the gif");
+            } else {
+                picture(color).save(&file).expect("write the picture");
+            }
+            let mut sheet = CompiledStylesheet::default();
+            sheet.id = "quick-css".to_owned();
+            sheet.wallpaper = Some(WallpaperSpec {
+                url_or_path: file.to_str().expect("a normal path").to_owned(),
+                opacity: 1.0,
+                blur_px: 0.0,
+                animated: end == "gif",
+            });
+            gpui.upsert_stylesheet(sheet).expect("change the css");
+            renderer.render(&mut gpui.underlay.write()).expect("render the wallpaper");
+            assert_eq!(sampled_wallpaper_color(&context), color, "{name}.{end}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[test]
+fn a_wallpaper_that_did_not_change_is_not_uploaded_again() {
+    let _detour_guard = GLOBAL_DETOUR_TEST_LOCK.lock();
+    let mut png = Vec::new();
+    image::RgbaImage::from_pixel(4, 4, image::Rgba([255, 0, 0, 255]))
+        .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
+        .expect("encode png");
+    let spec = WallpaperSpec {
+        url_or_path: "red.png".to_owned(),
+        opacity: 1.0,
+        blur_px: 0.0,
+        animated: false,
+    };
+    let mut wallpaper = UnderlayWallpaper::load_from_bytes(&png, &spec).expect("decode png");
+    let (context, mut renderer) = new_underlay_renderer();
+    renderer.render(&mut wallpaper).expect("first render");
+
+    wallpaper.frames[0].rgba_premultiplied.fill(0);
+    wallpaper.dirty = true;
+    renderer.render(&mut wallpaper).expect("second render");
+    assert_eq!(sampled_wallpaper_color(&context), [255, 0, 0, 255]);
 }
 
 #[test]
