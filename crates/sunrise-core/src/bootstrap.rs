@@ -169,7 +169,10 @@ fn run_entrypoint_bootstrap() {
 
     let telemetry_enabled = should_enable_telemetry_guard_from_env();
     let mut hooks = ActiveHooksBundle::default();
-    if let Ok(veh) = VehGuard::install(boot_ptr, core_base, core_size, host_base, telemetry_enabled)
+    // SAFETY: `boot_ptr` is either null or backed by `boot_state` (kept alive for the session),
+    // and `core_base` / `host_base` are either 0 or the loaded Sunrise core / host PE image bases.
+    if let Ok(veh) =
+        unsafe { VehGuard::install(boot_ptr, core_base, core_size, host_base, telemetry_enabled) }
     {
         hooks.veh = Some(veh);
     }

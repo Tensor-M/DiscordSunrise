@@ -886,7 +886,11 @@ fn veh_boot_state_attribution_lock_free() {
     let mut raw = state.to_bytes();
     assert_eq!(raw.len(), BOOT_STATE_SIZE);
 
-    configure_veh_context(raw.as_mut_ptr(), 0x7FF7_1000_0000, 0x0020_0000, 0x14000_0000, false);
+    // SAFETY: `raw` is a `BootState`-sized buffer that remains valid for the duration of this
+    // test, and we clear the global pointer before `raw` is dropped.
+    unsafe {
+        configure_veh_context(raw.as_mut_ptr(), 0x7FF7_1000_0000, 0x0020_0000, 0x14000_0000, false);
+    }
     register_patched_prologue(0x14CFA_5F40, 16, 11, "taffy_compute_child_layout")
         .expect("register prologue");
 
@@ -907,6 +911,10 @@ fn veh_boot_state_attribution_lock_free() {
     assert_eq!(parsed.fault_hook_str(), "taffy_compute_child_layout");
     assert_eq!(parsed.fault_rip, 0x14CFA_5F45);
     assert_eq!(parsed.fault_rva, 0x0CFA_5F45);
+    // SAFETY: Clearing the global VEH boot state pointer to null before `raw` goes out of scope.
+    unsafe {
+        configure_veh_context(std::ptr::null_mut(), 0, 0, 0, false);
+    }
 }
 
 #[test]
@@ -1104,7 +1112,8 @@ fn gateway_512_thunks_sret_dispatch_phase_and_hashbrown_patch() {
         items: 1,
         hasher_state: 0,
     };
-    assert!(validate_hashbrown_header(&hb, 1));
+    // SAFETY: `hb.ctrl` points to 16 initialized control bytes within `raw_buf`.
+    assert!(unsafe { validate_hashbrown_header(&hb, 1) });
     reset_gw_thunk_slots();
     let patched = unsafe { patch_gateway_hashbrown_table(&hb) }.expect("patch hashbrown");
     assert_eq!(patched, 1);

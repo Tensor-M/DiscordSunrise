@@ -426,7 +426,15 @@ pub fn reset_gw_thunk_slots() {
     GW_SLOT_NAMES.write().clear();
 }
 
-pub fn validate_hashbrown_header(table: &HashbrownRawTable40, min_items: usize) -> bool {
+/// Validates the structural invariants of a host `hashbrown::raw::RawTable` header.
+///
+/// # Safety
+///
+/// If `table.ctrl` is non-null, `capacity = table.bucket_mask.wrapping_add(1)` is a power of
+/// two in `16..=65_536`, and `table.items` is in `min_items..=capacity`, then `table.ctrl`
+/// must be valid for reads of `capacity` contiguous `u8` control bytes for the duration of
+/// this call.
+pub unsafe fn validate_hashbrown_header(table: &HashbrownRawTable40, min_items: usize) -> bool {
     if table.ctrl.is_null() {
         return false;
     }
@@ -457,7 +465,9 @@ struct HashbrownGwBucket32 {
 }
 
 pub unsafe fn patch_gateway_hashbrown_table(table: &HashbrownRawTable40) -> Result<usize, HooksError> {
-    if !validate_hashbrown_header(table, 1) {
+    // SAFETY: Caller guarantees `table` points to a valid host hashbrown table whose `ctrl`
+    // buffer is readable for `bucket_mask + 1` bytes.
+    if !unsafe { validate_hashbrown_header(table, 1) } {
         return Err(HooksError::Gateway(
             "hashbrown gateway table failed structural validation".to_owned(),
         ));

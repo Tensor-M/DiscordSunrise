@@ -1654,7 +1654,13 @@ impl ActiveHooksBundle {
         let store = session.bridge().shadow_store().clone();
         let has_nothing_between =
             move |channel_id, older, newer| !store.has_message_between(channel_id, older, newer);
-        if is_off || !sunrise_hooks::install_kept_messages(module_base, locators, has_nothing_between) {
+        // SAFETY: `module_base` is the loaded host executable base and `locators` was resolved
+        // against that host binary's PE image, so its RVAs and struct offsets match the host ABI.
+        if is_off
+            || !unsafe {
+                sunrise_hooks::install_kept_messages(module_base, locators, has_nothing_between)
+            }
+        {
             return;
         }
         for (key, id, name, target, install_orig) in hooks {

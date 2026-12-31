@@ -96,7 +96,14 @@ static PROLOGUE_RANGES: [PrologueRangeEntry; MAX_PROLOGUE_RANGES] =
 static HOST: Image = Image::empty();
 static CORE: Image = Image::empty();
 
-pub fn configure_veh_context(
+/// Configures the global VEH fault-attribution context.
+///
+/// # Safety
+///
+/// `boot_state_mmap` must be either null or a valid, properly aligned pointer to a
+/// [`BootState`]-sized memory region that remains valid for atomic and volatile writes
+/// for the entire time any installed VEH handler may execute (until cleared or replaced).
+pub unsafe fn configure_veh_context(
     boot_state_mmap: *mut u8,
     core_module_base: usize,
     core_module_size: usize,
@@ -504,26 +511,39 @@ unsafe impl Send for VehGuard {}
 unsafe impl Sync for VehGuard {}
 
 impl VehGuard {
-    pub fn install(
+    /// Installs Sunrise's vectored exception handler and configures its global context.
+    ///
+    /// # Safety
+    ///
+    /// - `boot_state_mmap` must be either null or a valid, properly aligned pointer to a
+    ///   [`BootState`]-sized memory region that remains valid for atomic and volatile writes
+    ///   until the returned [`VehGuard`] is dropped.
+    /// - `host_module_base` and `core_module_base` must each be either `0` or the base address
+    ///   of a valid loaded PE image mapped in the current process for the lifetime of the
+    ///   returned [`VehGuard`].
+    pub unsafe fn install(
         boot_state_mmap: *mut u8,
         core_module_base: usize,
         core_module_size: usize,
         host_module_base: usize,
         terminate_local_on_fault: bool,
     ) -> Result<Self, HooksError> {
-        configure_veh_context(
-            boot_state_mmap,
-            core_module_base,
-            core_module_size,
-            host_module_base,
-            terminate_local_on_fault,
-        );
+        // SAFETY: Caller guarantees `boot_state_mmap` is null or valid and aligned for
+        // `BootState` writes while this `VehGuard` is alive.
         unsafe {
+            configure_veh_context(
+                boot_state_mmap,
+                core_module_base,
+                core_module_size,
+                host_module_base,
+                terminate_local_on_fault,
+            );
             HOST.read_headers(host_module_base);
             CORE.read_headers(core_module_base);
         }
         let handle = unsafe { AddVectoredExceptionHandler(1, Some(sunrise_veh_handler)) };
         if handle.is_null() {
+            BOOT_STATE_PTR.store(std::ptr::null_mut(), Ordering::Release);
             return Err(HooksError::Veh(
                 "AddVectoredExceptionHandler returned null".to_owned(),
             ));
@@ -539,6 +559,7 @@ impl Drop for VehGuard {
                 RemoveVectoredExceptionHandler(self.handle);
             }
             self.handle = std::ptr::null_mut();
+            BOOT_STATE_PTR.store(std::ptr::null_mut(), Ordering::Release);
         }
     }
 }
@@ -634,5 +655,17 @@ mod tests {
             assert!(hook.name.len() < QUARANTINE_NAME_CAP, "{}", hook.name);
             assert!(HOOKS[..index].iter().all(|other| other.rva != hook.rva), "{}", hook.rva);
         }
+    }
+
+    #[test]
+    fn veh_guard_drop_clears_boot_state_ptr() {
+        let mut state = BootState::new(42, 0).to_bytes();
+        // SAFETY: `state` is a valid `BootState`-sized buffer alive until `guard` is dropped,
+        // and module bases are 0 so `read_headers` is a no-op.
+        let guard = unsafe { VehGuard::install(state.as_mut_ptr(), 0, 0, 0, false) }
+            .expect("install VEH guard");
+        assert_eq!(BOOT_STATE_PTR.load(Ordering::Acquire), state.as_mut_ptr());
+        drop(guard);
+        assert!(BOOT_STATE_PTR.load(Ordering::Acquire).is_null());
     }
 }

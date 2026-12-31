@@ -210,7 +210,19 @@ impl KeptMessages {
     }
 }
 
-pub fn install_kept_messages(
+/// Configures the kept-messages layout and callbacks from resolved host locators.
+///
+/// # Safety
+///
+/// - `module_base` must be the valid base address of the loaded host module for which
+///   `locators` was resolved, and that module must remain mapped for the lifetime of the
+///   installed hooks.
+/// - Any non-zero `RVA_MESSAGE_DROP` and `RVA_CLIENT_NOW` entries in `locators` must resolve
+///   to valid executable host functions matching the `FnDropMessage` and `FnNow` ABIs.
+/// - All struct field offsets in `locators` (`OFF_TIMELINE_CHANNEL`, `OFF_MESSAGE_ID`,
+///   `OFF_MESSAGE_SIZE`, `OFF_TIMELINE_DUE`, `OFF_ITEM_ID`, `OFF_ITEM_MESSAGE`) must match
+///   the host binary's actual memory layouts.
+pub unsafe fn install_kept_messages(
     module_base: usize,
     locators: &LocatorTable,
     has_nothing_between: impl Fn(Snowflake, Snowflake, Snowflake) -> bool + Send + Sync + 'static,
@@ -227,20 +239,30 @@ pub fn set_shown_change_callback(callback: fn()) {
 
 fn find_clock(module_base: usize, locators: &LocatorTable) -> Option<Clock> {
     let now = locators.rva(RVA_CLIENT_NOW).filter(|rva| *rva > 0)?;
-    let now = make_cfg_call_thunk(module_base.wrapping_add(now as usize)).ok()?;
+    let due = locators.offset(OFF_TIMELINE_DUE)?;
+    let now_va = module_base.checked_add(now as usize)?;
+    let now = make_cfg_call_thunk(now_va).ok()?;
     Some(Clock {
         now: unsafe { std::mem::transmute::<usize, FnNow>(now) },
-        due: locators.offset(OFF_TIMELINE_DUE)?,
+        due,
     })
 }
 
 fn find_layout(module_base: usize, locators: &LocatorTable) -> Option<Layout> {
     let drop_message = locators.rva(RVA_MESSAGE_DROP).filter(|rva| *rva > 0)?;
-    let drop_message = make_cfg_call_thunk(module_base.wrapping_add(drop_message as usize)).ok()?;
+    let drop_message_va = module_base.checked_add(drop_message as usize)?;
+    let channel = locators.offset(OFF_TIMELINE_CHANNEL)?;
+    let message_id = locators.offset(OFF_MESSAGE_ID)?;
+    let arc_size = ARC_HEADER.checked_add(locators.offset(OFF_MESSAGE_SIZE)?)?;
+    let message_id_end = message_id.checked_add(8)?;
+    if message_id < ARC_HEADER || message_id_end > arc_size {
+        return None;
+    }
+    let drop_message = make_cfg_call_thunk(drop_message_va).ok()?;
     let layout = Layout {
-        channel: locators.offset(OFF_TIMELINE_CHANNEL)?,
-        message_id: locators.offset(OFF_MESSAGE_ID)?,
-        arc_size: ARC_HEADER + locators.offset(OFF_MESSAGE_SIZE)?,
+        channel,
+        message_id,
+        arc_size,
         drop_message: unsafe { std::mem::transmute::<usize, FnDropMessage>(drop_message) },
         clock: find_clock(module_base, locators),
         row: locators
@@ -248,7 +270,7 @@ fn find_layout(module_base: usize, locators: &LocatorTable) -> Option<Layout> {
             .zip(locators.offset(OFF_ITEM_MESSAGE))
             .map(|(id, message)| RowLayout { id, message }),
     };
-    (layout.message_id >= ARC_HEADER && layout.message_id + 8 <= layout.arc_size).then_some(layout)
+    Some(layout)
 }
 
 pub fn can_keep_messages() -> bool {
@@ -997,5 +1019,35 @@ mod tests {
         assert_eq!(messages.forget("logger", Some(1)), [1]);
         assert_eq!(messages.forget("logger", None), [3]);
         assert!(messages.find(2).is_some());
+    }
+
+    #[test]
+    fn find_layout_and_find_clock_reject_overflowing_offsets() {
+        let mut locators = LocatorTable::default();
+        locators.rvas.insert(RVA_MESSAGE_DROP.to_owned(), 0x1000);
+        locators.rvas.insert(RVA_CLIENT_NOW.to_owned(), 0x2000);
+        locators.struct_offsets.insert(OFF_TIMELINE_CHANNEL.to_owned(), 8);
+        locators.struct_offsets.insert(OFF_TIMELINE_DUE.to_owned(), 16);
+        locators.struct_offsets.insert(OFF_MESSAGE_ID.to_owned(), 24);
+        locators.struct_offsets.insert(OFF_MESSAGE_SIZE.to_owned(), 64);
+
+        // Overflow in module_base + RVA_MESSAGE_DROP
+        assert!(find_layout(usize::MAX - 0x100, &locators).is_none());
+        // Overflow in module_base + RVA_CLIENT_NOW
+        assert!(find_clock(usize::MAX - 0x100, &locators).is_none());
+
+        // Overflow in ARC_HEADER + OFF_MESSAGE_SIZE
+        let mut size_overflow = locators.clone();
+        size_overflow
+            .struct_offsets
+            .insert(OFF_MESSAGE_SIZE.to_owned(), usize::MAX);
+        assert!(find_layout(0x1000, &size_overflow).is_none());
+
+        // Overflow in message_id + 8
+        let mut id_overflow = locators.clone();
+        id_overflow
+            .struct_offsets
+            .insert(OFF_MESSAGE_ID.to_owned(), usize::MAX - 3);
+        assert!(find_layout(0x1000, &id_overflow).is_none());
     }
 }
