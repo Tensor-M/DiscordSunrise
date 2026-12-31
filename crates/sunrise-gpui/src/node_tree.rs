@@ -1351,9 +1351,11 @@ mod tests {
             PHOENIX_SHARED_STRING_ARC_TAG, PHOENIX_SHARED_STRING_STATIC_TAG,
         };
 
-        // Invalid base address is rejected without dereferencing.
+        // Invalid / header-straddling base addresses are rejected without dereferencing.
         assert_eq!(unsafe { shared_text(0) }, None);
         assert_eq!(unsafe { shared_text(MAX_VALID_USER_PTR) }, None);
+        assert_eq!(unsafe { shared_text(MAX_VALID_USER_PTR - 22) }, None);
+        assert_eq!(unsafe { shared_text(MAX_VALID_USER_PTR + 1) }, None);
 
         // Valid inline string.
         let mut inline_str = [0u8; 24];
