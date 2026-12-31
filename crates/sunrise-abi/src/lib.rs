@@ -21,8 +21,10 @@ pub use assets::{
 };
 pub use avatar::*;
 pub use bridge::{
-    ActionKeybindRegistry, BridgeError, HostBridge, MessageBox, MetaStore, NoticeLevel, NoticeRequest,
-    PluginManifest, PluginNotifier, PluginPermission, PluginSettingDef, RestDispatcher, RestDone,
+    ActionKeybindRegistry, BridgeError, HostBridge, MAX_META_BYTES_PER_PLUGIN,
+    MAX_META_ENTRIES_PER_PLUGIN, MAX_META_KEY_BYTES, MAX_META_KEYS_PER_PLUGIN,
+    MAX_META_VALUE_BYTES, MessageBox, MetaStore, NoticeLevel, NoticeRequest, PluginManifest,
+    PluginNotifier, PluginPermission, PluginSettingDef, RestDispatcher, RestDone,
     SettingOptionType, SettingSelectChoice, SlotCommitSink, StorageProvider, StylesheetRegistry,
     SyntheticGatewayInjector,
 };
