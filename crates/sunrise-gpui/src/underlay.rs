@@ -1,5 +1,5 @@
 use image::codecs::gif::GifDecoder;
-use image::{AnimationDecoder, ImageFormat};
+use image::{AnimationDecoder, ImageDecoder, ImageFormat, ImageReader, Limits};
 use std::fs::{File, Metadata};
 use std::io::{Cursor, Read};
 use std::path::{Component, Path, Prefix};
@@ -24,6 +24,43 @@ use crate::dcomp::create_premultiplied_swapchain_desc;
 use crate::error::GpuiError;
 
 pub const MAX_WALLPAPER_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_WALLPAPER_WIDTH: u32 = 8192;
+pub const MAX_WALLPAPER_HEIGHT: u32 = 8192;
+pub const MAX_WALLPAPER_GIF_FRAMES: usize = 240;
+pub const MAX_WALLPAPER_DECODED_BYTES: usize = 128 * 1024 * 1024;
+
+fn wallpaper_decode_limits() -> Limits {
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_WALLPAPER_WIDTH);
+    limits.max_image_height = Some(MAX_WALLPAPER_HEIGHT);
+    limits.max_alloc = Some(MAX_WALLPAPER_DECODED_BYTES as u64);
+    limits
+}
+
+fn validate_frame_dimensions(width: u32, height: u32) -> Result<usize, GpuiError> {
+    if width == 0 || height == 0 {
+        return Err(GpuiError::WallpaperDecode(
+            "wallpaper image has zero width or height".to_owned(),
+        ));
+    }
+    if width > MAX_WALLPAPER_WIDTH || height > MAX_WALLPAPER_HEIGHT {
+        return Err(GpuiError::WallpaperDecode(format!(
+            "wallpaper dimensions {width}x{height} exceed maximum allowed {MAX_WALLPAPER_WIDTH}x{MAX_WALLPAPER_HEIGHT}"
+        )));
+    }
+    let rgba_bytes = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(|| {
+            GpuiError::WallpaperDecode("wallpaper decoded byte size overflow".to_owned())
+        })?;
+    if rgba_bytes > MAX_WALLPAPER_DECODED_BYTES {
+        return Err(GpuiError::WallpaperDecode(format!(
+            "wallpaper decoded size ({rgba_bytes} bytes) exceeds maximum allowed ({MAX_WALLPAPER_DECODED_BYTES} bytes)"
+        )));
+    }
+    Ok(rgba_bytes)
+}
 
 pub fn is_safe_local_wallpaper_path(raw: &str) -> bool {
     let trimmed = raw.trim();
@@ -234,14 +271,27 @@ impl UnderlayWallpaper {
         let frames = if format == ImageFormat::Gif {
             decode_gif_frames(bytes)?
         } else {
-            let dyn_img = image::load_from_memory_with_format(bytes, format)
+            let mut dim_reader = ImageReader::with_format(Cursor::new(bytes), format);
+            dim_reader.limits(wallpaper_decode_limits());
+            let (header_w, header_h) = dim_reader
+                .into_dimensions()
                 .map_err(|e| GpuiError::WallpaperDecode(e.to_string()))?;
-            let rgba = dyn_img.to_rgba8();
+            validate_frame_dimensions(header_w, header_h)?;
+
+            let mut decode_reader = ImageReader::with_format(Cursor::new(bytes), format);
+            decode_reader.limits(wallpaper_decode_limits());
+            let dyn_img = decode_reader
+                .decode()
+                .map_err(|e| GpuiError::WallpaperDecode(e.to_string()))?;
+            let rgba = dyn_img.into_rgba8();
             let (width, height) = rgba.dimensions();
+            validate_frame_dimensions(width, height)?;
+            let mut raw = rgba.into_raw();
+            premultiply_rgba_in_place(&mut raw);
             vec![DecodedWallpaperFrame {
                 width,
                 height,
-                rgba_premultiplied: premultiply_rgba(rgba.as_raw()),
+                rgba_premultiplied: raw,
                 delay_ms: 0,
             }]
         };
@@ -328,14 +378,24 @@ impl UnderlayWallpaper {
 }
 
 fn decode_gif_frames(bytes: &[u8]) -> Result<Vec<DecodedWallpaperFrame>, GpuiError> {
-    let decoder = GifDecoder::new(Cursor::new(bytes))
+    let mut decoder = GifDecoder::new(Cursor::new(bytes))
         .map_err(|e| GpuiError::WallpaperDecode(e.to_string()))?;
-    let frames = decoder
-        .into_frames()
-        .collect_frames()
+    decoder
+        .set_limits(wallpaper_decode_limits())
         .map_err(|e| GpuiError::WallpaperDecode(e.to_string()))?;
-    let mut decoded = Vec::with_capacity(frames.len());
-    for frame in frames {
+    let (canvas_w, canvas_h) = decoder.dimensions();
+    validate_frame_dimensions(canvas_w, canvas_h)?;
+
+    let mut decoded = Vec::new();
+    let mut total_decoded_bytes: usize = 0;
+
+    for frame_res in decoder.into_frames() {
+        if decoded.len() >= MAX_WALLPAPER_GIF_FRAMES {
+            return Err(GpuiError::WallpaperDecode(format!(
+                "animated wallpaper exceeds maximum frame count ({MAX_WALLPAPER_GIF_FRAMES})"
+            )));
+        }
+        let frame = frame_res.map_err(|e| GpuiError::WallpaperDecode(e.to_string()))?;
         let (num, den) = frame.delay().numer_denom_ms();
         let delay_ms = if den == 0 {
             100
@@ -344,24 +404,46 @@ fn decode_gif_frames(bytes: &[u8]) -> Result<Vec<DecodedWallpaperFrame>, GpuiErr
         };
         let buffer = frame.into_buffer();
         let (width, height) = buffer.dimensions();
+        let frame_bytes = validate_frame_dimensions(width, height)?;
+        let mut raw = buffer.into_raw();
+        let accounted_bytes = frame_bytes.max(raw.len());
+        total_decoded_bytes = total_decoded_bytes
+            .checked_add(accounted_bytes)
+            .ok_or_else(|| {
+                GpuiError::WallpaperDecode("wallpaper decoded byte count overflow".to_owned())
+            })?;
+        if total_decoded_bytes > MAX_WALLPAPER_DECODED_BYTES {
+            return Err(GpuiError::WallpaperDecode(format!(
+                "animated wallpaper exceeds maximum decoded memory budget ({MAX_WALLPAPER_DECODED_BYTES} bytes)"
+            )));
+        }
+        premultiply_rgba_in_place(&mut raw);
         decoded.push(DecodedWallpaperFrame {
             width,
             height,
-            rgba_premultiplied: premultiply_rgba(buffer.as_raw()),
+            rgba_premultiplied: raw,
             delay_ms,
         });
     }
     Ok(decoded)
 }
 
+pub fn premultiply_rgba_in_place(rgba: &mut [u8]) {
+    for px in rgba.chunks_exact_mut(4) {
+        let a = px[3] as u32;
+        px[0] = ((px[0] as u32 * a + 127) / 255) as u8;
+        px[1] = ((px[1] as u32 * a + 127) / 255) as u8;
+        px[2] = ((px[2] as u32 * a + 127) / 255) as u8;
+    }
+}
+
 pub fn premultiply_rgba(raw: &[u8]) -> Vec<u8> {
-    let mut out = vec![0u8; raw.len()];
-    for (src, dst) in raw.chunks_exact(4).zip(out.chunks_exact_mut(4)) {
-        let a = src[3] as u32;
-        dst[0] = ((src[0] as u32 * a + 127) / 255) as u8;
-        dst[1] = ((src[1] as u32 * a + 127) / 255) as u8;
-        dst[2] = ((src[2] as u32 * a + 127) / 255) as u8;
-        dst[3] = src[3];
+    let mut out = raw.to_vec();
+    premultiply_rgba_in_place(&mut out);
+    let rem = out.len() % 4;
+    if rem != 0 {
+        let start = out.len() - rem;
+        out[start..].fill(0);
     }
     out
 }

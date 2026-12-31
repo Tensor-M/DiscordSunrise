@@ -8204,4 +8204,149 @@ fn ui_registries_and_handler_owners_are_scoped_by_plugin_id() {
     assert_eq!(lookup_handler_owner(shared_hid), None);
 }
 
+#[test]
+fn wallpaper_decode_bounds_reject_oversized_dimensions_frames_and_memory() {
+    use sunrise_gpui::error::GpuiError;
+    use sunrise_gpui::underlay::{
+        MAX_WALLPAPER_DECODED_BYTES, MAX_WALLPAPER_GIF_FRAMES, MAX_WALLPAPER_HEIGHT,
+        MAX_WALLPAPER_WIDTH, premultiply_rgba, premultiply_rgba_in_place,
+    };
+
+    fn crc32_ieee(bytes: &[u8]) -> u32 {
+        let mut crc: u32 = 0xFFFF_FFFF;
+        for &b in bytes {
+            crc ^= b as u32;
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    fn png_with_patched_ihdr_dims(width: u32, height: u32) -> Vec<u8> {
+        let img = image::RgbaImage::from_pixel(1, 1, image::Rgba([255, 0, 0, 255]));
+        let mut bytes = Vec::new();
+        img.write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Png)
+            .expect("encode base png");
+        assert_eq!(&bytes[12..16], b"IHDR");
+        bytes[16..20].copy_from_slice(&width.to_be_bytes());
+        bytes[20..24].copy_from_slice(&height.to_be_bytes());
+        let crc = crc32_ieee(&bytes[12..29]);
+        bytes[29..33].copy_from_slice(&crc.to_be_bytes());
+        bytes
+    }
+
+    fn gif_with_frames_and_canvas(frame_count: usize, canvas_w: u16, canvas_h: u16) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = image::codecs::gif::GifEncoder::new(&mut bytes);
+            for i in 0..frame_count {
+                let frame = image::Frame::from_parts(
+                    image::RgbaImage::from_pixel(
+                        1,
+                        1,
+                        image::Rgba([(i % 255) as u8, 64, 128, 255]),
+                    ),
+                    0,
+                    0,
+                    image::Delay::from_numer_denom_ms(30, 1),
+                );
+                encoder.encode_frame(frame).expect("encode gif frame");
+            }
+        }
+        assert!(bytes.len() >= 10);
+        bytes[6..8].copy_from_slice(&canvas_w.to_le_bytes());
+        bytes[8..10].copy_from_slice(&canvas_h.to_le_bytes());
+        bytes
+    }
+
+    let spec = WallpaperSpec {
+        url_or_path: "bounds-test".to_owned(),
+        opacity: 1.0,
+        blur_px: 0.0,
+        animated: true,
+    };
+
+    // 1. Oversized static PNG dimensions (width > MAX_WALLPAPER_WIDTH, height > MAX_WALLPAPER_HEIGHT).
+    let wide_png = png_with_patched_ihdr_dims(MAX_WALLPAPER_WIDTH + 1, 1);
+    let err = UnderlayWallpaper::load_from_bytes(&wide_png, &spec)
+        .expect_err("oversized-width PNG must be rejected");
+    assert!(matches!(err, GpuiError::WallpaperDecode(_)));
+
+    let tall_png = png_with_patched_ihdr_dims(1, MAX_WALLPAPER_HEIGHT + 1);
+    let err = UnderlayWallpaper::load_from_bytes(&tall_png, &spec)
+        .expect_err("oversized-height PNG must be rejected");
+    assert!(matches!(err, GpuiError::WallpaperDecode(_)));
+
+    // Static PNG within per-axis bounds but exceeding MAX_WALLPAPER_DECODED_BYTES (8192*8192*4 = 256 MiB > 128 MiB).
+    let huge_area_png = png_with_patched_ihdr_dims(MAX_WALLPAPER_WIDTH, MAX_WALLPAPER_HEIGHT);
+    let err = UnderlayWallpaper::load_from_bytes(&huge_area_png, &spec)
+        .expect_err("PNG exceeding decoded byte budget must be rejected before decode");
+    assert!(matches!(err, GpuiError::WallpaperDecode(_)));
+
+    // Zero-dimension PNG.
+    let zero_png = png_with_patched_ihdr_dims(0, 1);
+    let err = UnderlayWallpaper::load_from_bytes(&zero_png, &spec)
+        .expect_err("zero-width PNG must be rejected");
+    assert!(matches!(err, GpuiError::WallpaperDecode(_)));
+
+    // 2. Oversized-dimension GIF.
+    let wide_gif = gif_with_frames_and_canvas(1, (MAX_WALLPAPER_WIDTH + 1) as u16, 1);
+    let err = UnderlayWallpaper::load_from_bytes(&wide_gif, &spec)
+        .expect_err("oversized-width GIF must be rejected");
+    assert!(matches!(err, GpuiError::WallpaperDecode(_)));
+
+    let zero_gif = gif_with_frames_and_canvas(1, 0, 1);
+    let err = UnderlayWallpaper::load_from_bytes(&zero_gif, &spec)
+        .expect_err("zero-width GIF must be rejected");
+    assert!(matches!(err, GpuiError::WallpaperDecode(_)));
+
+    // 3. Multi-frame GIF exceeding MAX_WALLPAPER_GIF_FRAMES.
+    let too_many_frames_gif = gif_with_frames_and_canvas(MAX_WALLPAPER_GIF_FRAMES + 1, 1, 1);
+    let err = UnderlayWallpaper::load_from_bytes(&too_many_frames_gif, &spec)
+        .expect_err("GIF exceeding maximum frame count must be rejected");
+    assert!(matches!(err, GpuiError::WallpaperDecode(_)));
+
+    // 4. Multi-frame GIF within dimension and frame count caps, but exceeding MAX_WALLPAPER_DECODED_BYTES.
+    // 2048x2048x4 = 16 MiB per frame; 9 frames = 144 MiB > 128 MiB.
+    let frames_over_budget = (MAX_WALLPAPER_DECODED_BYTES / (2048 * 2048 * 4)) + 1;
+    assert!(frames_over_budget <= MAX_WALLPAPER_GIF_FRAMES);
+    let mem_bomb_gif = gif_with_frames_and_canvas(frames_over_budget, 2048, 2048);
+    let err = UnderlayWallpaper::load_from_bytes(&mem_bomb_gif, &spec)
+        .expect_err("GIF exceeding cumulative decoded RGBA budget must be rejected");
+    assert!(matches!(err, GpuiError::WallpaperDecode(_)));
+
+    // 5. Normal static PNG and normal animated GIF continue to decode and premultiply properly.
+    let mut normal_png = Vec::new();
+    image::RgbaImage::from_pixel(4, 3, image::Rgba([200, 100, 50, 128]))
+        .write_to(&mut Cursor::new(&mut normal_png), image::ImageFormat::Png)
+        .expect("encode normal png");
+    let static_wp =
+        UnderlayWallpaper::load_from_bytes(&normal_png, &spec).expect("decode normal png");
+    assert_eq!(static_wp.frames.len(), 1);
+    assert_eq!(static_wp.frames[0].width, 4);
+    assert_eq!(static_wp.frames[0].height, 3);
+    assert_eq!(
+        &static_wp.frames[0].rgba_premultiplied[..4],
+        &[100, 50, 25, 128]
+    );
+
+    let normal_gif = gif_with_frames_and_canvas(3, 4, 4);
+    let anim_wp =
+        UnderlayWallpaper::load_from_bytes(&normal_gif, &spec).expect("decode normal gif");
+    assert!(anim_wp.is_animated());
+    assert_eq!(anim_wp.frames.len(), 3);
+    assert_eq!(anim_wp.frames[0].width, 4);
+    assert_eq!(anim_wp.frames[0].height, 4);
+
+    // 6. premultiply_rgba_in_place matches premultiply_rgba.
+    let sample = vec![255, 128, 64, 128, 10, 20, 30, 0, 200, 150, 100, 255];
+    let expected = premultiply_rgba(&sample);
+    let mut in_place = sample.clone();
+    premultiply_rgba_in_place(&mut in_place);
+    assert_eq!(in_place, expected);
+}
+
+
 
