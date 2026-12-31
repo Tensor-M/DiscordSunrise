@@ -1684,3 +1684,81 @@ fn shadow_store_targeted_and_batch_lookups() {
     assert_eq!(dm.id, 202);
     assert!(store.find_dm_channel(12).is_none());
 }
+
+#[test]
+fn ingest_loaded_messages_batch_preserves_order_edits_deletes_expressions_and_raw_json() {
+    let store = ShadowStore::new();
+    store
+        .ingest_event(
+            "CHANNEL_CREATE",
+            r#"{"id":"400","guild_id":"200","type":0,"name":"general"}"#,
+        )
+        .unwrap();
+
+    // Empty batch returns empty output.
+    let empty: [&str; 0] = [];
+    assert!(store.ingest_loaded_messages_batch(&empty).is_empty());
+
+    // Pre-mark message 10 as deleted so the batch skips it.
+    store.mark_message_deleted(10);
+
+    // Payload with explicit guild_id must preserve its exact raw JSON slice.
+    let raw_with_guild = r#"{"id":"11","channel_id":"400","guild_id":"200","author":{"id":"501","username":"alice"},"content":"hello <:batch_emoji:9101>","timestamp":"2026-01-01T00:00:00Z","edited_timestamp":null,"type":0}"#;
+
+    // Duplicate ID 12 in the same batch: initial version, newer edit, then stale version.
+    let msg12_v1 = loaded_message(12, "initial v1", None);
+    let msg12_v2 = loaded_message(12, "edited v2", Some("2026-01-01T00:05:00Z"));
+    let msg12_stale = loaded_message(12, "stale v0", None);
+
+    // Deleted message 10 and malformed payloads should be skipped without affecting surviving items.
+    let deleted_msg = loaded_message(10, "should be skipped", None);
+    let sticker_msg = json!({
+        "id": "13",
+        "channel_id": "400",
+        "author": { "id": "502", "username": "carol" },
+        "content": "sticker test",
+        "sticker_items": [{ "id": "9102", "name": "BatchSticker" }],
+        "timestamp": "2026-01-01T00:01:00Z",
+        "type": 0
+    })
+    .to_string();
+
+    let batch = [
+        deleted_msg.as_str(),
+        "",
+        r#"{"id":"99","channel_id":"0","author":{"id":"1","username":"x"}}"#,
+        raw_with_guild,
+        msg12_v1.as_str(),
+        msg12_v2.as_str(),
+        msg12_stale.as_str(),
+        sticker_msg.as_str(),
+    ];
+
+    let ingested = store.ingest_loaded_messages_batch(&batch);
+    // Input order preserved: 11, 12 (v1), 12 (v2), 13.
+    assert_eq!(ingested.len(), 4);
+    assert_eq!(ingested[0].as_ref(), raw_with_guild);
+    assert_eq!(store.message_json(11).as_deref(), Some(raw_with_guild));
+
+    // Message 12 has guild_id backfilled from channel 400 and edit recorded from intra-batch update.
+    assert!(ingested[1].contains(r#""guild_id":"200""#));
+    assert!(ingested[2].contains(r#""guild_id":"200""#));
+    let m12 = store.get_message(12).expect("message 12 must be stored");
+    assert_eq!(m12.guild_id, Some(200));
+    assert_eq!(m12.content, "edited v2");
+    let edits = store.get_message_edits(12);
+    assert_eq!(edits.len(), 1);
+    assert_eq!(edits[0].previous_content, "initial v1");
+    assert_eq!(edits[0].new_content, "edited v2");
+    assert_eq!(edits[0].edited_at, "2026-01-01T00:05:00Z");
+
+    // Deleted message 10 was never stored.
+    assert!(store.get_message(10).is_none());
+
+    // Surviving authors and expressions were indexed.
+    assert_eq!(store.get_user(501).unwrap().username, "alice");
+    assert_eq!(store.get_user(502).unwrap().username, "carol");
+    assert_eq!(store.expression_name(9101).as_deref(), Some("batch_emoji"));
+    assert_eq!(store.expression_name(9102).as_deref(), Some("BatchSticker"));
+}
+

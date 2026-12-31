@@ -245,3 +245,145 @@ fn message_create_envelope_unwraps_d_and_loaded_message_injects_missing_guild_id
         "stored message_json must match returned injected JSON"
     );
 }
+
+#[test]
+fn benchmark_loaded_messages_batch_vs_single_1000_and_8000() {
+    for count in [1_000usize, 8_000usize] {
+        let payloads = make_message_payloads(count, 3_000_000, true);
+
+        // Single-message loop baseline.
+        let single_store = ShadowStore::with_message_capacity(count);
+        let (single_elapsed, single_bytes, single_allocs, single_max) = measure(|| {
+            for payload in &payloads {
+                let stored = single_store
+                    .ingest_loaded_message(payload)
+                    .expect("single ingest_loaded_message must return Some");
+                std::hint::black_box(stored);
+            }
+        });
+
+        // Batched ingestion path.
+        let batch_store = ShadowStore::with_message_capacity(count);
+        let (batch_elapsed, batch_bytes, batch_allocs, batch_max) = measure(|| {
+            let stored = batch_store.ingest_loaded_messages_batch(&payloads);
+            assert_eq!(stored.len(), count);
+            std::hint::black_box(stored);
+        });
+
+        println!(
+            "[SHADOW_STORE] loaded_single ({count} msgs): elapsed={single_elapsed:.2?} alloc_bytes={single_bytes} ({:.4} MiB) alloc_count={single_allocs} max_single={single_max}",
+            single_bytes as f64 / (1024.0 * 1024.0),
+        );
+        println!(
+            "[SHADOW_STORE] loaded_batch  ({count} msgs): elapsed={batch_elapsed:.2?} alloc_bytes={batch_bytes} ({:.4} MiB) alloc_count={batch_allocs} max_single={batch_max}",
+            batch_bytes as f64 / (1024.0 * 1024.0),
+        );
+
+        // Verify exact raw JSON slice preservation for batched ingestion.
+        for &idx in &[0usize, count / 2, count - 1] {
+            let id = 3_000_000 + idx as u64;
+            assert_eq!(
+                batch_store.message_json(id).as_deref(),
+                Some(payloads[idx].as_str()),
+                "batched ingest must preserve exact raw JSON slice when guild_id is present"
+            );
+        }
+
+        // Verify missing guild_id backfill in batched ingestion.
+        let backfill_store = ShadowStore::with_message_capacity(64);
+        backfill_store
+            .ingest_event(
+                "CHANNEL_CREATE",
+                r#"{"id":"800000000000000001","guild_id":"700000000000000001","type":0,"name":"general"}"#,
+            )
+            .expect("CHANNEL_CREATE");
+        let missing_guild = make_message_payloads(16, 4_000_000, false);
+        let returned = backfill_store.ingest_loaded_messages_batch(&missing_guild);
+        assert_eq!(returned.len(), 16);
+        for (i, raw) in returned.iter().enumerate() {
+            let id = 4_000_000 + i as u64;
+            assert!(
+                raw.contains(r#""guild_id":"700000000000000001""#),
+                "batched ingest must backfill missing guild_id"
+            );
+            assert_eq!(
+                backfill_store.get_message(id).and_then(|m| m.guild_id),
+                Some(700000000000000001)
+            );
+        }
+    }
+}
+
+#[test]
+fn benchmark_loaded_messages_batch_reader_contention() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+
+    let count = 4_000usize;
+    let payloads = Arc::new(make_message_payloads(count, 5_000_000, true));
+
+    let run_contention = |use_batch: bool| -> (Duration, usize, Duration) {
+        let store = Arc::new(ShadowStore::with_message_capacity(count));
+        // Seed one message so readers have a live entry to hit immediately.
+        store
+            .ingest_loaded_message(&payloads[0])
+            .expect("seed message");
+
+        let done = Arc::new(AtomicBool::new(false));
+        let mut readers = Vec::new();
+        for _ in 0..4 {
+            let reader_store = Arc::clone(&store);
+            let reader_done = Arc::clone(&done);
+            readers.push(std::thread::spawn(move || {
+                let mut ops = 0usize;
+                let mut max_op = Duration::ZERO;
+                while !reader_done.load(Ordering::Relaxed) {
+                    let t0 = Instant::now();
+                    std::hint::black_box(reader_store.get_message(5_000_000));
+                    std::hint::black_box(reader_store.expression_name(999_999));
+                    let dt = t0.elapsed();
+                    if dt > max_op {
+                        max_op = dt;
+                    }
+                    ops += 1;
+                }
+                (ops, max_op)
+            }));
+        }
+
+        let start = Instant::now();
+        if use_batch {
+            let out = store.ingest_loaded_messages_batch(&payloads[1..]);
+            assert_eq!(out.len(), count - 1);
+        } else {
+            for payload in &payloads[1..] {
+                let out = store.ingest_loaded_message(payload);
+                assert!(out.is_some());
+            }
+        }
+        let writer_elapsed = start.elapsed();
+        done.store(true, Ordering::Relaxed);
+
+        let mut total_ops = 0usize;
+        let mut worst_read = Duration::ZERO;
+        for handle in readers {
+            let (ops, max_op) = handle.join().expect("reader thread");
+            total_ops += ops;
+            if max_op > worst_read {
+                worst_read = max_op;
+            }
+        }
+        (writer_elapsed, total_ops, worst_read)
+    };
+
+    let (single_writer, single_ops, single_worst) = run_contention(false);
+    let (batch_writer, batch_ops, batch_worst) = run_contention(true);
+    println!(
+        "[SHADOW_STORE] contention_single ({count} msgs, 4 readers): writer={single_writer:.2?} reader_ops={single_ops} max_read_latency={single_worst:.2?}"
+    );
+    println!(
+        "[SHADOW_STORE] contention_batch  ({count} msgs, 4 readers): writer={batch_writer:.2?} reader_ops={batch_ops} max_read_latency={batch_worst:.2?}"
+    );
+}
+
