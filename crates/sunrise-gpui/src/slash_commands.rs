@@ -29,7 +29,10 @@ use sunrise_abi::{
 use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows::Win32::System::Threading::GetCurrentProcess;
 
-use crate::ffi_guard::{bounded_raw_slice, bounded_typed_slice, checked_aligned_user_ptr};
+use crate::ffi_guard::{
+    bounded_raw_slice, bounded_typed_slice, bounded_typed_slice_mut, checked_aligned_user_ptr,
+    checked_user_add, checked_write_at, is_valid_user_ptr,
+};
 use crate::redraw::{AppUpdateBindings, with_window_update};
 use crate::wndproc::{post_ui_thread_task, post_ui_thread_task_after, subclassed_hwnd};
 
@@ -275,6 +278,36 @@ thread_local! {
     static IS_PLANNING: Cell<bool> = const { Cell::new(false) };
 }
 
+/// RAII `Drop` guard that replaces thread-local `SUBMITTING` and restores the previous
+/// state on drop, including during panic unwinding.
+struct SubmittingGuard {
+    outer: Option<Option<Submitting>>,
+}
+
+impl SubmittingGuard {
+    fn new(state: Submitting) -> Self {
+        let outer = SUBMITTING.replace(Some(state));
+        Self { outer: Some(outer) }
+    }
+
+    fn finish(mut self) -> Option<Submitting> {
+        let outer = self.outer.take().flatten();
+        SUBMITTING.replace(outer)
+    }
+}
+
+impl Drop for SubmittingGuard {
+    fn drop(&mut self) {
+        if let Some(outer) = self.outer.take() {
+            let _ = SUBMITTING.try_with(|cell| {
+                if let Ok(mut slot) = cell.try_borrow_mut() {
+                    *slot = outer;
+                }
+            });
+        }
+    }
+}
+
 pub fn chat_submit_hook_target() -> *const c_void {
     sunrise_chat_submit_detour as *const c_void
 }
@@ -416,18 +449,21 @@ pub unsafe extern "C" fn sunrise_chat_submit_detour(
             return;
         }
         let orig: FnChatSubmit = unsafe { std::mem::transmute(orig) };
+        let Some(cx_ptr) = checked_aligned_user_ptr::<ViewContext>(cx as usize) else {
+            unsafe { orig(chat, flag, window, cx) };
+            return;
+        };
         let typed_in = Chat {
             window: window as usize,
             flag,
-            cx: unsafe { cx.read() },
+            cx: unsafe { cx_ptr.read() },
         };
-        let outer = SUBMITTING.replace(Some(Submitting::Typed {
+        let _guard = SubmittingGuard::new(Submitting::Typed {
             chat: typed_in,
             view: chat,
             cx,
-        }));
+        });
         unsafe { orig(chat, flag, window, cx) };
-        SUBMITTING.set(outer);
     },
         fallback => (),
     )
@@ -450,12 +486,16 @@ pub unsafe extern "C" fn sunrise_chat_enter_detour(
             }
             let orig: FnChatEnter = unsafe { std::mem::transmute(orig) };
             let bindings = *BINDINGS.lock();
-            if let Some(bindings) = bindings.filter(|_| !are_option_fields_installed()) {
+            if let Some(bindings) = bindings.filter(|_| !are_option_fields_installed())
+                && let Some(row_ptr) = checked_user_add(chat as usize, bindings.row_off)
+                    .and_then(checked_aligned_user_ptr::<usize>)
+                && let Some(cx_ptr) = checked_aligned_user_ptr::<ViewContext>(cx as usize)
+            {
                 unsafe {
-                    let row = *((chat as usize + bindings.row_off) as *const usize);
-                    let text = text_in_box(bindings, chat, (*cx).app);
+                    let row = *row_ptr;
+                    let text = text_in_box(bindings, chat, (*cx_ptr).app);
                     if row == 0 && text.is_some_and(is_command_with_more) {
-                        *((chat as usize + bindings.picks_off) as *mut u8) = 0;
+                        let _ = checked_write_at::<u8>(chat as usize, bindings.picks_off, 0);
                     }
                 }
             }
@@ -474,20 +514,23 @@ pub unsafe extern "C" fn sunrise_chat_enter_detour(
 }
 
 unsafe fn entity(bindings: Bindings, app: usize, index: u32, generation: u32) -> *mut c_void {
-    let entities = (app + bindings.entities_off) as *mut c_void;
-    unsafe { (bindings.entity)(entities, index, generation) }
+    let Some(entities) =
+        checked_user_add(app, bindings.entities_off).and_then(checked_aligned_user_ptr::<usize>)
+    else {
+        return std::ptr::null_mut();
+    };
+    unsafe { (bindings.entity)(entities as *mut c_void, index, generation) }
 }
 
 unsafe fn text_in_box<'a>(bindings: Bindings, chat: *mut c_void, app: usize) -> Option<&'a str> {
-    unsafe {
-        let [index, generation] = *((chat as usize + bindings.box_off) as *const [u32; 2]);
-        let message_box = entity(bindings, app, index, generation);
-        if message_box.is_null() {
-            return None;
-        }
-        let text = *((message_box as usize + bindings.text_off) as *const StaticStr);
-        text.as_str()
-    }
+    let box_ptr = checked_user_add(chat as usize, bindings.box_off)
+        .and_then(checked_aligned_user_ptr::<[u32; 2]>)?;
+    let [index, generation] = unsafe { *box_ptr };
+    let message_box = unsafe { entity(bindings, app, index, generation) };
+    let text_ptr = checked_user_add(message_box as usize, bindings.text_off)
+        .and_then(checked_aligned_user_ptr::<StaticStr>)?;
+    let text = unsafe { *text_ptr };
+    unsafe { text.as_str() }
 }
 
 /// A plugin's command with something behind its name, even if that is only a space.
@@ -811,7 +854,7 @@ impl Finish {
         }
         let view = unsafe { entity(bindings, cx.app, cx.entity_index, cx.entity_generation) };
         // The chat may be closed by now.
-        if view.is_null() {
+        if !is_valid_user_ptr(view) {
             return false;
         }
         if let Some(message_id) = self.command.edited {
@@ -820,18 +863,18 @@ impl Finish {
                 crate::chat_edits::save(view, window, &mut cx, message_id, text, content)
             });
         }
-        let outer = SUBMITTING.replace(Some(Submitting::Finishing {
+        // Otherwise an open list would take this for Enter.
+        if !unsafe { checked_write_at::<u8>(view as usize, bindings.picks_off, 0) } {
+            return false;
+        }
+        let guard = SubmittingGuard::new(Submitting::Finishing {
             command: self.command.clone(),
             content: self.content.clone(),
             is_done: false,
-        }));
-        unsafe {
-            // Otherwise an open list would take this for Enter.
-            *((view as usize + bindings.picks_off) as *mut u8) = 0;
-            submit(view, chat.flag, window, &mut cx);
-        }
+        });
+        unsafe { submit(view, chat.flag, window, &mut cx) };
         matches!(
-            SUBMITTING.replace(outer),
+            guard.finish(),
             Some(Submitting::Finishing { is_done: true, .. })
         )
     }
@@ -1173,7 +1216,10 @@ pub unsafe extern "C" fn sunrise_typed_command_detour(
                 language,
                 language_vtable,
             );
-            if found.is_null() || (*found).command[0] != NO_COMMAND || IS_PLANNING.get() {
+            if checked_aligned_user_ptr::<FoundCommand>(found as usize).is_none()
+                || (*found).command[0] != NO_COMMAND
+                || IS_PLANNING.get()
+            {
                 return found;
             }
             let typed = StaticStr {
@@ -1219,7 +1265,9 @@ pub unsafe extern "C" fn sunrise_command_by_id_detour(
         let orig: FnCommandById = unsafe { std::mem::transmute(orig) };
         unsafe {
             orig(command, state, channel_id, id, id_len, language, language_vtable);
-            if command.is_null() || (*command)[0] != NO_COMMAND {
+            if checked_aligned_user_ptr::<Command>(command as usize).is_none()
+                || (*command)[0] != NO_COMMAND
+            {
                 return command;
             }
             let id = StaticStr {
@@ -1252,11 +1300,11 @@ pub unsafe extern "C" fn sunrise_command_selected_detour(
                 return;
             }
             let orig: FnCommandSelected = unsafe { std::mem::transmute(orig) };
-            if command.is_null() {
+            let Some(command_ptr) = checked_aligned_user_ptr::<Command>(command as usize) else {
                 unsafe { orig(state, command, source, source_len, section, list_len, query_len) };
                 return;
-            }
-            let [_, id, id_len, ..] = unsafe { *command };
+            };
+            let [_, id, id_len, ..] = unsafe { *command_ptr };
             let id = StaticStr {
                 ptr: id as *const u8,
                 len: id_len as usize,
@@ -1318,7 +1366,7 @@ unsafe fn make_command(
     language: *mut c_void,
     language_vtable: *const c_void,
 ) -> bool {
-    if command.is_null() {
+    if checked_aligned_user_ptr::<Command>(command as usize).is_none() {
         return false;
     }
     let (Some(plugin), Some(command_from_row)) = (row, command_from_row()) else {
@@ -1344,24 +1392,31 @@ unsafe fn make_command(
     };
     if can_set_choices {
         unsafe {
-            let options = (*command)[COMMAND_OPTIONS] as *const CommandOptions;
-            if options.is_null() {
-                tracing::warn!("command options pointer is null, skipping plugin choices");
-            } else if (*options).first.is_null() || (*options).len < plugin.choices.len() {
+            let Some(options_ptr) =
+                checked_aligned_user_ptr::<CommandOptions>((*command)[COMMAND_OPTIONS] as usize)
+            else {
+                tracing::warn!("command options pointer is invalid, skipping plugin choices");
+                return true;
+            };
+            let options = *options_ptr;
+            let Some(built_options) =
+                bounded_typed_slice_mut::<BuiltOption>(options.first, options.len, MAX_OPTIONS)
+                    .filter(|built| built.len() >= plugin.choices.len())
+            else {
                 tracing::warn!(
-                    options_len = (*options).len,
+                    options_len = options.len,
                     choices_len = plugin.choices.len(),
-                    first_is_null = (*options).first.is_null(),
-                    "command options buffer is null or shorter than plugin choices, skipping choices"
+                    first_is_null = options.first.is_null(),
+                    "command options buffer is invalid or shorter than plugin choices, skipping choices"
                 );
-            } else {
-                for (at, choices) in plugin.choices.iter().enumerate() {
-                    (*(*options).first.add(at)).choices = Choices {
-                        capacity: 0,
-                        first: choices.as_ptr(),
-                        len: choices.len(),
-                    };
-                }
+                return true;
+            };
+            for (built_option, choices) in built_options.iter_mut().zip(plugin.choices.iter()) {
+                built_option.choices = Choices {
+                    capacity: 0,
+                    first: choices.as_ptr(),
+                    len: choices.len(),
+                };
             }
         }
     }
@@ -3333,5 +3388,540 @@ pub(crate) mod tests {
             }));
             assert!(!called.get());
         }
+    }
+
+    #[test]
+    fn chat_submit_detour_restores_submitting_on_panic_and_rejects_invalid_cx() {
+        static ORIG_CALLS: AtomicU64 = AtomicU64::new(0);
+        static SAW_SUBMITTING: AtomicBool = AtomicBool::new(false);
+        static SHOW_WRONG_CALLS: AtomicU64 = AtomicU64::new(0);
+
+        unsafe extern "C" fn panicking_submit(
+            _chat: *mut c_void,
+            _flag: u8,
+            _window: *mut c_void,
+            _cx: *mut ViewContext,
+        ) {
+            ORIG_CALLS.fetch_add(1, Ordering::AcqRel);
+            panic!("simulated submit panic");
+        }
+
+        unsafe extern "C" fn recording_submit(
+            _chat: *mut c_void,
+            _flag: u8,
+            _window: *mut c_void,
+            _cx: *mut ViewContext,
+        ) {
+            ORIG_CALLS.fetch_add(1, Ordering::AcqRel);
+            SAW_SUBMITTING.store(
+                SUBMITTING.with_borrow(|slot| slot.is_some()),
+                Ordering::Release,
+            );
+        }
+
+        unsafe extern "C" fn counting_show_wrong(
+            _chat: *mut c_void,
+            _channel_id: u64,
+            _options: *const ChatOptions,
+            _cx: *mut ViewContext,
+        ) -> u8 {
+            SHOW_WRONG_CALLS.fetch_add(1, Ordering::AcqRel);
+            1
+        }
+
+        let _lock = ONE_AT_A_TIME.lock();
+        let plugins = start_discord(&["timestamp"]);
+        *plugins.incomplete.lock() = vec!["/timestamp time:".to_owned()];
+        *BINDINGS.lock() = Some(Bindings {
+            command_from_row: Some(discord_from_row),
+            wrong_option: Some(WrongOptionBindings {
+                read: discord_options,
+                show: counting_show_wrong,
+                drop: discord_options_drop,
+            }),
+            ..bindings()
+        });
+        install_typed_command_orig_ptr(discord_typed as *mut c_void);
+        install_command_by_id_orig_ptr(discord_by_id as *mut c_void);
+        install_chat_submit_orig_ptr(panicking_submit as *mut c_void);
+        ORIG_CALLS.store(0, Ordering::Release);
+        SHOW_WRONG_CALLS.store(0, Ordering::Release);
+        SUBMITTING.set(None);
+
+        // A panic inside orig must restore SUBMITTING to None so a subsequent plan call
+        // cannot observe stale view/cx pointers or invoke show_wrong_option.
+        let mut cx = view_context();
+        unsafe { sunrise_chat_submit_detour(chat_ptr(), 1, 0x8000 as *mut c_void, &mut cx) };
+        assert_eq!(ORIG_CALLS.load(Ordering::Acquire), 1);
+        assert!(SUBMITTING.with_borrow(|slot| slot.is_none()));
+
+        let mut plan = Plan {
+            tag: PLAN_NOTHING,
+            data: [0; 8],
+        };
+        let text = b"/timestamp time:";
+        unsafe {
+            sunrise_chat_plan_detour(&mut plan, std::ptr::null_mut(), 200, text.as_ptr(), text.len())
+        };
+        assert_eq!(SHOW_WRONG_CALLS.load(Ordering::Acquire), 0);
+
+        // Nested outer SUBMITTING state must also be restored when the inner detour panics.
+        let outer_cmd = TypedCommand::new("/outer", 200);
+        SUBMITTING.set(Some(Submitting::Finishing {
+            command: outer_cmd.clone(),
+            content: Some("ok".to_owned()),
+            is_done: false,
+        }));
+        unsafe { sunrise_chat_submit_detour(chat_ptr(), 1, 0x8000 as *mut c_void, &mut cx) };
+        assert!(matches!(
+            SUBMITTING.take(),
+            Some(Submitting::Finishing { command, .. }) if command.text == outer_cmd.text
+        ));
+
+        // Invalid cx pointers (null, low-address, near-max overflow, misaligned) must forward
+        // directly to orig without dereferencing cx or setting SUBMITTING.
+        install_chat_submit_orig_ptr(recording_submit as *mut c_void);
+        ORIG_CALLS.store(0, Ordering::Release);
+        let mut misaligned_cx_buf = [0u64; std::mem::size_of::<ViewContext>() / 8 + 1];
+        let misaligned_cx = unsafe {
+            misaligned_cx_buf.as_mut_ptr().cast::<u8>().add(1) as *mut ViewContext
+        };
+        let near_max_cx = (crate::ffi_guard::MAX_VALID_USER_PTR & !7) as *mut ViewContext;
+        for bad_cx in [
+            std::ptr::null_mut(),
+            0x100 as *mut ViewContext,
+            near_max_cx,
+            misaligned_cx,
+        ] {
+            SAW_SUBMITTING.store(true, Ordering::Release);
+            unsafe {
+                sunrise_chat_submit_detour(chat_ptr(), 1, 0x8000 as *mut c_void, bad_cx);
+            }
+            assert!(!SAW_SUBMITTING.load(Ordering::Acquire));
+            assert!(SUBMITTING.with_borrow(|slot| slot.is_none()));
+        }
+        assert_eq!(ORIG_CALLS.load(Ordering::Acquire), 4);
+
+        ORIG_TYPED_COMMAND.store(std::ptr::null_mut(), Ordering::Release);
+        ORIG_COMMAND_BY_ID.store(std::ptr::null_mut(), Ordering::Release);
+        install_chat_submit_orig_ptr(discord_submit as *mut c_void);
+    }
+
+    #[test]
+    fn submit_in_restores_submitting_on_panic_and_rejects_invalid_picks_ptr() {
+        static SUBMIT_CALLS: AtomicU64 = AtomicU64::new(0);
+
+        unsafe extern "C" fn panicking_submit(
+            _chat: *mut c_void,
+            _flag: u8,
+            _window: *mut c_void,
+            _cx: *mut ViewContext,
+        ) {
+            SUBMIT_CALLS.fetch_add(1, Ordering::AcqRel);
+            panic!("simulated finish submit panic");
+        }
+
+        unsafe extern "C" fn low_addr_entity(
+            _entities: *mut c_void,
+            _index: u32,
+            _generation: u32,
+        ) -> *mut c_void {
+            0x100 as *mut c_void
+        }
+
+        unsafe extern "C" fn high_addr_entity(
+            _entities: *mut c_void,
+            _index: u32,
+            _generation: u32,
+        ) -> *mut c_void {
+            (crate::ffi_guard::MAX_VALID_USER_PTR + 1) as *mut c_void
+        }
+
+        let _lock = ONE_AT_A_TIME.lock();
+        let _plugins = start_discord(&["timestamp"]);
+        SUBMIT_CALLS.store(0, Ordering::Release);
+        SUBMITTING.set(None);
+
+        let cx = view_context();
+        let chat = super::Chat {
+            window: 0x8000,
+            flag: 1,
+            cx,
+        };
+        let finish = Finish {
+            command: TypedCommand::typed(
+                "/timestamp now",
+                200,
+                0x8000 as *mut c_void,
+                1,
+                cx,
+                None,
+            ),
+            content: Some("<t:1:R>".to_owned()),
+            on_unsent: None,
+        };
+
+        // Unwind during submit_in restores SUBMITTING to None.
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            finish.submit_in(bindings(), panicking_submit, chat, 0x8000 as *mut c_void, app())
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(SUBMIT_CALLS.load(Ordering::Acquire), 1);
+        assert!(SUBMITTING.with_borrow(|slot| slot.is_none()));
+
+        // Nested outer SUBMITTING is restored on unwind during submit_in.
+        let outer_cmd = TypedCommand::new("/outer", 200);
+        SUBMITTING.set(Some(Submitting::Finishing {
+            command: outer_cmd.clone(),
+            content: None,
+            is_done: true,
+        }));
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            finish.submit_in(bindings(), panicking_submit, chat, 0x8000 as *mut c_void, app())
+        }));
+        assert!(panicked.is_err());
+        assert!(matches!(
+            SUBMITTING.take(),
+            Some(Submitting::Finishing {
+                command,
+                is_done: true,
+                ..
+            }) if command.text == outer_cmd.text
+        ));
+
+        // Low-address view, out-of-range view, and overflowing picks_off must return false
+        // without dereferencing or invoking submit.
+        SUBMIT_CALLS.store(0, Ordering::Release);
+        let low_bindings = Bindings {
+            entity: low_addr_entity,
+            ..bindings()
+        };
+        assert!(!unsafe {
+            finish.submit_in(low_bindings, panicking_submit, chat, 0x8000 as *mut c_void, app())
+        });
+        let high_bindings = Bindings {
+            entity: high_addr_entity,
+            ..bindings()
+        };
+        assert!(!unsafe {
+            finish.submit_in(high_bindings, panicking_submit, chat, 0x8000 as *mut c_void, app())
+        });
+        let overflow_picks_bindings = Bindings {
+            picks_off: usize::MAX,
+            ..bindings()
+        };
+        assert!(!unsafe {
+            finish.submit_in(
+                overflow_picks_bindings,
+                panicking_submit,
+                chat,
+                0x8000 as *mut c_void,
+                app(),
+            )
+        });
+        assert_eq!(SUBMIT_CALLS.load(Ordering::Acquire), 0);
+        assert!(SUBMITTING.with_borrow(|slot| slot.is_none()));
+    }
+
+    #[test]
+    fn chat_enter_detour_and_helpers_reject_invalid_pointers() {
+        static ENTER_CALLS: AtomicU64 = AtomicU64::new(0);
+        static ENTITY_CALLS: AtomicU64 = AtomicU64::new(0);
+
+        unsafe extern "C" fn counting_enter(
+            _chat: *mut c_void,
+            _window: *mut c_void,
+            _cx: *mut ViewContext,
+        ) -> u8 {
+            ENTER_CALLS.fetch_add(1, Ordering::AcqRel);
+            1
+        }
+
+        unsafe extern "C" fn counting_entity(
+            _entities: *mut c_void,
+            _index: u32,
+            _generation: u32,
+        ) -> *mut c_void {
+            ENTITY_CALLS.fetch_add(1, Ordering::AcqRel);
+            0x100 as *mut c_void
+        }
+
+        let _lock = ONE_AT_A_TIME.lock();
+        let _plugins = start_discord(&["timestamp"]);
+        ENTER_CALLS.store(0, Ordering::Release);
+        ENTITY_CALLS.store(0, Ordering::Release);
+        install_chat_enter_orig_ptr(counting_enter as *mut c_void);
+
+        let b = Bindings {
+            entity: counting_entity,
+            ..bindings()
+        };
+
+        // entity() rejects null, low-address, out-of-range, misaligned, and overflowing app + entities_off.
+        for bad_app in [
+            0usize,
+            0x100,
+            crate::ffi_guard::MAX_VALID_USER_PTR,
+            (app() as usize) + 1,
+        ] {
+            assert!(unsafe { entity(b, bad_app, 7, 3) }.is_null());
+        }
+        let overflow_entities = Bindings {
+            entities_off: usize::MAX,
+            ..b
+        };
+        assert!(unsafe { entity(overflow_entities, app() as usize, 7, 3) }.is_null());
+        assert_eq!(ENTITY_CALLS.load(Ordering::Acquire), 0);
+
+        // text_in_box() rejects invalid/misaligned chat pointers and invalid message_box pointers.
+        let mut misaligned_chat_buf = [0u64; std::mem::size_of::<Chat>() / 8 + 1];
+        let misaligned_chat = unsafe {
+            misaligned_chat_buf.as_mut_ptr().cast::<u8>().add(1) as *mut c_void
+        };
+        for bad_chat in [
+            std::ptr::null_mut(),
+            0x100 as *mut c_void,
+            (crate::ffi_guard::MAX_VALID_USER_PTR & !7) as *mut c_void,
+            misaligned_chat,
+        ] {
+            assert_eq!(unsafe { text_in_box(b, bad_chat, app() as usize) }, None);
+        }
+        // Valid chat + app, but entity returns low-address 0x100 -> rejected before reading StaticStr.
+        assert_eq!(unsafe { text_in_box(b, chat_ptr(), app() as usize) }, None);
+        assert_eq!(ENTITY_CALLS.load(Ordering::Acquire), 1);
+
+        // sunrise_chat_enter_detour rejects invalid chat and cx pointers without dereferencing
+        // and still delegates safely to orig.
+        let mut cx = view_context();
+        let mut misaligned_cx_buf = [0u64; std::mem::size_of::<ViewContext>() / 8 + 1];
+        let misaligned_cx = unsafe {
+            misaligned_cx_buf.as_mut_ptr().cast::<u8>().add(1) as *mut ViewContext
+        };
+        for (bad_chat, bad_cx) in [
+            (std::ptr::null_mut(), &mut cx as *mut ViewContext),
+            (0x100 as *mut c_void, &mut cx as *mut ViewContext),
+            (misaligned_chat, &mut cx as *mut ViewContext),
+            (chat_ptr(), std::ptr::null_mut()),
+            (chat_ptr(), 0x100 as *mut ViewContext),
+            (chat_ptr(), misaligned_cx),
+        ] {
+            assert_eq!(
+                unsafe { sunrise_chat_enter_detour(bad_chat, 0x8000 as *mut c_void, bad_cx) },
+                1
+            );
+        }
+        assert_eq!(ENTER_CALLS.load(Ordering::Acquire), 6);
+
+        install_chat_enter_orig_ptr(discord_enter as *mut c_void);
+    }
+
+    #[test]
+    fn command_detours_and_make_command_reject_invalid_and_misaligned_pointers() {
+        static TYPED_CALLS: AtomicU64 = AtomicU64::new(0);
+        static BY_ID_CALLS: AtomicU64 = AtomicU64::new(0);
+        static SELECTED_CALLS: AtomicU64 = AtomicU64::new(0);
+
+        unsafe extern "C" fn passthrough_typed(
+            found: *mut FoundCommand,
+            _state: *mut c_void,
+            _channel_id: u64,
+            _text: *const u8,
+            _text_len: usize,
+            _now: u64,
+            _is_fixed_time: u8,
+            _language: *mut c_void,
+            _language_vtable: *const c_void,
+        ) -> *mut FoundCommand {
+            TYPED_CALLS.fetch_add(1, Ordering::AcqRel);
+            found
+        }
+
+        unsafe extern "C" fn passthrough_by_id(
+            command: *mut Command,
+            _state: *mut c_void,
+            _channel_id: u64,
+            _id: *const u8,
+            _id_len: usize,
+            _language: *mut c_void,
+            _language_vtable: *const c_void,
+        ) -> *mut Command {
+            BY_ID_CALLS.fetch_add(1, Ordering::AcqRel);
+            command
+        }
+
+        unsafe extern "C" fn counting_selected(
+            _state: *mut c_void,
+            _command: *const Command,
+            _source: *const u8,
+            _source_len: usize,
+            _section: u8,
+            _list_len: u64,
+            _query_len: u64,
+        ) {
+            SELECTED_CALLS.fetch_add(1, Ordering::AcqRel);
+        }
+
+        static BAD_OPTIONS_ADDR: AtomicU64 = AtomicU64::new(0);
+
+        unsafe extern "C" fn builds_custom_options(
+            command: *mut Command,
+            _state: *mut c_void,
+            _row: *const CommandRow,
+            _language: *mut c_void,
+            _language_vtable: *const c_void,
+        ) -> *mut c_void {
+            unsafe {
+                (*command)[0] = 1;
+                (*command)[COMMAND_OPTIONS] = BAD_OPTIONS_ADDR.load(Ordering::Acquire);
+            }
+            command as *mut c_void
+        }
+
+        let _lock = ONE_AT_A_TIME.lock();
+        let plugins = start_discord(&[]);
+        let mut rules = command("rules", "Has choices");
+        rules.options.push(CommandOption {
+            name: "what".to_owned(),
+            option_type: CommandOptionType::String,
+            choices: vec![CommandChoice {
+                name: "Add".to_owned(),
+                value: CommandChoiceValue::String("add".to_owned()),
+            }],
+            ..rules.options[0].clone()
+        });
+        plugins.commands.lock().push(rules);
+
+        let plain = command_row(&command("me", "Discord's"), 1);
+        TABLES.lock().clear();
+        list(&[plain]);
+
+        TYPED_CALLS.store(0, Ordering::Release);
+        BY_ID_CALLS.store(0, Ordering::Release);
+        SELECTED_CALLS.store(0, Ordering::Release);
+        install_typed_command_orig_ptr(passthrough_typed as *mut c_void);
+        install_command_by_id_orig_ptr(passthrough_by_id as *mut c_void);
+        install_command_selected_orig_ptr(counting_selected as *mut c_void);
+
+        let nobody = std::ptr::null_mut();
+        let mut misaligned_found_buf = [0u64; std::mem::size_of::<FoundCommand>() / 8 + 1];
+        let misaligned_found = unsafe {
+            misaligned_found_buf.as_mut_ptr().cast::<u8>().add(1) as *mut FoundCommand
+        };
+        let near_max_found = (crate::ffi_guard::MAX_VALID_USER_PTR & !7) as *mut FoundCommand;
+
+        for bad_found in [
+            std::ptr::null_mut(),
+            0x100 as *mut FoundCommand,
+            near_max_found,
+            misaligned_found,
+        ] {
+            let returned = unsafe {
+                sunrise_typed_command_detour(
+                    bad_found,
+                    nobody,
+                    200,
+                    b"rules".as_ptr(),
+                    5,
+                    0,
+                    0,
+                    nobody,
+                    nobody,
+                )
+            };
+            assert_eq!(returned, bad_found);
+        }
+        assert_eq!(TYPED_CALLS.load(Ordering::Acquire), 4);
+
+        let mut misaligned_cmd_buf = [0u64; std::mem::size_of::<Command>() / 8 + 1];
+        let misaligned_cmd =
+            unsafe { misaligned_cmd_buf.as_mut_ptr().cast::<u8>().add(1) as *mut Command };
+        let near_max_cmd = (crate::ffi_guard::MAX_VALID_USER_PTR & !7) as *mut Command;
+
+        for bad_cmd in [
+            std::ptr::null_mut(),
+            0x100 as *mut Command,
+            near_max_cmd,
+            misaligned_cmd,
+        ] {
+            let returned = unsafe {
+                sunrise_command_by_id_detour(bad_cmd, nobody, 200, b"-255".as_ptr(), 4, nobody, nobody)
+            };
+            assert_eq!(returned, bad_cmd);
+            unsafe {
+                sunrise_command_selected_detour(
+                    nobody,
+                    bad_cmd as *const Command,
+                    b"-255".as_ptr(),
+                    4,
+                    255,
+                    0,
+                    3,
+                );
+            }
+        }
+        assert_eq!(BY_ID_CALLS.load(Ordering::Acquire), 4);
+        assert_eq!(SELECTED_CALLS.load(Ordering::Acquire), 4);
+
+        // make_command rejects invalid/misaligned command pointers, invalid/misaligned CommandOptions,
+        // and invalid/misaligned/oversized/overflowing BuiltOption buffers.
+        *BINDINGS.lock() = Some(Bindings {
+            command_from_row: Some(builds_custom_options),
+            ..bindings()
+        });
+        *KNOWS_CHOICES.lock() = Some(true);
+
+        for bad_cmd in [
+            std::ptr::null_mut(),
+            0x100 as *mut Command,
+            near_max_cmd,
+            misaligned_cmd,
+        ] {
+            let row = find_plugin_row(|row| unsafe { row.name.as_str() } == Some("rules"));
+            assert!(!unsafe { make_command(bad_cmd, nobody, row, nobody, nobody) });
+        }
+
+        let mut misaligned_opts_buf = [0u64; std::mem::size_of::<CommandOptions>() / 8 + 1];
+        let misaligned_opts = unsafe {
+            misaligned_opts_buf.as_mut_ptr().cast::<u8>().add(1) as usize
+        };
+        let near_max_opts = crate::ffi_guard::MAX_VALID_USER_PTR & !7;
+        for bad_opts in [0usize, 0x100, near_max_opts, misaligned_opts] {
+            BAD_OPTIONS_ADDR.store(bad_opts as u64, Ordering::Release);
+            let mut cmd = [0; 20];
+            let row = find_plugin_row(|row| unsafe { row.name.as_str() } == Some("rules"));
+            assert!(unsafe { make_command(&mut cmd, nobody, row, nobody, nobody) });
+        }
+
+        // Valid CommandOptions header with invalid/misaligned/oversized/overflowing BuiltOption slice.
+        let mut misaligned_built_buf = [0u64; std::mem::size_of::<BuiltOption>() / 8 + 2];
+        let misaligned_built = unsafe {
+            misaligned_built_buf.as_mut_ptr().cast::<u8>().add(1) as *mut BuiltOption
+        };
+        let mut valid_built_buf = [0u64; (std::mem::size_of::<BuiltOption>() / 8) * 2];
+        let valid_built_ptr = valid_built_buf.as_mut_ptr() as *mut BuiltOption;
+        for (bad_first, bad_len) in [
+            (0x100 as *mut BuiltOption, 2usize),
+            ((crate::ffi_guard::MAX_VALID_USER_PTR & !7) as *mut BuiltOption, 2usize),
+            (misaligned_built, 2usize),
+            (valid_built_ptr, MAX_OPTIONS + 1),
+            (valid_built_ptr, usize::MAX),
+        ] {
+            let mut options = CommandOptions {
+                counts: [1, 1],
+                capacity: bad_len,
+                first: bad_first,
+                len: bad_len,
+            };
+            BAD_OPTIONS_ADDR.store((&raw mut options) as usize as u64, Ordering::Release);
+            let mut cmd = [0; 20];
+            let row = find_plugin_row(|row| unsafe { row.name.as_str() } == Some("rules"));
+            assert!(unsafe { make_command(&mut cmd, nobody, row, nobody, nobody) });
+        }
+
+        *KNOWS_CHOICES.lock() = None;
+        TABLES.lock().clear();
+        ORIG_TYPED_COMMAND.store(std::ptr::null_mut(), Ordering::Release);
+        ORIG_COMMAND_BY_ID.store(std::ptr::null_mut(), Ordering::Release);
+        ORIG_COMMAND_SELECTED.store(std::ptr::null_mut(), Ordering::Release);
     }
 }

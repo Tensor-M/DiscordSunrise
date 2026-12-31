@@ -100,6 +100,26 @@ pub unsafe fn checked_read_at<T: Copy>(base: usize, offset: usize) -> Option<T> 
     Some(unsafe { std::ptr::read_unaligned(target as *const T) })
 }
 
+/// Validates `base`, `base + offset`, alignment for `T`, and the end of `T` within
+/// user-mode address bounds before writing `value`.
+///
+/// Returns `true` if the write was performed, or `false` if address arithmetic
+/// overflowed, was misaligned, or fell outside valid user-mode bounds.
+///
+/// # Safety
+/// If `base` and `base + offset` pass validation, the caller must still ensure
+/// the host memory at `base + offset` is writable and valid for `T`.
+pub unsafe fn checked_write_at<T>(base: usize, offset: usize, value: T) -> bool {
+    let Some(target) = checked_user_add(base, offset) else {
+        return false;
+    };
+    let Some(ptr) = checked_aligned_user_ptr::<T>(target) else {
+        return false;
+    };
+    unsafe { std::ptr::write(ptr as *mut T, value) };
+    true
+}
+
 /// An 8-byte aligned stack buffer for copying host FFI structs before patching
 /// fields and forwarding the pointer back to Discord.
 #[repr(C, align(8))]
@@ -397,6 +417,34 @@ mod tests {
             unsafe { checked_read_at::<usize>(base, usize::MAX) },
             None
         );
+    }
+
+    #[test]
+    fn checked_write_at_rejects_invalid_and_writes_valid() {
+        #[repr(C)]
+        struct Sample {
+            a: u64,
+            b: u8,
+            _pad: [u8; 7],
+        }
+        let mut sample = Sample {
+            a: 0,
+            b: 1,
+            _pad: [0; 7],
+        };
+        let base = (&raw mut sample) as usize;
+        assert!(unsafe { checked_write_at::<u64>(base, 0, 0x1122_3344_5566_7788) });
+        assert!(unsafe { checked_write_at::<u8>(base, 8, 0) });
+        assert_eq!(sample.a, 0x1122_3344_5566_7788);
+        assert_eq!(sample.b, 0);
+
+        // Null, low-address, near-max overflow, offset overflow, and misaligned writes.
+        assert!(!unsafe { checked_write_at::<usize>(0, 8, 1) });
+        assert!(!unsafe { checked_write_at::<usize>(MIN_VALID_USER_PTR - 8, 8, 1) });
+        assert!(!unsafe { checked_write_at::<usize>(MAX_VALID_USER_PTR, 0, 1) });
+        assert!(!unsafe { checked_write_at::<usize>(base, usize::MAX, 1) });
+        assert!(!unsafe { checked_write_at::<u64>(base, 1, 0xDEAD) });
+        assert_eq!(sample.a, 0x1122_3344_5566_7788);
     }
 
     #[test]
