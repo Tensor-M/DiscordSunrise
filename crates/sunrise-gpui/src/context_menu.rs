@@ -227,14 +227,17 @@ pub(crate) unsafe fn add_items_for(
     if !is_usable(items) || ITEMS.lock().is_empty() {
         return;
     }
-    let mut rebuilt = REBUILT.lock();
-    let last = rebuilt.take_if(|last| last.asked == target && last.at.elapsed() < REBUILD_TIME);
+    let last = {
+        let mut rebuilt = REBUILT.lock();
+        rebuilt.take_if(|last| last.asked == target && last.at.elapsed() < REBUILD_TIME)
+    };
     let (completed, shown) = match last {
         Some(last) => (last.target, last.items),
         None => items_for(target),
     };
     unsafe { add_items(host, items, completed, still_there(&shown)) };
-    *rebuilt = Some(Rebuilt { at: Instant::now(), asked: target, target: completed, items: shown });
+    *REBUILT.lock() =
+        Some(Rebuilt { at: Instant::now(), asked: target, target: completed, items: shown });
 }
 
 unsafe fn add_items(
@@ -521,5 +524,44 @@ mod tests {
         assert_eq!(looks(false, false), [0, 0]);
         assert_eq!(looks(true, false), [0, 2]);
         assert_eq!(looks(false, true), [1, 0]);
+    }
+
+    #[test]
+    fn add_items_for_releases_rebuilt_lock_during_filtering() {
+        use std::sync::atomic::AtomicBool;
+
+        let _guard = TEST_LOCK.lock();
+        use_test_bindings();
+        REBUILT.lock().take();
+        const PLUGIN: &str = "rebuilt-lock-check";
+        add_context_menu_item(item(PLUGIN, "one")).unwrap();
+
+        static UNLOCKED_DURING_FIT: AtomicBool = AtomicBool::new(false);
+        static CALLS: AtomicU64 = AtomicU64::new(0);
+        UNLOCKED_DURING_FIT.store(false, Ordering::SeqCst);
+        CALLS.store(0, Ordering::SeqCst);
+
+        register_fit_menu_items(|target, items| {
+            CALLS.fetch_add(1, Ordering::SeqCst);
+            if REBUILT.try_lock().is_some() {
+                UNLOCKED_DURING_FIT.store(true, Ordering::SeqCst);
+            }
+            (target, items)
+        });
+
+        let host = SimulatedPhoenixHostOps::new(64);
+        let mut first = discords_menu(&host);
+        unsafe { add_items_for(&host, &mut first, user(99)) };
+        assert!(
+            UNLOCKED_DURING_FIT.load(Ordering::SeqCst),
+            "REBUILT.lock() must be released before calling items_for"
+        );
+        assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+
+        let mut second = discords_menu(&host);
+        unsafe { add_items_for(&host, &mut second, user(99)) };
+        assert_eq!(CALLS.load(Ordering::SeqCst), 1, "cache should be updated after filtering");
+
+        remove_context_menu_items(PLUGIN, None);
     }
 }

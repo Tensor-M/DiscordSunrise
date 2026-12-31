@@ -214,6 +214,20 @@ impl SunriseRuntime {
         self.js_host.fit_menu_item(item, target)
     }
 
+    pub fn fit_menu_items(
+        &self,
+        plugin_id: &str,
+        items: Vec<ContextMenuItemSpec>,
+        target: MenuTarget,
+        target_json: &str,
+        deadline: std::time::Instant,
+    ) -> Result<Vec<Result<Option<ContextMenuItemSpec>, RuntimeError>>, RuntimeError> {
+        if self.wasm_host.is_loaded(plugin_id) {
+            return self.wasm_host.fit_menu_items(plugin_id, items, target, deadline);
+        }
+        self.js_host.fit_menu_items(plugin_id, items, target_json)
+    }
+
     pub fn dispatch_owned_ui_event(&self, evt: &OwnedUiEvent) -> Result<(), RuntimeError> {
         self.dispatch_ui_event(&evt.plugin_id, evt.handler_id, evt.event.clone())
     }

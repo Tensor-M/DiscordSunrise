@@ -2703,4 +2703,95 @@ mod tests {
             .expect("open_modal in settings page should succeed");
         assert_eq!(bridge.modals.lock().last().unwrap().modal_id, "m3");
     }
+
+    #[test]
+    fn batched_wasm_menu_filters_lock_once_and_respect_deadline() {
+        let wit =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../wit/sunrise-plugin.wit");
+        let mut resolve = wit_parser::Resolve::default();
+        let package = resolve.push_file(wit).expect("wit");
+        let world = resolve
+            .select_world(&[package], Some("sunrise-plugin"))
+            .expect("world");
+        let mut module =
+            wat::parse_str(include_str!("../tests/command_plugin.wat")).expect("wat");
+        wit_component::embed_component_metadata(
+            &mut module,
+            &resolve,
+            world,
+            wit_component::StringEncoding::UTF8,
+        )
+        .expect("metadata");
+        let bytes = wit_component::ComponentEncoder::default()
+            .module(&module)
+            .expect("module")
+            .validate(true)
+            .encode()
+            .expect("component");
+
+        let bridge = Arc::new(RecordingBridge::default());
+        let slots = Arc::new(SlotEvaluator::new(Arc::new(FastMetaStore::new())));
+        let (rpc, _rx) = IpcRpcClient::mock();
+        let host = WasmHost::new(
+            WasmHostConfig::default(),
+            bridge,
+            slots,
+            Arc::new(CommandRegistry::new()),
+            Arc::new(rpc),
+            None,
+        );
+        let broker = PermissionBroker::from_scopes("echo", &["commands", "ui:slots"]).expect("broker");
+        host.load_wasm_plugin_bytes(broker, &bytes).expect("load");
+
+        let mk = |id: &str| ContextMenuItemSpec {
+            item_id: id.to_owned(),
+            plugin_id: "echo".to_owned(),
+            menus: vec![sunrise_abi::MenuType::User],
+            label: "Before".to_owned(),
+            icon: None,
+            danger: false,
+            disabled: false,
+            has_filter: true,
+            handler_id: 7,
+        };
+        let items = vec![mk("first"), mk("second"), mk("third")];
+        let target = sunrise_abi::MenuTarget::new(sunrise_abi::MenuType::User);
+
+        events::wasm_menu_metrics::reset();
+        let results = host
+            .fit_menu_items(
+                "echo",
+                items.clone(),
+                target,
+                Instant::now() + Duration::from_millis(50),
+            )
+            .expect("batch");
+        assert_eq!(events::wasm_menu_metrics::lock_attempts(), 1);
+        assert_eq!(results.len(), 3);
+        let labels: Vec<_> = results
+            .into_iter()
+            .map(|res| res.expect("ok").expect("shown").label)
+            .collect();
+        assert_eq!(labels, ["first", "second", "third"]);
+
+        // Hold PluginSlot::plugin across a short deadline and verify it returns using the
+        // remaining menu deadline rather than waiting 50 ms per item.
+        let slot = Arc::clone(&host.plugins.lock()["echo"]);
+        let _held = slot.plugin.lock();
+        let started = Instant::now();
+        let timed_out = host
+            .fit_menu_items(
+                "echo",
+                items,
+                target,
+                Instant::now() + Duration::from_millis(15),
+            )
+            .expect("deadline miss returns empty");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(45),
+            "expected remaining deadline (~15ms), got {elapsed:?}"
+        );
+        assert!(timed_out.into_iter().all(|res| res.expect("ok").is_none()));
+    }
 }

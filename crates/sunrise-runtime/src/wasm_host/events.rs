@@ -94,18 +94,62 @@ impl WasmHost {
 
     pub fn fit_menu_item(
         &self,
-        mut item: ContextMenuItemSpec,
+        item: ContextMenuItemSpec,
         target: MenuTarget,
     ) -> Result<Option<ContextMenuItemSpec>, RuntimeError> {
-        let slot = find_plugin(&self.plugins, &item.plugin_id)?;
-        let look = slot.tell(|plugin| plugin.fit_menu_item(&item.item_id, target));
-        Ok(look.transpose()?.flatten().filter(|look| !look.label.trim().is_empty()).map(|look| {
-            item.label = look.label;
-            item.icon = look.icon;
-            item.danger = look.danger;
-            item.disabled = look.disabled;
-            item
-        }))
+        let plugin_id = item.plugin_id.clone();
+        self.fit_menu_items(&plugin_id, vec![item], target, Instant::now() + MAX_WAIT)?
+            .into_iter()
+            .next()
+            .unwrap_or(Ok(None))
+    }
+
+    pub fn fit_menu_items(
+        &self,
+        plugin_id: &str,
+        items: Vec<ContextMenuItemSpec>,
+        target: MenuTarget,
+        deadline: Instant,
+    ) -> Result<Vec<Result<Option<ContextMenuItemSpec>, RuntimeError>>, RuntimeError> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        let slot = find_plugin(&self.plugins, plugin_id)?;
+        let total = items.len();
+        if slot.is_waiting.load(Ordering::Acquire) || slot.has_crashed.load(Ordering::Acquire) {
+            return Ok((0..total).map(|_| Ok(None)).collect());
+        }
+        let wait = deadline.saturating_duration_since(Instant::now());
+        #[cfg(test)]
+        wasm_menu_metrics::record_lock_attempt();
+        let Some(mut guard) = slot.plugin.try_lock_for(wait) else {
+            return Ok((0..total).map(|_| Ok(None)).collect());
+        };
+        let Some(plugin) = guard.as_mut() else {
+            return Ok((0..total).map(|_| Ok(None)).collect());
+        };
+        let mut out = Vec::with_capacity(total);
+        for mut item in items {
+            match plugin.fit_menu_item(&item.item_id, target) {
+                Ok(Some(look)) if !look.label.trim().is_empty() => {
+                    item.label = look.label;
+                    item.icon = look.icon;
+                    item.danger = look.danger;
+                    item.disabled = look.disabled;
+                    out.push(Ok(Some(item)));
+                }
+                Ok(_) => out.push(Ok(None)),
+                Err(err) => {
+                    slot.has_crashed.store(true, Ordering::Release);
+                    out.push(Err(err));
+                    while out.len() < total {
+                        out.push(Ok(None));
+                    }
+                    break;
+                }
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -281,5 +325,24 @@ pub(super) fn to_wit_response(response: &RestResponse) -> wit::RestResponse {
         status: response.status,
         headers: to_wit_headers(&response.headers),
         body: response.body.clone(),
+    }
+}
+
+#[cfg(test)]
+pub(super) mod wasm_menu_metrics {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static LOCK_ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
+
+    pub(crate) fn reset() {
+        LOCK_ATTEMPTS.store(0, Ordering::SeqCst);
+    }
+
+    pub(super) fn record_lock_attempt() {
+        LOCK_ATTEMPTS.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub(crate) fn lock_attempts() -> usize {
+        LOCK_ATTEMPTS.load(Ordering::SeqCst)
     }
 }

@@ -4129,4 +4129,55 @@ mod dispatch_tests {
         assert!(context.upgrade().is_none(), "the context is still there");
         assert!(state.upgrade().is_none(), "the state is still there");
     }
+
+    #[test]
+    fn batched_menu_filters_lock_once_and_reuse_serialized_target() {
+        let host = make_host();
+        let source = r#"globalThis.__sunrise_register({
+            start(ctx) {
+                const reg = (id, fn) => ctx.gui.addContextMenuItem(
+                    JSON.stringify({ item_id: id, plugin_id: "", menus: ["user"], label: id, danger: false, handler_id: 1 }),
+                    fn,
+                );
+                reg("look", (json) => ({ label: "u-" + JSON.parse(json).userId, danger: true }));
+                reg("hide", () => false);
+                reg("boom", () => { throw new Error("bad filter"); });
+                reg("keep", (json) => JSON.parse(json).userId === "42");
+            },
+        });"#;
+        let manifest = make_manifest("batched", PluginPermission::UI_SLOTS);
+        let broker = PermissionBroker::from_manifest(&manifest);
+        host.load_plugin(manifest, broker, source, "index.js").expect("load");
+
+        let mk = |id: &str| sunrise_abi::ContextMenuItemSpec {
+            item_id: id.to_owned(),
+            plugin_id: "batched".to_owned(),
+            menus: vec![sunrise_abi::MenuType::User],
+            label: id.to_owned(),
+            icon: None,
+            danger: false,
+            disabled: false,
+            has_filter: true,
+            handler_id: 1,
+        };
+        let items = vec![mk("look"), mk("hide"), mk("boom"), mk("keep")];
+        let target = sunrise_abi::MenuTarget {
+            user_id: Some(42),
+            ..sunrise_abi::MenuTarget::new(sunrise_abi::MenuType::User)
+        };
+        let target_json = serde_json::to_string(&target).expect("serialize");
+
+        dispatch_metrics::reset();
+        let results = host.fit_menu_items("batched", items, &target_json).expect("batch");
+        assert_eq!(dispatch_metrics::snapshot(), (1, 0));
+        assert_eq!(results.len(), 4);
+
+        let look_item = results[0].as_ref().expect("look ok").as_ref().expect("look shown");
+        assert_eq!(look_item.label, "u-42");
+        assert!(look_item.danger);
+        assert!(results[1].as_ref().expect("hide ok").is_none());
+        assert!(results[2].as_ref().expect_err("boom err").to_string().contains("bad filter"));
+        let keep_item = results[3].as_ref().expect("keep ok").as_ref().expect("keep shown");
+        assert_eq!(keep_item.item_id, "keep");
+    }
 }
