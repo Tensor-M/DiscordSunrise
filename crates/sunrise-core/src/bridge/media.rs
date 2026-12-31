@@ -8,8 +8,8 @@ impl MediaControl for SunriseHostBridge {
         media::watch(app, plugin_id, watch).map_err(|err| BridgeError::Io(err.to_string()))
     }
 
-    fn unwatch_media(&self, watch: u32) {
-        media::unwatch(watch);
+    fn unwatch_media(&self, plugin_id: &str, watch: u32) {
+        media::unwatch(plugin_id, watch);
     }
 
     fn media_heard(&self, plugin_id: &str, watch: u32) {

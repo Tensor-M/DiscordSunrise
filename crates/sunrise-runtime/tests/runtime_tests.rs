@@ -742,7 +742,7 @@ impl sunrise_abi::MediaControl for TestBridge {
         Ok(())
     }
 
-    fn unwatch_media(&self, watch: u32) {
+    fn unwatch_media(&self, _plugin_id: &str, watch: u32) {
         self.media_watches.lock().retain(|known| *known != watch);
     }
 

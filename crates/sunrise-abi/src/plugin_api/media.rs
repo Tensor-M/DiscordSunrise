@@ -81,7 +81,7 @@ pub trait MediaControl: Send + Sync {
         Err(unavailable())
     }
 
-    fn unwatch_media(&self, _watch: u32) {}
+    fn unwatch_media(&self, _plugin_id: &str, _watch: u32) {}
 
     fn media_heard(&self, _plugin_id: &str, _watch: u32) {}
 

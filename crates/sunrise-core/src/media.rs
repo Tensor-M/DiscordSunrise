@@ -101,20 +101,64 @@ static HUB: Mutex<Hub> = Mutex::new(Hub {
     generation: 0,
 });
 
+struct WorkerGuard {
+    generation: u64,
+}
+
+impl Drop for WorkerGuard {
+    fn drop(&mut self) {
+        let mut hub = HUB.lock();
+        if hub.generation == self.generation {
+            hub.worker = None;
+        }
+    }
+}
+
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
+    if let Some(msg) = payload.downcast_ref::<&str>() {
+        msg
+    } else if let Some(msg) = payload.downcast_ref::<String>() {
+        msg.as_str()
+    } else {
+        "non-string panic payload"
+    }
+}
+
+fn run_worker(generation: u64, body: impl FnOnce() + std::panic::UnwindSafe) {
+    let _guard = WorkerGuard { generation };
+    if let Err(payload) = std::panic::catch_unwind(body) {
+        tracing::error!(
+            generation,
+            panic = panic_message(payload.as_ref()),
+            "sunrise-media worker panicked"
+        );
+    }
+}
+
+fn spawn_worker(hub: &mut Hub) -> std::io::Result<()> {
+    let (wake, wakes) = channel();
+    let generation = hub.generation + 1;
+    let worker = Worker::new(generation, wake.clone());
+    std::thread::Builder::new()
+        .name("sunrise-media".to_owned())
+        .spawn(move || {
+            run_worker(
+                generation,
+                std::panic::AssertUnwindSafe(move || {
+                    let _com = Com::enter();
+                    worker.run(&wakes);
+                }),
+            );
+        })?;
+    hub.generation = generation;
+    hub.worker = Some(wake);
+    Ok(())
+}
+
 pub(crate) fn watch(app: MediaApp, plugin_id: &str, id: u32) -> std::io::Result<()> {
     let mut hub = HUB.lock();
     if hub.worker.is_none() {
-        let (wake, wakes) = channel();
-        let generation = hub.generation + 1;
-        let worker = Worker::new(generation, wake.clone());
-        std::thread::Builder::new()
-            .name("sunrise-media".to_owned())
-            .spawn(move || {
-                let _com = Com::enter();
-                worker.run(&wakes);
-            })?;
-        hub.generation = generation;
-        hub.worker = Some(wake);
+        spawn_worker(&mut hub)?;
     }
     hub.watches.push(Watch {
         app,
@@ -122,15 +166,19 @@ pub(crate) fn watch(app: MediaApp, plugin_id: &str, id: u32) -> std::io::Result<
         id,
         news: News::default(),
     });
-    send(&hub, Wake::Players);
+    send(&mut hub, Wake::Players);
     Ok(())
 }
 
-pub(crate) fn unwatch(id: u32) {
-    let mut hub = HUB.lock();
-    hub.watches.retain(|watch| watch.id != id);
+pub(crate) fn unwatch(plugin_id: &str, id: u32) {
+    unwatch_in(&mut HUB.lock(), plugin_id, id);
+}
+
+fn unwatch_in(hub: &mut Hub, plugin_id: &str, id: u32) {
+    hub.watches
+        .retain(|watch| !(watch.id == id && watch.plugin_id == plugin_id));
     if hub.watches.is_empty() {
-        send(&hub, Wake::Look);
+        send(hub, Wake::Look);
         hub.worker = None;
         hub.states.clear();
         hub.generation += 1;
@@ -155,12 +203,45 @@ pub(crate) fn state(app: MediaApp) -> Option<MediaState> {
 }
 
 pub(crate) fn control(app: MediaApp, command: MediaCommand) {
-    send(&HUB.lock(), Wake::Command(app, command));
+    send(&mut HUB.lock(), Wake::Command(app, command));
 }
 
-fn send(hub: &Hub, wake: Wake) {
-    if let Some(worker) = &hub.worker {
-        let _ = worker.send(wake);
+fn send(hub: &mut Hub, wake: Wake) {
+    send_with(hub, wake, spawn_worker);
+}
+
+fn send_with(hub: &mut Hub, wake: Wake, spawn: impl FnOnce(&mut Hub) -> std::io::Result<()>) {
+    let wake = match &hub.worker {
+        Some(worker) => match worker.send(wake) {
+            Ok(()) => return,
+            Err(std::sync::mpsc::SendError(wake)) => {
+                tracing::warn!(
+                    generation = hub.generation,
+                    "sunrise-media worker channel closed; resetting worker"
+                );
+                hub.worker = None;
+                hub.generation += 1;
+                wake
+            }
+        },
+        None => {
+            if hub.watches.is_empty() {
+                return;
+            }
+            wake
+        }
+    };
+    if !hub.watches.is_empty() {
+        match spawn(hub) {
+            Ok(()) => {
+                if let Some(worker) = &hub.worker {
+                    let _ = worker.send(wake);
+                }
+            }
+            Err(err) => {
+                tracing::error!(error = %err, "failed to respawn sunrise-media worker");
+            }
+        }
     }
 }
 
@@ -452,5 +533,123 @@ mod tests {
             assert_eq!(watch.news, News::default());
             hub.watches.retain(|w| w.id != watch_id);
         }
+    }
+
+    static TEST_HUB_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn unwatch_only_removes_watch_for_the_owning_plugin() {
+        let watch_id = 0x7FFF_0002;
+        let (dead_tx, dead_rx) = channel();
+        drop(dead_rx);
+        let mut hub = Hub {
+            watches: vec![Watch {
+                app: MediaApp::Spotify,
+                plugin_id: "owner-plugin".to_owned(),
+                id: watch_id,
+                news: News::fresh(),
+            }],
+            states: Vec::new(),
+            worker: Some(dead_tx),
+            generation: 5,
+        };
+
+        unwatch_in(&mut hub, "other-plugin", watch_id);
+        assert_eq!(hub.watches.len(), 1);
+        assert!(hub.worker.is_some());
+        assert_eq!(hub.generation, 5);
+
+        unwatch_in(&mut hub, "owner-plugin", watch_id);
+        assert!(hub.watches.is_empty());
+        assert!(hub.worker.is_none());
+        assert!(hub.generation > 5);
+    }
+
+    #[test]
+    fn worker_guard_clears_matching_generation_and_preserves_newer_generation() {
+        let _serial = TEST_HUB_LOCK.lock();
+
+        let (tx1, _rx1) = channel();
+        let gen1 = {
+            let mut hub = HUB.lock();
+            hub.generation += 1;
+            let generation = hub.generation;
+            hub.worker = Some(tx1);
+            generation
+        };
+
+        run_worker(gen1, || panic!("simulated media worker panic"));
+        assert!(HUB.lock().worker.is_none());
+
+        let (tx2, _rx2) = channel();
+        let (stale_gen, newer_gen) = {
+            let mut hub = HUB.lock();
+            hub.generation += 1;
+            let stale = hub.generation;
+            hub.generation += 1;
+            let newer = hub.generation;
+            hub.worker = Some(tx2);
+            (stale, newer)
+        };
+
+        run_worker(stale_gen, || {});
+        {
+            let mut hub = HUB.lock();
+            assert_eq!(hub.generation, newer_gen);
+            assert!(hub.worker.is_some());
+            hub.worker = None;
+            hub.generation += 1;
+        }
+    }
+
+    #[test]
+    fn send_recovers_dead_channel_only_when_watches_remain() {
+        let (dead_tx, dead_rx) = channel();
+        drop(dead_rx);
+        let mut hub = Hub {
+            watches: vec![Watch {
+                app: MediaApp::Spotify,
+                plugin_id: "owner-plugin".to_owned(),
+                id: 0x7FFF_0003,
+                news: News::default(),
+            }],
+            states: Vec::new(),
+            worker: Some(dead_tx),
+            generation: 10,
+        };
+
+        let mut spawned = 0;
+        let mut new_rx = None;
+        send_with(&mut hub, Wake::Players, |hub| {
+            spawned += 1;
+            let (tx, rx) = channel();
+            hub.generation += 1;
+            hub.worker = Some(tx);
+            new_rx = Some(rx);
+            Ok(())
+        });
+
+        assert_eq!(spawned, 1);
+        assert!(hub.worker.is_some());
+        assert!(hub.generation > 10);
+        assert!(matches!(new_rx.unwrap().try_recv(), Ok(Wake::Players)));
+
+        let (dead_tx2, dead_rx2) = channel();
+        drop(dead_rx2);
+        let mut empty_hub = Hub {
+            watches: Vec::new(),
+            states: Vec::new(),
+            worker: Some(dead_tx2),
+            generation: 20,
+        };
+        let mut empty_spawned = 0;
+        send_with(&mut empty_hub, Wake::Look, |_hub| {
+            empty_spawned += 1;
+            Ok(())
+        });
+
+        assert_eq!(empty_spawned, 0);
+        assert!(empty_hub.worker.is_none());
+        assert_eq!(empty_hub.generation, 21);
     }
 }

@@ -54,7 +54,7 @@ impl Watches {
 
     fn stop(&self, ctx: &Ctx<'_>, watch: u32) -> rquickjs::Result<()> {
         self.started.lock().retain(|(_, known)| *known != watch);
-        self.state.bridge.unwatch_media(watch);
+        self.state.bridge.unwatch_media(&self.state.plugin_id, watch);
         let handlers: Object = ctx.globals().get("__sunrise_ui_handlers")?;
         handlers.remove(watch.to_string())
     }
@@ -63,7 +63,7 @@ impl Watches {
 impl Drop for Watches {
     fn drop(&mut self) {
         for (_, watch) in self.started.lock().drain(..) {
-            self.state.bridge.unwatch_media(watch);
+            self.state.bridge.unwatch_media(&self.state.plugin_id, watch);
         }
     }
 }
