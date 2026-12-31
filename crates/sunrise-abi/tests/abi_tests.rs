@@ -652,3 +652,61 @@ fn sensitive_rest_path_detection_covers_auth_mfa_and_fail_closed_variants() {
         assert!(!is_sensitive_rest_path(path), "expected benign: {path}");
     }
 }
+
+#[test]
+fn endpoint_rule_spec_validation_enforces_required_fields_and_length_bounds() {
+    let valid_boundary = EndpointRuleSpec {
+        rule_id: "r".repeat(MAX_ENDPOINT_RULE_ID_LEN),
+        plugin_id: "plugin-a".to_owned(),
+        method: "M".repeat(MAX_ENDPOINT_METHOD_LEN),
+        path_pattern: format!("/{}", "p".repeat(MAX_ENDPOINT_PATH_PATTERN_LEN - 1)),
+        action: EndpointRuleAction::Drop,
+    };
+    assert!(validate_endpoint_rule_spec(&valid_boundary).is_ok());
+
+    let invalid_cases = [
+        EndpointRuleSpec {
+            rule_id: "   ".to_owned(),
+            ..valid_boundary.clone()
+        },
+        EndpointRuleSpec {
+            rule_id: "r".repeat(MAX_ENDPOINT_RULE_ID_LEN + 1),
+            ..valid_boundary.clone()
+        },
+        EndpointRuleSpec {
+            rule_id: "bad\nid".to_owned(),
+            ..valid_boundary.clone()
+        },
+        EndpointRuleSpec {
+            method: "".to_owned(),
+            ..valid_boundary.clone()
+        },
+        EndpointRuleSpec {
+            method: "M".repeat(MAX_ENDPOINT_METHOD_LEN + 1),
+            ..valid_boundary.clone()
+        },
+        EndpointRuleSpec {
+            method: "POST\r".to_owned(),
+            ..valid_boundary.clone()
+        },
+        EndpointRuleSpec {
+            path_pattern: "\t ".to_owned(),
+            ..valid_boundary.clone()
+        },
+        EndpointRuleSpec {
+            path_pattern: format!("/{}", "a".repeat(MAX_ENDPOINT_PATH_PATTERN_LEN)),
+            ..valid_boundary.clone()
+        },
+        EndpointRuleSpec {
+            path_pattern: "/channels/\0/typing".to_owned(),
+            ..valid_boundary.clone()
+        },
+    ];
+
+    for spec in &invalid_cases {
+        assert!(
+            validate_endpoint_rule_spec(spec).is_err(),
+            "expected validation error for {spec:?}"
+        );
+    }
+}

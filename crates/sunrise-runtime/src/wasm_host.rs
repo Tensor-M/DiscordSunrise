@@ -1,11 +1,11 @@
 mod events;
 
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use rustc_hash::FxHashMap;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -17,10 +17,12 @@ use sunrise_abi::ui::{
 use sunrise_abi::{
     BridgeError, ColorValue, CommandDef, CommandInvocation, CommandResult, Edges,
     EndpointRuleAction, EndpointRuleSpec, FlexDir, HostBridge, HttpMethod, IntrinsicSize,
-    KeybindDef, LayerOrder, NoticeLevel, NoticeRequest, PluginPermission, PluginSettingDef,
-    PluginSvgQuotaTracker, RestRequest, ScrollPolicy, SettingOptionType, SettingSelectChoice,
-    SlotCommitBatch, StyleProps, TemplateDef, UiEvent, UiNode, UiOp, WidgetType,
-    normalize_and_validate_plugin_svg_path, validate_plugin_svg_bytes,
+    KeybindDef, LayerOrder, MAX_GUI_MUTATION_NODES_PER_RULE, NoticeLevel, NoticeRequest,
+    PluginGuiMutationQuotaTracker, PluginPermission, PluginSettingDef, PluginSvgQuotaTracker,
+    RestRequest, ScrollPolicy, SettingOptionType, SettingSelectChoice, SlotCommitBatch, StyleProps,
+    TemplateDef, UiEvent, UiNode, UiOp, WidgetType, normalize_and_validate_plugin_svg_path,
+    validate_gui_selector_raw, validate_plugin_svg_bytes, MAX_ENDPOINT_RULES_PER_PLUGIN,
+    validate_endpoint_rule_spec,
 };
 use wasmtime::component::{Component, Linker};
 use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder, Trap, UpdateDeadline};
@@ -31,7 +33,6 @@ use crate::ipc_rpc::{ActivityPayload, IpcRpcClient};
 use crate::js_host::ExternalFetchHandler;
 use crate::permissions::{PermissionBroker, enforce_caller_scope};
 use crate::slot_evaluator::SlotEvaluator;
-use crate::template_eval::parse_expr_value_json;
 use crate::wasm_info::WasmPluginInfo;
 
 wasmtime::component::bindgen!({
@@ -85,6 +86,8 @@ pub struct WasmPluginState {
     pub external_fetch: Option<Arc<dyn ExternalFetchHandler>>,
     pub registered_styles: Arc<Mutex<Vec<String>>>,
     pub svg_quotas: Arc<Mutex<PluginSvgQuotaTracker>>,
+    pub gui_mutation_quotas: Arc<Mutex<PluginGuiMutationQuotaTracker>>,
+    pub active_endpoint_rules: BTreeSet<String>,
     pub limits: StoreLimits,
     is_waiting: Arc<AtomicBool>,
     modal_gesture_armed: bool,
@@ -296,12 +299,13 @@ impl sunrise::plugin::host::Host for WasmPluginState {
     ) -> Result<(), String> {
         let eff_scope = enforce_caller_scope(&self.plugin_id, Some(&scope))
             .map_err(|e| e.to_string())?;
+        self.slots
+            .meta_store()
+            .set_meta_json(eff_scope, target_id, &key, &value_json)
+            .map_err(|e| e.to_string())?;
         self.bridge
             .set_meta(eff_scope, target_id, &key, &value_json)
             .map_err(|e| e.to_string())?;
-        self.slots
-            .meta_store()
-            .set_meta_value(eff_scope, target_id, &key, parse_expr_value_json(&value_json));
         Ok(())
     }
 
@@ -517,6 +521,7 @@ impl sunrise::plugin::host::Host for WasmPluginState {
             has_filter: item.has_filter,
             handler_id: item.handler_id,
         };
+        spec.validate()?;
         self.bridge
             .add_context_menu_item(spec)
             .map_err(|e| e.to_string())
@@ -660,8 +665,16 @@ impl sunrise::plugin::host::Host for WasmPluginState {
         self.broker
             .require(PluginPermission::UI_SLOTS, "upsert-gui-mutation")
             .map_err(|e| e.to_string())?;
+        validate_gui_selector_raw(&rule.selector).map_err(|e| e.to_string())?;
         let selector = GuiSelector::parse(&rule.selector)
             .ok_or_else(|| format!("invalid gui selector: {}", rule.selector))?;
+        if rule.nodes.len() > MAX_GUI_MUTATION_NODES_PER_RULE {
+            return Err(BridgeError::InvalidArgument(format!(
+                "gui mutation rule exceeds maximum node count of {MAX_GUI_MUTATION_NODES_PER_RULE} (got {})",
+                rule.nodes.len()
+            ))
+            .to_string());
+        }
         let nodes: Vec<UiNode> = rule
             .nodes
             .into_iter()
@@ -681,15 +694,24 @@ impl sunrise::plugin::host::Host for WasmPluginState {
             },
             other => return Err(format!("unknown gui mutation mode: {other}")),
         };
+        let rule_id = rule.rule_id;
         let converted = GuiMutationRule {
-            rule_id: rule.rule_id,
+            rule_id: rule_id.clone(),
             plugin_id: self.plugin_id.clone(),
             selector,
             action,
         };
+        self.gui_mutation_quotas
+            .lock()
+            .check_can_upsert(&converted)
+            .map_err(|e| e.to_string())?;
         self.bridge
             .upsert_gui_mutation(converted)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        self.gui_mutation_quotas
+            .lock()
+            .record_upserted(&self.plugin_id, rule_id);
+        Ok(())
     }
 
     fn remove_gui_mutation(&mut self, rule_id: String) -> Result<(), String> {
@@ -698,7 +720,11 @@ impl sunrise::plugin::host::Host for WasmPluginState {
             .map_err(|e| e.to_string())?;
         self.bridge
             .remove_gui_mutation(&self.plugin_id, &rule_id)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        self.gui_mutation_quotas
+            .lock()
+            .record_removed(&self.plugin_id, &rule_id);
+        Ok(())
     }
 
     fn upsert_endpoint_rule(
@@ -718,9 +744,21 @@ impl sunrise::plugin::host::Host for WasmPluginState {
                 sunrise::plugin::types::EndpointRuleAction::PassRequest => EndpointRuleAction::Pass,
             },
         };
+        validate_endpoint_rule_spec(&converted)?;
+        if !self.active_endpoint_rules.contains(&converted.rule_id)
+            && self.active_endpoint_rules.len() >= MAX_ENDPOINT_RULES_PER_PLUGIN
+        {
+            return Err(format!(
+                "plugin {} exceeded endpoint rule quota of {MAX_ENDPOINT_RULES_PER_PLUGIN}",
+                self.plugin_id
+            ));
+        }
+        let rule_id = converted.rule_id.clone();
         self.bridge
             .upsert_endpoint_rule(converted)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        self.active_endpoint_rules.insert(rule_id);
+        Ok(())
     }
 
     fn remove_endpoint_rule(&mut self, rule_id: String) -> Result<(), String> {
@@ -729,7 +767,9 @@ impl sunrise::plugin::host::Host for WasmPluginState {
             .map_err(|e| e.to_string())?;
         self.bridge
             .remove_endpoint_rule(&self.plugin_id, &rule_id)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        self.active_endpoint_rules.remove(&rule_id);
+        Ok(())
     }
 
     fn upsert_stylesheet(
@@ -983,17 +1023,76 @@ impl sunrise::plugin::host::Host for WasmPluginState {
     }
 }
 
+struct EpochTickerState {
+    active_calls: usize,
+    stopped: bool,
+}
+
+struct EpochTickerControl {
+    state: Mutex<EpochTickerState>,
+    condvar: Condvar,
+    epoch_ticks: AtomicU64,
+}
+
+struct ActiveEpochGuard {
+    ticker: Arc<EpochTickerControl>,
+}
+
+impl EpochTickerControl {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(EpochTickerState {
+                active_calls: 0,
+                stopped: false,
+            }),
+            condvar: Condvar::new(),
+            epoch_ticks: AtomicU64::new(0),
+        }
+    }
+
+    fn enter(self: &Arc<Self>) -> ActiveEpochGuard {
+        let mut state = self.state.lock();
+        state.active_calls += 1;
+        if state.active_calls == 1 {
+            self.condvar.notify_one();
+        }
+        drop(state);
+        ActiveEpochGuard {
+            ticker: Arc::clone(self),
+        }
+    }
+
+    fn stop(&self) {
+        let mut state = self.state.lock();
+        state.stopped = true;
+        self.condvar.notify_all();
+    }
+
+    fn epoch_ticks(&self) -> u64 {
+        self.epoch_ticks.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for ActiveEpochGuard {
+    fn drop(&mut self) {
+        let mut state = self.ticker.state.lock();
+        state.active_calls = state.active_calls.saturating_sub(1);
+    }
+}
+
 enum LoadedWasmPlugin {
     Component {
         store: Store<WasmPluginState>,
         bindings: SunrisePlugin,
         registered_styles: Arc<Mutex<Vec<String>>>,
         epoch_deadline_ticks: u64,
+        ticker: Arc<EpochTickerControl>,
     },
     Core {
         store: Store<StoreLimits>,
         instance: wasmtime::Instance,
         epoch_deadline_ticks: u64,
+        ticker: Arc<EpochTickerControl>,
     },
 }
 
@@ -1019,7 +1118,9 @@ impl LoadedWasmPlugin {
                 bindings,
                 registered_styles: _,
                 epoch_deadline_ticks,
+                ticker,
             } => {
+                let _epoch_guard = ticker.enter();
                 start_time_limit(store, *epoch_deadline_ticks);
                 let invocation = sunrise::plugin::types::CommandInvocation {
                     command_name: invocation.command_name.clone(),
@@ -1043,7 +1144,9 @@ impl LoadedWasmPlugin {
                 store,
                 instance,
                 epoch_deadline_ticks,
+                ticker,
             } => {
+                let _epoch_guard = ticker.enter();
                 store.set_epoch_deadline(*epoch_deadline_ticks);
                 let func = instance
                     .get_typed_func::<(i32, i32, i32, i32, i64, i64), i64>(
@@ -1122,13 +1225,13 @@ pub fn detect_wasm_format(wasm_bytes: &[u8]) -> Result<WasmArtifactFormat, Runti
 struct EngineBundle {
     engine: Engine,
     linker: Linker<WasmPluginState>,
-    stop_ticker: Arc<AtomicBool>,
+    ticker: Arc<EpochTickerControl>,
     ticker_handle: Option<JoinHandle<()>>,
 }
 
 impl Drop for EngineBundle {
     fn drop(&mut self) {
-        self.stop_ticker.store(true, Ordering::Release);
+        self.ticker.stop();
         if let Some(handle) = self.ticker_handle.take() {
             let _ = handle.join();
         }
@@ -1146,6 +1249,7 @@ pub struct WasmHost {
     init_lock: Mutex<()>,
     plugins: Arc<LoadedPlugins>,
     svg_quotas: Arc<Mutex<PluginSvgQuotaTracker>>,
+    gui_mutation_quotas: Arc<Mutex<PluginGuiMutationQuotaTracker>>,
     cache_hits: std::sync::atomic::AtomicU64,
     cache_misses: std::sync::atomic::AtomicU64,
 }
@@ -1170,6 +1274,7 @@ impl WasmHost {
             init_lock: Mutex::new(()),
             plugins: Arc::new(Mutex::new(FxHashMap::default())),
             svg_quotas: Arc::new(Mutex::new(PluginSvgQuotaTracker::new())),
+            gui_mutation_quotas: Arc::new(Mutex::new(PluginGuiMutationQuotaTracker::new())),
             cache_hits: std::sync::atomic::AtomicU64::new(0),
             cache_misses: std::sync::atomic::AtomicU64::new(0),
         }
@@ -1185,6 +1290,10 @@ impl WasmHost {
 
     pub fn cache_misses(&self) -> u64 {
         self.cache_misses.load(Ordering::Relaxed)
+    }
+
+    pub fn epoch_tick_count(&self) -> u64 {
+        self.engine.get().map_or(0, |bundle| bundle.ticker.epoch_ticks())
     }
 
     pub fn loaded_plugin_ids(&self) -> Vec<String> {
@@ -1212,16 +1321,38 @@ impl WasmHost {
         )
         .map_err(|e| RuntimeError::Wasm(e.to_string()))?;
 
-        let stop_ticker = Arc::new(AtomicBool::new(false));
-        let stop_clone = stop_ticker.clone();
+        let ticker = Arc::new(EpochTickerControl::new());
+        let ticker_clone = ticker.clone();
         let engine_clone = engine.clone();
-        let tick_ms = self.config.epoch_tick_ms.max(1);
+        let tick_duration = Duration::from_millis(self.config.epoch_tick_ms.max(1));
         let ticker_handle = std::thread::Builder::new()
             .name("sunrise-wasm-epoch".to_owned())
             .spawn(move || {
-                while !stop_clone.load(Ordering::Acquire) {
-                    std::thread::sleep(Duration::from_millis(tick_ms));
+                let mut state = ticker_clone.state.lock();
+                loop {
+                    while !state.stopped && state.active_calls == 0 {
+                        ticker_clone.condvar.wait(&mut state);
+                    }
+                    if state.stopped {
+                        break;
+                    }
+                    let next_tick = Instant::now() + tick_duration;
+                    while !state.stopped && state.active_calls > 0 {
+                        let wait_result = ticker_clone.condvar.wait_until(&mut state, next_tick);
+                        if wait_result.timed_out() || Instant::now() >= next_tick {
+                            break;
+                        }
+                    }
+                    if state.stopped {
+                        break;
+                    }
+                    if state.active_calls == 0 {
+                        continue;
+                    }
+                    ticker_clone.epoch_ticks.fetch_add(1, Ordering::Relaxed);
+                    drop(state);
                     engine_clone.increment_epoch();
+                    state = ticker_clone.state.lock();
                 }
             })
             .map_err(|e| RuntimeError::Wasm(e.to_string()))?;
@@ -1229,7 +1360,7 @@ impl WasmHost {
         let _ = self.engine.set(EngineBundle {
             engine,
             linker,
-            stop_ticker,
+            ticker,
             ticker_handle: Some(ticker_handle),
         });
         self.engine
@@ -1333,6 +1464,7 @@ impl WasmHost {
         let module = self.load_or_compile_core_module(&bundle.engine, wasm_bytes)?;
         let mut store = Store::new(&bundle.engine, self.make_limits());
         store.limiter(|lim| lim);
+        let _epoch_guard = bundle.ticker.enter();
         store.set_epoch_deadline(self.config.epoch_deadline_ticks);
         let instance = wasmtime::Instance::new(&mut store, &module, &[])
             .map_err(|e| RuntimeError::Wasm(e.to_string()))?;
@@ -1352,10 +1484,12 @@ impl WasmHost {
             });
         }
         let commands = read_core_commands(&mut store, &instance)?;
+        drop(_epoch_guard);
         let plugin = LoadedWasmPlugin::Core {
             store,
             instance,
             epoch_deadline_ticks: self.config.epoch_deadline_ticks,
+            ticker: bundle.ticker.clone(),
         };
         self.add_plugin(info, plugin, Arc::default(), events::Hears::new(&broker, &info.events));
         if commands.is_empty() {
@@ -1399,6 +1533,8 @@ impl WasmHost {
             external_fetch: self.external_fetch.clone(),
             registered_styles: registered_styles.clone(),
             svg_quotas: self.svg_quotas.clone(),
+            gui_mutation_quotas: self.gui_mutation_quotas.clone(),
+            active_endpoint_rules: BTreeSet::new(),
             limits,
             is_waiting: is_waiting.clone(),
             modal_gesture_armed: false,
@@ -1418,6 +1554,7 @@ impl WasmHost {
             let ticks = left.as_millis() as u64 / tick_ms + 1;
             Ok(UpdateDeadline::Continue(ticks))
         });
+        let _epoch_guard = bundle.ticker.enter();
         start_time_limit(&mut store, self.config.epoch_deadline_ticks);
         let bindings = SunrisePlugin::instantiate(&mut store, &component, &bundle.linker)
             .map_err(|e| RuntimeError::Wasm(e.to_string()))?;
@@ -1434,6 +1571,7 @@ impl WasmHost {
                     message: msg,
                 })
             });
+        drop(_epoch_guard);
         if let Err(err) = started {
             let styles = std::mem::take(&mut *registered_styles.lock());
             self.remove_registrations(&plugin_id, styles);
@@ -1444,6 +1582,7 @@ impl WasmHost {
             bindings,
             registered_styles,
             epoch_deadline_ticks: self.config.epoch_deadline_ticks,
+            ticker: bundle.ticker.clone(),
         };
         self.add_plugin(info, plugin, is_waiting, hears);
         Ok(())
@@ -1477,7 +1616,9 @@ impl WasmHost {
                 bindings,
                 registered_styles,
                 epoch_deadline_ticks,
+                ticker,
             } => {
+                let _epoch_guard = ticker.enter();
                 start_time_limit(&mut store, epoch_deadline_ticks);
                 let _ = bindings.sunrise_plugin_lifecycle().call_on_stop(&mut store);
                 styles_to_remove = std::mem::take(&mut *registered_styles.lock());
@@ -1486,7 +1627,9 @@ impl WasmHost {
                 mut store,
                 instance,
                 epoch_deadline_ticks,
+                ticker,
             } => {
+                let _epoch_guard = ticker.enter();
                 store.set_epoch_deadline(epoch_deadline_ticks);
                 if let Ok(stop_fn) = instance.get_typed_func::<(), ()>(&mut store, "sunrise_on_stop") {
                     let _ = stop_fn.call(&mut store, ());
@@ -1499,7 +1642,10 @@ impl WasmHost {
 
     fn remove_registrations(&self, plugin_id: &str, styles: Vec<String>) {
         self.slots.unmount_plugin(plugin_id);
+        self.slots.meta_store().clear_plugin_meta(plugin_id);
         let _ = self.bridge.unmount_plugin_slots(plugin_id);
+        self.gui_mutation_quotas.lock().clear_active(plugin_id);
+        let _ = self.bridge.clear_meta_scope(plugin_id);
         let _ = self.bridge.clear_plugin_gui_mutations(plugin_id);
         self.svg_quotas.lock().clear_active_paths(plugin_id);
         let _ = self.bridge.unregister_plugin_svg_assets(plugin_id);
@@ -1534,7 +1680,9 @@ impl WasmHost {
                 bindings,
                 registered_styles: _,
                 epoch_deadline_ticks,
+                ticker,
             } => {
+                let _epoch_guard = ticker.enter();
                 start_time_limit(store, *epoch_deadline_ticks);
                 bindings
                     .sunrise_plugin_lifecycle()
@@ -1549,7 +1697,9 @@ impl WasmHost {
                 store,
                 instance,
                 epoch_deadline_ticks,
+                ticker,
             } => {
+                let _epoch_guard = ticker.enter();
                 store.set_epoch_deadline(*epoch_deadline_ticks);
                 let (k_ptr, k_len) = write_guest_bytes(store, instance, key.as_bytes())?;
                 let (v_ptr, v_len) = write_guest_bytes(store, instance, value_json.as_bytes())?;
@@ -1593,7 +1743,9 @@ impl WasmHost {
                 bindings,
                 registered_styles: _,
                 epoch_deadline_ticks,
+                ticker,
             } => {
+                let _epoch_guard = ticker.enter();
                 start_time_limit(store, *epoch_deadline_ticks);
                 store.data_mut().modal_gesture_armed =
                     matches!(event, UiEvent::Click | UiEvent::Toggle(_) | UiEvent::MenuClick(_));
@@ -1626,7 +1778,9 @@ impl WasmHost {
                 store,
                 instance,
                 epoch_deadline_ticks,
+                ticker,
             } => {
+                let _epoch_guard = ticker.enter();
                 store.set_epoch_deadline(*epoch_deadline_ticks);
                 let event_json = serde_json::to_vec(event)?;
                 let (ptr, len) = write_guest_bytes(store, instance, &event_json)?;
@@ -1660,6 +1814,7 @@ impl WasmHost {
         let limits = self.make_limits();
         let mut store = Store::new(&bundle.engine, limits);
         store.limiter(|lim| lim);
+        let _epoch_guard = bundle.ticker.enter();
         store.set_epoch_deadline(self.config.epoch_deadline_ticks);
         let instance = wasmtime::Instance::new(&mut store, &module, &[])
             .map_err(|e| RuntimeError::Wasm(e.to_string()))?;
@@ -1682,6 +1837,7 @@ impl WasmHost {
         let limits = self.make_limits();
         let mut store = Store::new(&bundle.engine, limits);
         store.limiter(|lim| lim);
+        let _epoch_guard = bundle.ticker.enter();
         store.set_epoch_deadline(self.config.epoch_deadline_ticks);
         let instance = wasmtime::Instance::new(&mut store, &module, &[])
             .map_err(|e| RuntimeError::Wasm(e.to_string()))?;
@@ -2114,6 +2270,10 @@ mod tests {
                 .map(|((_, _, k), v)| (k.clone(), v.clone()))
                 .collect()
         }
+        fn clear_meta_scope(&self, scope: &str) -> Result<(), BridgeError> {
+            self.meta.lock().retain(|(s, _, _), _| s != scope);
+            Ok(())
+        }
     }
 
     impl SlotCommitSink for RecordingBridge {
@@ -2232,6 +2392,8 @@ mod tests {
             modal_gesture_armed: false,
             registered_styles: Arc::new(Mutex::new(Vec::new())),
             svg_quotas: Arc::new(Mutex::new(PluginSvgQuotaTracker::new())),
+            gui_mutation_quotas: Arc::new(Mutex::new(PluginGuiMutationQuotaTracker::new())),
+            active_endpoint_rules: BTreeSet::new(),
         }
     }
 
@@ -2302,7 +2464,8 @@ mod tests {
             .unwrap();
         slots
             .meta_store()
-            .set_meta_json("plugin-b", 12345, "canary", r#""victim-12345""#);
+            .set_meta_json("plugin-b", 12345, "canary", r#""victim-12345""#)
+            .unwrap();
 
         let mut state = make_wasm_state("plugin-a", &[], bridge.clone(), slots.clone());
 
@@ -2520,6 +2683,104 @@ mod tests {
     }
 
     #[test]
+    fn wasm_upsert_gui_mutation_enforces_quotas_and_limits() {
+        use sunrise::plugin::host::Host as _;
+
+        let bridge = Arc::new(RecordingBridge::default());
+        let slots = Arc::new(SlotEvaluator::new(Arc::new(crate::FastMetaStore::new())));
+        let mut state = make_wasm_state("evil-wasm", &["ui:slots"], bridge.clone(), slots);
+
+        // Oversized selector rejected before reaching bridge.
+        let err = state
+            .upsert_gui_mutation(sunrise::plugin::types::GuiMutationRule {
+                rule_id: "r-big-sel".into(),
+                selector: format!("#{}", "a".repeat(8192)),
+                mode: "hide".into(),
+                root: None,
+                nodes: Vec::new(),
+                style: None,
+            })
+            .expect_err("oversized selector should be rejected");
+        assert!(err.contains("invalid argument"), "unexpected error: {err}");
+        assert!(bridge.gui_rules.lock().is_empty());
+
+        // Oversized UiNode vector rejected before reaching bridge.
+        let too_many_nodes = (0..=sunrise_abi::MAX_GUI_MUTATION_NODES_PER_RULE)
+            .map(|i| wit_setting_node((i + 1) as u32, "evil-wasm", "k"))
+            .collect();
+        let err = state
+            .upsert_gui_mutation(sunrise::plugin::types::GuiMutationRule {
+                rule_id: "r-big-tree".into(),
+                selector: "#chatbar".into(),
+                mode: "append".into(),
+                root: Some(1),
+                nodes: too_many_nodes,
+                style: None,
+            })
+            .expect_err("oversized node count should be rejected");
+        assert!(err.contains("invalid argument"), "unexpected error: {err}");
+        assert!(bridge.gui_rules.lock().is_empty());
+
+        // Fill per-plugin active rule quota.
+        for i in 0..sunrise_abi::MAX_GUI_MUTATION_RULES_PER_PLUGIN {
+            state
+                .upsert_gui_mutation(sunrise::plugin::types::GuiMutationRule {
+                    rule_id: format!("r-{i}"),
+                    selector: format!("#el-{i}"),
+                    mode: "hide".into(),
+                    root: None,
+                    nodes: Vec::new(),
+                    style: None,
+                })
+                .expect("within quota");
+        }
+        assert_eq!(
+            bridge.gui_rules.lock().len(),
+            sunrise_abi::MAX_GUI_MUTATION_RULES_PER_PLUGIN
+        );
+
+        // Updating an existing rule_id must succeed without consuming a new slot.
+        state
+            .upsert_gui_mutation(sunrise::plugin::types::GuiMutationRule {
+                rule_id: "r-0".into(),
+                selector: "#el-updated".into(),
+                mode: "hide".into(),
+                root: None,
+                nodes: Vec::new(),
+                style: None,
+            })
+            .expect("in-place update should succeed");
+
+        // Adding one more distinct rule_id must fail with quota exceeded.
+        let err = state
+            .upsert_gui_mutation(sunrise::plugin::types::GuiMutationRule {
+                rule_id: "r-overflow".into(),
+                selector: "#el-overflow".into(),
+                mode: "hide".into(),
+                root: None,
+                nodes: Vec::new(),
+                style: None,
+            })
+            .expect_err("overflow rule should be rejected");
+        assert!(err.contains("quota exceeded"), "unexpected error: {err}");
+
+        // Removing a rule frees a quota slot.
+        state
+            .remove_gui_mutation("r-0".into())
+            .expect("remove_gui_mutation");
+        state
+            .upsert_gui_mutation(sunrise::plugin::types::GuiMutationRule {
+                rule_id: "r-overflow".into(),
+                selector: "#el-overflow".into(),
+                mode: "hide".into(),
+                root: None,
+                nodes: Vec::new(),
+                style: None,
+            })
+            .expect("slot should be available after remove");
+    }
+
+    #[test]
     fn wasm_mount_template_requires_store_read_for_store_fields() {
         let bridge = Arc::new(RecordingBridge::default());
         let slots = Arc::new(SlotEvaluator::new(Arc::new(FastMetaStore::new())));
@@ -2702,5 +2963,162 @@ mod tests {
             .open_modal(make_spec("m3", "In Settings"))
             .expect("open_modal in settings page should succeed");
         assert_eq!(bridge.modals.lock().last().unwrap().modal_id, "m3");
+    }
+
+    #[test]
+    fn wasm_upsert_endpoint_rule_enforces_validation_and_quota() {
+        use sunrise_abi::MAX_ENDPOINT_PATH_PATTERN_LEN;
+
+        let bridge = Arc::new(RecordingBridge::default());
+        let slots = Arc::new(SlotEvaluator::new(Arc::new(FastMetaStore::new())));
+        let mut state = make_wasm_state("wasm-net", &["rest:intercept"], bridge, slots);
+
+        let make_rule = |id: &str, path: &str, action: sunrise::plugin::types::EndpointRuleAction| {
+            sunrise::plugin::types::EndpointRuleSpec {
+                rule_id: id.to_owned(),
+                method: "POST".to_owned(),
+                path_pattern: path.to_owned(),
+                action,
+            }
+        };
+
+        // Oversized path_pattern is rejected before reaching the bridge.
+        let err = state
+            .upsert_endpoint_rule(make_rule(
+                "oversized",
+                &format!("/{}", "a".repeat(MAX_ENDPOINT_PATH_PATTERN_LEN)),
+                sunrise::plugin::types::EndpointRuleAction::PassRequest,
+            ))
+            .expect_err("oversized path_pattern should fail");
+        assert!(err.contains("path_pattern"), "unexpected err: {err}");
+
+        // Register up to MAX_ENDPOINT_RULES_PER_PLUGIN distinct rules.
+        for i in 0..MAX_ENDPOINT_RULES_PER_PLUGIN {
+            state
+                .upsert_endpoint_rule(make_rule(
+                    &format!("rule-{i}"),
+                    &format!("/channels/{i}/typing"),
+                    sunrise::plugin::types::EndpointRuleAction::PassRequest,
+                ))
+                .expect("rule within quota should succeed");
+        }
+
+        // In-place update at the cap succeeds.
+        state
+            .upsert_endpoint_rule(make_rule(
+                "rule-0",
+                "/channels/0/typing",
+                sunrise::plugin::types::EndpointRuleAction::DropRequest,
+            ))
+            .expect("in-place update at cap should succeed");
+
+        // Next distinct rule_id fails with a quota error.
+        let err = state
+            .upsert_endpoint_rule(make_rule(
+                "rule-overflow",
+                "/channels/overflow/typing",
+                sunrise::plugin::types::EndpointRuleAction::PassRequest,
+            ))
+            .expect_err("exceeding quota should fail");
+        assert!(err.contains("quota"), "unexpected err: {err}");
+
+        // Removing a rule frees a slot immediately.
+        state
+            .remove_endpoint_rule("rule-1".to_owned())
+            .expect("remove_endpoint_rule should succeed");
+        state
+            .upsert_endpoint_rule(make_rule(
+                "rule-replacement",
+                "/channels/replacement/typing",
+                sunrise::plugin::types::EndpointRuleAction::PassRequest,
+            ))
+            .expect("freed slot should allow new rule");
+    }
+
+    #[test]
+    fn wasm_zero_permission_meta_quotas_and_unload_reclaim() {
+        let bridge = Arc::new(RecordingBridge::default());
+        let slots = Arc::new(SlotEvaluator::new(Arc::new(FastMetaStore::new())));
+        let host = WasmHost::new(
+            WasmHostConfig::default(),
+            bridge.clone(),
+            slots.clone(),
+            Arc::new(CommandRegistry::new()),
+            Arc::new(IpcRpcClient::auto()),
+            None,
+        );
+
+        // Seed victim metadata in both bridge and FastMetaStore.
+        bridge
+            .set_meta("plugin-b", 1, "victim", r#""intact""#)
+            .unwrap();
+        slots
+            .meta_store()
+            .set_meta_json("plugin-b", 1, "victim", r#""intact""#)
+            .unwrap();
+
+        let mut state = make_wasm_state("plugin-a", &[], bridge.clone(), slots.clone());
+
+        // Oversized key and oversized value are rejected without mutating bridge or FastMetaStore.
+        let long_key = "k".repeat(sunrise_abi::MAX_META_KEY_BYTES + 1);
+        let err = state
+            .set_meta(String::new(), long_key, "1".into())
+            .expect_err("oversized key must fail");
+        assert!(err.contains("quota exceeded"), "unexpected error: {err}");
+
+        let long_val = format!("\"{}\"", "a".repeat(sunrise_abi::MAX_META_VALUE_BYTES));
+        let err = state
+            .set_target_meta(String::new(), 1, "k".into(), long_val)
+            .expect_err("oversized value must fail");
+        assert!(err.contains("quota exceeded"), "unexpected error: {err}");
+        assert_eq!(
+            bridge.meta.lock().keys().filter(|(s, _, _)| s == "plugin-a").count(),
+            0
+        );
+
+        // Unbounded 4 KiB writes hit byte quota cleanly.
+        let blob = format!("\"{}\"", "a".repeat(4096));
+        let mut accepted = 0usize;
+        let mut hit_quota = false;
+        for i in 0..5000u64 {
+            match state.set_target_meta(String::new(), i + 1, "blob".into(), blob.clone()) {
+                Ok(()) => accepted += 1,
+                Err(e) if e.contains("quota exceeded") => {
+                    hit_quota = true;
+                    break;
+                }
+                Err(other) => panic!("unexpected error: {other}"),
+            }
+        }
+        assert!(hit_quota, "expected byte quota error");
+        assert!(accepted > 0);
+        assert_eq!(
+            bridge.meta.lock().keys().filter(|(s, _, _)| s == "plugin-a").count(),
+            accepted
+        );
+        assert_eq!(slots.meta_store().scope_entry_count("plugin-a"), accepted);
+
+        // Overwriting an existing key succeeds and does not double-count entries.
+        state
+            .set_target_meta(String::new(), 1, "blob".into(), r#""small""#.into())
+            .expect("overwrite existing key must succeed");
+        assert_eq!(slots.meta_store().scope_entry_count("plugin-a"), accepted);
+
+        // Unloading plugin reclaims both HostBridge and FastMetaStore entries + interned keys.
+        host.remove_registrations("plugin-a", Vec::new());
+        assert_eq!(
+            bridge.meta.lock().keys().filter(|(s, _, _)| s == "plugin-a").count(),
+            0
+        );
+        assert_eq!(slots.meta_store().scope_entry_count("plugin-a"), 0);
+        assert_eq!(slots.meta_store().scope_byte_count("plugin-a"), 0);
+        assert_eq!(slots.meta_store().scope_interned_key_count("plugin-a"), 0);
+
+        // Victim metadata remains untouched.
+        assert_eq!(
+            bridge.get_meta("plugin-b", 1, "victim").as_deref(),
+            Some(r#""intact""#)
+        );
+        assert_eq!(slots.meta_store().scope_entry_count("plugin-b"), 1);
     }
 }

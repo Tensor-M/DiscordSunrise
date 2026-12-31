@@ -17,15 +17,17 @@ use sunrise_abi::{
     CompiledStylesheet, ContextMenuItemSpec, EndpointRuleSpec, ExprValue, GatewayEvent, MenuType,
     GatewayEventRef, GatewayInterceptOutcome, GuiMutationAction, GuiMutationRule, GuiSelector,
     GuildRecord,
-    HandlerId, KeybindDef, LocatorTable, MemberRecord, MessageBox, MessageEdit, MessageRecord, MetaStore,
+    HandlerId, KeybindDef, LocatorTable, MAX_META_BYTES_PER_PLUGIN, MAX_META_ENTRIES_PER_PLUGIN,
+    MAX_META_KEY_BYTES, MAX_META_VALUE_BYTES, MemberRecord, MessageBox, MessageEdit, MessageRecord,
+    MetaStore,
     DeleteKey, ModalSpec, ReplyMove,
     NoticeRequest, PluginNotifier, PluginSettingDef, PluginSettingsSectionSpec, PresenceRecord,
     ReadStateRecord, RelationshipRecord, RestDispatcher, RestDone, RestRequest, RestResponse,
     SettingOptionType, ShadowStoreReader, ShadowStoreStats, Shortcut, SlotCommitBatch, SlotCommitSink, SlotDiagnostics,
     SlotStatus, Snowflake, StorageProvider, StylesheetRegistry, SyntheticGatewayInjector,
     SyntheticReplayRequest, TemplateDef, TitleBarButtonSpec, TypingRecord, UiNode, UiOp, UserRecord,
-    VoiceStateRecord, normalize_and_validate_plugin_svg_path, validate_plugin_svg_bytes,
-    validate_title_bar_button_spec,
+    VoiceStateRecord, normalize_and_validate_plugin_svg_path, validate_gui_mutation_rule,
+    validate_plugin_svg_bytes, validate_title_bar_button_spec,
 };
 use sunrise_data::{
     DEFAULT_PLUGIN_QUOTA_BYTES, DataError, GatewayPipeline, RateLimitTracker, RestPipeline,
@@ -205,6 +207,12 @@ impl SunriseBridgeConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct MetaScopeUsage {
+    entries: usize,
+    bytes: usize,
+}
+
 pub struct SunriseHostBridge {
     shadow_store: Arc<ShadowStore>,
     loaded: loaded::LoadedMessageQueue,
@@ -212,6 +220,7 @@ pub struct SunriseHostBridge {
     presence_watchers: presences::PresenceWatchers,
     expressions: expressions::ExpressionFiles,
     meta_json: DashMap<(String, Snowflake), BTreeMap<String, String>>,
+    meta_quotas: Mutex<BTreeMap<String, MetaScopeUsage>>,
     fast_meta: Arc<FastMetaStore>,
     runtime_meta: RwLock<Option<Arc<FastMetaStore>>>,
     plugin_settings: DashMap<String, BTreeMap<String, serde_json::Value>>,
@@ -268,6 +277,7 @@ impl SunriseHostBridge {
             presence_watchers: presences::PresenceWatchers::default(),
             expressions: expressions::ExpressionFiles::new(config.http_runtime),
             meta_json: DashMap::new(),
+            meta_quotas: Mutex::new(BTreeMap::new()),
             fast_meta,
             runtime_meta: RwLock::new(None),
             plugin_settings: DashMap::new(),
@@ -297,6 +307,29 @@ impl SunriseHostBridge {
 
     pub fn fast_meta(&self) -> &Arc<FastMetaStore> {
         &self.fast_meta
+    }
+
+    pub fn meta_scope_entry_count(&self, scope: &str) -> usize {
+        self.meta_quotas
+            .lock()
+            .get(scope)
+            .map(|u| u.entries)
+            .unwrap_or(0)
+    }
+
+    pub fn meta_scope_byte_count(&self, scope: &str) -> usize {
+        self.meta_quotas
+            .lock()
+            .get(scope)
+            .map(|u| u.bytes)
+            .unwrap_or(0)
+    }
+
+    pub fn meta_json_target_count(&self, scope: &str) -> usize {
+        self.meta_json
+            .iter()
+            .filter(|entry| entry.key().0 == scope)
+            .count()
     }
 
     pub fn gpui(&self) -> &Arc<GpuiSubsystem> {
@@ -340,7 +373,7 @@ impl SunriseHostBridge {
         for entry in self.meta_json.iter() {
             let (scope, id) = entry.key();
             for (key, value_json) in entry.value() {
-                meta.set_meta_json(scope, *id, key, value_json);
+                let _ = meta.set_meta_json(scope, *id, key, value_json);
             }
         }
         *self.runtime_meta.write() = Some(meta);
@@ -482,7 +515,7 @@ impl SunriseHostBridge {
             self.read_login_event(event.name, event.payload_json);
             return GatewayInterceptOutcome::Pass;
         }
-        if event.name.starts_with("MESSAGE_") {
+        if matches!(event.name, "MESSAGE_UPDATE" | "MESSAGE_DELETE" | "MESSAGE_DELETE_BULK") {
             self.store_loaded_messages();
         }
         if event.name == "MESSAGE_DELETE" {
@@ -789,7 +822,10 @@ impl ShadowStoreReader for SunriseHostBridge {
     }
 
     fn get_message(&self, message_id: Snowflake) -> Option<MessageRecord> {
-        self.shadow_store.get_message(message_id)
+        self.shadow_store.get_message(message_id).or_else(|| {
+            self.store_loaded_messages();
+            self.shadow_store.get_message(message_id)
+        })
     }
 
     fn get_voice_state(&self, user_id: Snowflake) -> Option<VoiceStateRecord> {
@@ -867,20 +903,108 @@ impl MetaStore for SunriseHostBridge {
         key: &str,
         value_json: &str,
     ) -> Result<(), BridgeError> {
+        if key.len() > MAX_META_KEY_BYTES {
+            return Err(BridgeError::QuotaExceeded(format!(
+                "metadata key length {} exceeds limit of {} bytes",
+                key.len(),
+                MAX_META_KEY_BYTES
+            )));
+        }
+        if value_json.len() > MAX_META_VALUE_BYTES {
+            return Err(BridgeError::QuotaExceeded(format!(
+                "metadata value length {} exceeds limit of {} bytes",
+                value_json.len(),
+                MAX_META_VALUE_BYTES
+            )));
+        }
+
+        let mut quotas = self.meta_quotas.lock();
+        let current = quotas.get(scope).copied().unwrap_or_default();
+        let map_key = (scope.to_owned(), id);
+        let existing_val = self
+            .meta_json
+            .get(&map_key)
+            .and_then(|map| map.get(key).cloned());
+        let new_entry_bytes = key.len().saturating_add(value_json.len());
+        let (next_entries, next_bytes) = match existing_val.as_deref() {
+            Some(old_val) => {
+                let old_bytes = key.len().saturating_add(old_val.len());
+                (
+                    current.entries,
+                    current
+                        .bytes
+                        .saturating_sub(old_bytes)
+                        .saturating_add(new_entry_bytes),
+                )
+            }
+            None => (
+                current.entries.saturating_add(1),
+                current.bytes.saturating_add(new_entry_bytes),
+            ),
+        };
+
+        if next_entries > MAX_META_ENTRIES_PER_PLUGIN {
+            return Err(BridgeError::QuotaExceeded(format!(
+                "plugin '{scope}' metadata entries ({next_entries}) exceed limit of {MAX_META_ENTRIES_PER_PLUGIN}"
+            )));
+        }
+        if next_bytes > MAX_META_BYTES_PER_PLUGIN {
+            return Err(BridgeError::QuotaExceeded(format!(
+                "plugin '{scope}' metadata bytes ({next_bytes}) exceed limit of {MAX_META_BYTES_PER_PLUGIN}"
+            )));
+        }
+
+        self.fast_meta.set_meta_json(scope, id, key, value_json)?;
+        if let Some(rt_meta) = self.runtime_meta.read().as_ref() {
+            if let Err(err) = rt_meta.set_meta_json(scope, id, key, value_json) {
+                match existing_val.as_deref() {
+                    Some(old_val) => {
+                        let _ = self.fast_meta.set_meta_json(scope, id, key, old_val);
+                    }
+                    None => {
+                        self.fast_meta.remove_meta(scope, id, key);
+                    }
+                }
+                return Err(err);
+            }
+        }
+
         self.meta_json
-            .entry((scope.to_owned(), id))
+            .entry(map_key)
             .or_default()
             .insert(key.to_owned(), value_json.to_owned());
-        self.fast_meta.set_meta_json(scope, id, key, value_json);
-        if let Some(rt_meta) = self.runtime_meta.read().as_ref() {
-            rt_meta.set_meta_json(scope, id, key, value_json);
-        }
+        quotas.insert(
+            scope.to_owned(),
+            MetaScopeUsage {
+                entries: next_entries,
+                bytes: next_bytes,
+            },
+        );
         Ok(())
     }
 
     fn remove_meta(&self, scope: &str, id: Snowflake, key: &str) -> Result<(), BridgeError> {
-        if let Some(mut entry) = self.meta_json.get_mut(&(scope.to_owned(), id)) {
-            entry.remove(key);
+        let mut quotas = self.meta_quotas.lock();
+        let map_key = (scope.to_owned(), id);
+        let mut removed_bytes = None;
+        let mut now_empty = false;
+        if let Some(mut entry) = self.meta_json.get_mut(&map_key) {
+            if let Some(old_val) = entry.remove(key) {
+                removed_bytes = Some(key.len().saturating_add(old_val.len()));
+            }
+            now_empty = entry.is_empty();
+        }
+        if now_empty {
+            self.meta_json.remove_if(&map_key, |_, map| map.is_empty());
+        }
+        if let Some(bytes) = removed_bytes {
+            if let Some(usage) = quotas.get_mut(scope) {
+                usage.entries = usage.entries.saturating_sub(1);
+                usage.bytes = usage.bytes.saturating_sub(bytes);
+                if usage.entries == 0 {
+                    quotas.remove(scope);
+                }
+            }
         }
         self.fast_meta.remove_meta(scope, id, key);
         if let Some(rt_meta) = self.runtime_meta.read().as_ref() {
@@ -894,6 +1018,17 @@ impl MetaStore for SunriseHostBridge {
             .get(&(scope.to_owned(), id))
             .map(|entry| entry.value().clone())
             .unwrap_or_default()
+    }
+
+    fn clear_meta_scope(&self, scope: &str) -> Result<(), BridgeError> {
+        let mut quotas = self.meta_quotas.lock();
+        self.meta_json.retain(|(s, _), _| s != scope);
+        quotas.remove(scope);
+        self.fast_meta.clear_scope(scope);
+        if let Some(rt_meta) = self.runtime_meta.read().as_ref() {
+            rt_meta.clear_scope(scope);
+        }
+        Ok(())
     }
 }
 
@@ -951,6 +1086,7 @@ impl SlotCommitSink for SunriseHostBridge {
     }
 
     fn upsert_gui_mutation(&self, rule: GuiMutationRule) -> Result<(), BridgeError> {
+        validate_gui_mutation_rule(&rule)?;
         let selector = match rule.selector {
             GuiSelector::Exact(s) => GpuiElementSelector::exact(&s),
             GuiSelector::Prefix(s) => GpuiElementSelector::Prefix(s),
@@ -1013,7 +1149,7 @@ impl SlotCommitSink for SunriseHostBridge {
             op,
             priority: 0,
             enabled: true,
-        });
+        })?;
         redraw_with_new_sizes();
         Ok(())
     }
@@ -1122,11 +1258,7 @@ impl SlotCommitSink for SunriseHostBridge {
     }
 
     fn add_context_menu_item(&self, spec: ContextMenuItemSpec) -> Result<(), BridgeError> {
-        if spec.label.trim().is_empty() || spec.menus.is_empty() {
-            return Err(BridgeError::InvalidArgument(
-                "a menu item needs a label and a menu".to_owned(),
-            ));
-        }
+        spec.validate().map_err(BridgeError::InvalidArgument)?;
         context_menu::add_context_menu_item(spec).map_err(BridgeError::InvalidArgument)
     }
 
@@ -1198,8 +1330,13 @@ impl SlotCommitSink for SunriseHostBridge {
     }
 
     fn upsert_endpoint_rule(&self, rule: EndpointRuleSpec) -> Result<(), BridgeError> {
-        upsert_endpoint_rule(rule);
-        Ok(())
+        upsert_endpoint_rule(rule).map_err(|err| {
+            if err.contains("quota") {
+                BridgeError::QuotaExceeded(err)
+            } else {
+                BridgeError::InvalidArgument(err)
+            }
+        })
     }
 
     fn remove_endpoint_rule(&self, plugin_id: &str, rule_id: &str) -> Result<(), BridgeError> {
@@ -1754,7 +1891,8 @@ mod template_context_tests {
         // reads from fast_meta and not from meta_json.
         bridge
             .fast_meta()
-            .set_meta_value("latency-plugin", 10_000, "latency_ms", ExprValue::Int(3750));
+            .set_meta_value("latency-plugin", 10_000, "latency_ms", ExprValue::Int(3750))
+            .expect("set_meta_value");
         let mut scope_updated = build_test_scope_tree(1, 10_000);
         let (updated_batches, _) = bridge.gpui().slots.build_overlay_fallback_batches(
             &mut scope_updated,
@@ -2091,6 +2229,96 @@ mod template_context_tests {
             );
             assert!(bridge.shadow_store().get_message(4005).unwrap().deleted);
         }
+    }
+
+    #[test]
+    fn meta_store_enforces_quotas_prunes_empty_maps_and_clears_scope() {
+        let bridge = test_bridge("meta-quotas");
+        let runtime_meta = Arc::new(FastMetaStore::new());
+        bridge.attach_runtime_meta(runtime_meta.clone());
+
+        // Seed victim scope.
+        bridge
+            .set_meta("victim", 1, "keep", r#""ok""#)
+            .expect("seed victim");
+
+        // 1. Oversized key & value rejected without mutating meta_json, fast_meta, or runtime_meta.
+        let long_key = "k".repeat(MAX_META_KEY_BYTES + 1);
+        assert!(matches!(
+            bridge.set_meta("attacker", 1, &long_key, "1"),
+            Err(BridgeError::QuotaExceeded(_))
+        ));
+        let long_val = format!("\"{}\"", "v".repeat(MAX_META_VALUE_BYTES));
+        assert!(matches!(
+            bridge.set_meta("attacker", 1, "k", &long_val),
+            Err(BridgeError::QuotaExceeded(_))
+        ));
+        assert_eq!(bridge.meta_scope_entry_count("attacker"), 0);
+        assert_eq!(bridge.meta_json_target_count("attacker"), 0);
+        assert_eq!(bridge.fast_meta().scope_entry_count("attacker"), 0);
+        assert_eq!(runtime_meta.scope_entry_count("attacker"), 0);
+
+        // 2. Entry quota + overwrite delta accounting + remove_meta empty BTreeMap pruning.
+        for i in 0..MAX_META_ENTRIES_PER_PLUGIN {
+            bridge
+                .set_meta("attacker", i as u64 + 1, "k", "1")
+                .expect("within entry limit");
+        }
+        assert_eq!(bridge.meta_scope_entry_count("attacker"), MAX_META_ENTRIES_PER_PLUGIN);
+        assert!(matches!(
+            bridge.set_meta("attacker", 99_999, "k", "1"),
+            Err(BridgeError::QuotaExceeded(_))
+        ));
+
+        let bytes_before = bridge.meta_scope_byte_count("attacker");
+        bridge
+            .set_meta("attacker", 1, "k", r#""updated""#)
+            .expect("overwrite must update by delta");
+        assert_eq!(bridge.meta_scope_entry_count("attacker"), MAX_META_ENTRIES_PER_PLUGIN);
+        assert_eq!(
+            bridge.meta_scope_byte_count("attacker"),
+            bytes_before - 1 + r#""updated""#.len()
+        );
+
+        // remove_meta prunes empty BTreeMap for snowflake 1 and frees quota.
+        bridge.remove_meta("attacker", 1, "k").expect("remove_meta");
+        assert_eq!(bridge.meta_scope_entry_count("attacker"), MAX_META_ENTRIES_PER_PLUGIN - 1);
+        assert_eq!(bridge.meta_json_target_count("attacker"), MAX_META_ENTRIES_PER_PLUGIN - 1);
+
+        // 3. clear_meta_scope removes attacker entries from meta_json, fast_meta, and runtime_meta.
+        bridge
+            .clear_meta_scope("attacker")
+            .expect("clear_meta_scope");
+        assert_eq!(bridge.meta_scope_entry_count("attacker"), 0);
+        assert_eq!(bridge.meta_scope_byte_count("attacker"), 0);
+        assert_eq!(bridge.meta_json_target_count("attacker"), 0);
+        assert_eq!(bridge.fast_meta().scope_entry_count("attacker"), 0);
+        assert_eq!(bridge.fast_meta().scope_interned_key_count("attacker"), 0);
+        assert_eq!(runtime_meta.scope_entry_count("attacker"), 0);
+        assert_eq!(runtime_meta.scope_interned_key_count("attacker"), 0);
+
+        // 4. Total byte quota enforced.
+        let blob = format!("\"{}\"", "a".repeat(4096));
+        let mut hit_byte_quota = false;
+        for i in 0..5000u64 {
+            match bridge.set_meta("attacker", i + 1, "blob", &blob) {
+                Ok(()) => {}
+                Err(BridgeError::QuotaExceeded(_)) => {
+                    hit_byte_quota = true;
+                    break;
+                }
+                Err(other) => panic!("unexpected error: {other}"),
+            }
+        }
+        assert!(hit_byte_quota, "expected byte quota error");
+        assert!(bridge.meta_scope_byte_count("attacker") <= MAX_META_BYTES_PER_PLUGIN);
+        bridge.clear_meta_scope("attacker").expect("clear attacker");
+
+        // Victim scope remains untouched across all operations.
+        assert_eq!(bridge.get_meta("victim", 1, "keep").as_deref(), Some(r#""ok""#));
+        assert_eq!(bridge.meta_scope_entry_count("victim"), 1);
+        assert_eq!(bridge.fast_meta().scope_entry_count("victim"), 1);
+        assert_eq!(runtime_meta.scope_entry_count("victim"), 1);
     }
 }
 

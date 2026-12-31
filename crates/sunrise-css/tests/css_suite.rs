@@ -1898,3 +1898,74 @@ fn what_does_nothing_is_said_with_its_line() {
         names.into_iter().filter(|name| is_variable_used(&ast, name)).collect();
     assert_eq!(used, ["--a", "--b"]);
 }
+
+#[test]
+fn import_legacy_theme_resolves_chained_root_tokens_into_semantic_tokens() {
+    let css = r#"
+/*
+ * @name Chained Legacy Theme
+ * @author Tester
+ */
+:root {
+    --raw-bg-0: #1e1f22;
+    --raw-bg-1: var(--raw-bg-0);
+    --raw-bg-2: var(--raw-bg-1);
+    --raw-bg-3: var(--raw-bg-2);
+    --raw-bg-4: var(--raw-bg-3);
+    --raw-bg-5: var(--raw-bg-4);
+    --raw-bg-6: var(--raw-bg-5);
+    --raw-bg-7: var(--raw-bg-6);
+    --background-primary: var(--raw-bg-7);
+    --text-normal: var(--raw-text-2);
+    --raw-text-2: var(--raw-text-1);
+    --raw-text-1: #f2f3f5;
+    --sunrise-custom-accent: var(--raw-text-2);
+}
+
+#app {
+    background-color: var(--background-primary);
+    color: var(--text-normal);
+}
+"#;
+    let sheet = import_legacy_theme(css, "legacy:chained", None, None);
+    assert!(sheet.diagnostics.is_empty(), "unexpected diagnostics: {:?}", sheet.diagnostics);
+    assert_eq!(sheet.tokens.get("--background-primary").map(String::as_str), Some("#1e1f22"));
+    assert_eq!(sheet.tokens.get("bg.primary").map(String::as_str), Some("#1e1f22"));
+    assert_eq!(sheet.tokens.get("--text-normal").map(String::as_str), Some("#f2f3f5"));
+    assert_eq!(sheet.tokens.get("text.primary").map(String::as_str), Some("#f2f3f5"));
+    assert_eq!(sheet.tokens.get("custom-accent").map(String::as_str), Some("#f2f3f5"));
+    assert_eq!(sheet.rules.len(), 1);
+    assert_eq!(
+        sheet.rules[0].visual.background,
+        Some(ColorValue::Rgba(0x1e, 0x1f, 0x22, 0xff))
+    );
+    assert_eq!(
+        sheet.rules[0].visual.text_color,
+        Some(ColorValue::Rgba(0xf2, 0xf3, 0xf5, 0xff))
+    );
+}
+
+#[test]
+fn a_very_long_chain_of_variables_ends() {
+    let mut css = String::from(":root {\n");
+    for i in 0..19_999 {
+        css.push_str(&format!("--c{i}: var(--c{});\n", i + 1));
+    }
+    css.push_str("--c19999: #112233;\n}\n#x { color: var(--c19990); }\n");
+    let sheet = compile_stylesheet(&css);
+    assert_eq!(sheet.rules[0].visual.text_color, Some(ColorValue::Rgba(0x11, 0x22, 0x33, 0xFF)));
+    assert!(sheet.tokens["--c0"].contains("var("));
+}
+
+#[test]
+fn variables_that_double_each_time_stay_small() {
+    let mut css = String::from(":root {\n--c00: #112233;\n");
+    for i in 1..=60 {
+        css.push_str(&format!("--c{i:02}: var(--c{:02}) var(--c{:02});\n", i - 1, i - 1));
+    }
+    css.push_str("}\n");
+    let sheet = compile_stylesheet(&css);
+    assert_eq!(sheet.tokens["--c02"], "#112233 #112233 #112233 #112233");
+    let total: usize = sheet.tokens.values().map(String::len).sum();
+    assert!(total < 8 * 1024 * 1024, "{total}");
+}

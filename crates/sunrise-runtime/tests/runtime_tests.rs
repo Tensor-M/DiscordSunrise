@@ -9,7 +9,10 @@ use sunrise_abi::ui::{
     ChatbarButtonSpec, ContextMenuItemSpec, GuiMutationRule, PluginSettingsSectionSpec,
     TitleBarButtonSpec,
 };
-use sunrise_abi::{MediaAbilities, MediaApp, MediaCommand, MediaState, RepeatMode};
+use sunrise_abi::{
+    MAX_MEDIA_WATCHERS_PER_PLUGIN, MAX_PRESENCE_WATCHERS_PER_PLUGIN, MediaAbilities, MediaApp,
+    MediaCommand, MediaState, RepeatMode,
+};
 use sunrise_abi::{
     ActivityRecord, BindTarget, BridgeError, ChannelRecord, CommandDef, CommandOption,
     CommandOptionType, CompiledStylesheet, EndpointRuleAction, EndpointRuleSpec, ExprValue,
@@ -81,8 +84,11 @@ struct TestBridge {
     account_actions: Mutex<Vec<sunrise_abi::AccountAction>>,
     shows_activity: Mutex<Option<bool>>,
     media_watches: Mutex<Vec<u32>>,
+    fail_media_watch: std::sync::atomic::AtomicBool,
     media_commands: Mutex<Vec<MediaCommand>>,
     media_heard: Mutex<Vec<u32>>,
+    presence_watch_calls: Mutex<Vec<(String, u32)>>,
+    presence_unwatch_calls: Mutex<Vec<(String, u32)>>,
     read_requests: Mutex<Vec<sunrise_abi::MarkAllRead>>,
     expression_menu: Mutex<Option<sunrise_abi::ExpressionMenuItem>>,
     added_expressions: Mutex<Vec<sunrise_abi::AddExpression>>,
@@ -132,8 +138,11 @@ impl Default for TestBridge {
             account_actions: Mutex::new(Vec::new()),
             shows_activity: Mutex::new(None),
             media_watches: Mutex::new(Vec::new()),
+            fail_media_watch: std::sync::atomic::AtomicBool::new(false),
             media_commands: Mutex::new(Vec::new()),
             media_heard: Mutex::new(Vec::new()),
+            presence_watch_calls: Mutex::new(Vec::new()),
+            presence_unwatch_calls: Mutex::new(Vec::new()),
             read_requests: Mutex::new(Vec::new()),
             expression_menu: Mutex::new(None),
             added_expressions: Mutex::new(Vec::new()),
@@ -281,6 +290,10 @@ impl sunrise_abi::MetaStore for TestBridge {
             .filter(|((s, i, _), _)| s == scope && *i == id)
             .map(|((_, _, k), v)| (k.clone(), v.clone()))
             .collect()
+    }
+    fn clear_meta_scope(&self, scope: &str) -> Result<(), BridgeError> {
+        self.meta.lock().retain(|(s, _, _), _| s != scope);
+        Ok(())
     }
 }
 
@@ -713,7 +726,20 @@ impl sunrise_abi::RowDecorator for TestBridge {
     }
 }
 
-impl sunrise_abi::PresenceFeed for TestBridge {}
+impl sunrise_abi::PresenceFeed for TestBridge {
+    fn watch_presences(&self, plugin_id: &str, handler_id: u32) -> Result<(), BridgeError> {
+        self.presence_watch_calls
+            .lock()
+            .push((plugin_id.to_owned(), handler_id));
+        Ok(())
+    }
+
+    fn unwatch_presences(&self, plugin_id: &str, handler_id: u32) {
+        self.presence_unwatch_calls
+            .lock()
+            .push((plugin_id.to_owned(), handler_id));
+    }
+}
 
 impl sunrise_abi::LoadedMessages for TestBridge {
     fn loaded_messages(&self, channel_id: Option<Snowflake>) -> Result<Vec<Arc<str>>, BridgeError> {
@@ -738,6 +764,12 @@ impl sunrise_abi::LoadedMessages for TestBridge {
 
 impl sunrise_abi::MediaControl for TestBridge {
     fn watch_media(&self, _app: MediaApp, _plugin_id: &str, watch: u32) -> Result<(), BridgeError> {
+        if self
+            .fail_media_watch
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err(BridgeError::QuotaExceeded("injected media watch failure".to_owned()));
+        }
         self.media_watches.lock().push(watch);
         Ok(())
     }
@@ -2181,8 +2213,10 @@ fn template_expr_benchmark_and_zero_alloc_on_false() {
         "badgeColor",
         ExprValue::Str("#aabbcc".to_owned()),
     );
-    meta.set_meta_value("message-latency", 1001, "latencyMs", ExprValue::Int(450));
-    meta.set_meta_value("message-latency", 1002, "latencyMs", ExprValue::Int(3400));
+    meta.set_meta_value("message-latency", 1001, "latencyMs", ExprValue::Int(450))
+        .unwrap();
+    meta.set_meta_value("message-latency", 1002, "latencyMs", ExprValue::Int(3400))
+        .unwrap();
 
     let compiled = meta.compile_template(&def);
     let mut scratch = TemplateScratch::default();
@@ -2410,6 +2444,68 @@ fn wasmtime_lazy_init_resource_limiter_epoch_trap_and_cache_key() {
         .expect_err("epoch interruption must trap loop");
     assert!(matches!(loop_err, RuntimeError::Wasm(_)), "got {loop_err:?}");
     assert!(started.elapsed().as_millis() < 2000);
+}
+
+#[test]
+fn wasm_epoch_ticker_parks_when_idle_and_after_unload() {
+    let (runtime, _bridge, _frames) = make_runtime();
+    assert_eq!(runtime.wasm_host().epoch_tick_count(), 0);
+
+    let bytes = build_command_component();
+    let broker = PermissionBroker::from_scopes("echo", &["commands"]).expect("broker");
+    runtime.wasm_host().load_wasm_plugin_bytes(broker, &bytes).expect("load plugin");
+    assert!(runtime.wasm_host().is_initialized());
+
+    let result = runtime
+        .execute_command("/echo times:Twice", Some(10), Some(1))
+        .expect("run command")
+        .expect("command result");
+    assert!(result.ok);
+
+    let ticks_after_call = runtime.wasm_host().epoch_tick_count();
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    assert_eq!(
+        runtime.wasm_host().epoch_tick_count(),
+        ticks_after_call,
+        "epoch ticker must not tick while plugins are idle"
+    );
+
+    runtime.unload_plugin("echo").expect("unload plugin");
+    let ticks_after_unload = runtime.wasm_host().epoch_tick_count();
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    assert_eq!(
+        runtime.wasm_host().epoch_tick_count(),
+        ticks_after_unload,
+        "epoch ticker must not tick after all plugins unload"
+    );
+
+    // Confirm the parked ticker wakes up and enforces deadlines on active calls.
+    let infinite_loop_wasm: &[u8] = &[
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+        0x01, 0x04, 0x01, 0x60, 0x00, 0x00,
+        0x03, 0x02, 0x01, 0x00,
+        0x07, 0x08, 0x01, 0x04, b's', b'p', b'i', b'n', 0x00, 0x00,
+        0x0a, 0x09, 0x01, 0x07, 0x00, 0x03, 0x40, 0x0c, 0x00, 0x0b, 0x0b,
+    ];
+    let started = Instant::now();
+    let loop_err = runtime
+        .wasm_host()
+        .execute_core_wasm_sandbox_check(infinite_loop_wasm, "spin")
+        .expect_err("epoch interruption must trap loop after waking from park");
+    assert!(matches!(loop_err, RuntimeError::Wasm(_)), "got {loop_err:?}");
+    assert!(started.elapsed().as_millis() < 2000);
+
+    let ticks_after_trap = runtime.wasm_host().epoch_tick_count();
+    assert!(
+        ticks_after_trap > ticks_after_unload,
+        "epoch ticker must advance while an active WASM call is running"
+    );
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    assert_eq!(
+        runtime.wasm_host().epoch_tick_count(),
+        ticks_after_trap,
+        "epoch ticker must park again once the active call ends"
+    );
 }
 
 #[test]
@@ -4074,6 +4170,131 @@ fn a_plugin_chooses_which_menus_its_items_are_in() {
 }
 
 #[test]
+fn decorator_and_context_menu_limits_reject_oversized_and_excess_entries() {
+    let (runtime, bridge, _frames) = make_runtime();
+
+    // Proof loop from security report: 256 KiB strings in context menu items & decorators
+    // must all be rejected without allocating host entries.
+    let proof_source = r#"
+        globalThis.__sunrise_register({
+            start(ctx) {
+                const { gui, storage } = ctx.host;
+                const chunk = "A".repeat(256 * 1024);
+                const placeJson = JSON.stringify({ before: { names: [chunk], without: chunk } });
+                let menuRejected = 0;
+                for (let i = 1; i <= 16; i++) {
+                    try {
+                        gui.addContextMenuItem(JSON.stringify({
+                            item_id: `${i}-${chunk}`, plugin_id: "", menus: ["message"],
+                            label: chunk, icon: chunk, handler_id: i,
+                        }));
+                    } catch (_) {
+                        menuRejected++;
+                    }
+                }
+                let decRejected = 0;
+                for (let i = 1; i <= 64; i++) {
+                    try {
+                        gui.addDecorator(chunk, i, null, placeJson);
+                    } catch (_) {
+                        decRejected++;
+                    }
+                }
+                storage.set("rejected", `${menuRejected}:${decRejected}`);
+            },
+        });
+    "#;
+    let perms = PluginPermission::UI_SLOTS | PluginPermission::STORAGE_KV;
+    runtime
+        .load_js_plugin(manifest("proof-attacker", false, perms), proof_source, "index.js")
+        .unwrap();
+    assert_eq!(
+        bridge
+            .kv
+            .lock()
+            .get(&("proof-attacker".to_owned(), "rejected".to_owned()))
+            .map(String::as_str),
+        Some("16:64")
+    );
+    assert!(bridge.context_menu_items.lock().is_empty());
+    assert!(bridge.decorator_places.lock().is_empty());
+
+    // Staging quotas: 16 decorators and 16 menu items allowed, 17th rejected,
+    // updates to existing IDs allowed at quota, removals free slots before commit.
+    let quota_source = r#"
+        const mkItem = (id, label = id) => JSON.stringify({
+            item_id: id, plugin_id: "", menus: ["user"], label, handler_id: 1,
+        });
+        globalThis.__sunrise_register({
+            start(ctx) {
+                const { gui, storage } = ctx.host;
+                for (let i = 1; i <= 16; i++) {
+                    gui.addDecorator(`pref-${i}-`, i);
+                    gui.addContextMenuItem(mkItem(`item-${i}`));
+                }
+                let decOverflow = false;
+                try { gui.addDecorator("pref-17-", 17); } catch (_) { decOverflow = true; }
+                let menuOverflow = false;
+                try { gui.addContextMenuItem(mkItem("item-17")); } catch (_) { menuOverflow = true; }
+
+                // Updating existing entries at quota must succeed.
+                gui.addDecorator("pref-1-updated-", 1);
+                gui.addContextMenuItem(mkItem("item-1", "updated-1"));
+
+                // Removing frees a quota slot before commit.
+                gui.removeDecorator(16);
+                gui.addDecorator("pref-17-", 17);
+                gui.removeContextMenuItem("item-16");
+                gui.addContextMenuItem(mkItem("item-17"));
+
+                // Oversized individual fields must be rejected.
+                let overPrefix = false;
+                try { gui.addDecorator("x".repeat(129), 1); } catch (_) { overPrefix = true; }
+                let overLabel = false;
+                try { gui.addContextMenuItem(mkItem("item-1", "x".repeat(513))); } catch (_) { overLabel = true; }
+
+                storage.set("ok", JSON.stringify({ decOverflow, menuOverflow, overPrefix, overLabel }));
+            },
+        });
+    "#;
+    runtime
+        .load_js_plugin(manifest("quota-plugin", false, perms), quota_source, "index.js")
+        .unwrap();
+    assert_eq!(
+        bridge
+            .kv
+            .lock()
+            .get(&("quota-plugin".to_owned(), "ok".to_owned()))
+            .map(String::as_str),
+        Some(r#"{"decOverflow":true,"menuOverflow":true,"overPrefix":true,"overLabel":true}"#)
+    );
+    assert_eq!(bridge.context_menu_items.lock().len(), 16);
+    assert_eq!(bridge.decorator_places.lock().len(), 16);
+
+    let filter_source = r#"
+        globalThis.__sunrise_register({
+            start(ctx) {
+                ctx.host.gui.addContextMenuItem(
+                    JSON.stringify({ item_id: "dyn", plugin_id: "", menus: ["user"], label: "ok", handler_id: 1 }),
+                    () => ({ label: "\u540d".repeat(200), icon: "C".repeat(5000) }),
+                );
+            },
+        });
+    "#;
+    runtime
+        .load_js_plugin(
+            manifest("filter-limits", false, PluginPermission::UI_SLOTS),
+            filter_source,
+            "index.js",
+        )
+        .unwrap();
+    let items = bridge.context_menu_items.lock().clone();
+    let item = items.into_iter().find(|it| it.plugin_id == "filter-limits").unwrap();
+    let shown = runtime.fit_menu_item(item, MenuTarget::new(MenuType::User)).unwrap().unwrap();
+    assert_eq!(shown.label.chars().count(), 200);
+}
+
+#[test]
 fn a_click_in_a_menu_is_a_real_click() {
     let (runtime, bridge) =
         load_account_plugin(&["account:actions", "storage:kv", "ui:slots", "gateway:listen"]);
@@ -5219,7 +5440,8 @@ fn js_meta_apis_enforce_caller_scope_and_isolate_plugins() {
     runtime
         .slots()
         .meta_store()
-        .set_meta_json("plugin-b", 12345, "canary_key", r#""victim-secret""#);
+        .set_meta_json("plugin-b", 12345, "canary_key", r#""victim-secret""#)
+        .unwrap();
 
     let attacker_script = r#"
 globalThis.__sunrise_register({
@@ -6433,7 +6655,8 @@ fn js_mount_template_requires_store_read_for_store_fields_and_gates_evaluator() 
     runtime
         .slots()
         .meta_store()
-        .set_meta_value("ui-only-safe", 1001, "k", ExprValue::Str("m".to_owned()));
+        .set_meta_value("ui-only-safe", 1001, "k", ExprValue::Str("m".to_owned()))
+        .unwrap();
     runtime
         .slots()
         .meta_store()
@@ -7080,3 +7303,927 @@ fn js_store_targeted_and_batch_bindings_enforce_permissions_and_caps() {
     );
 }
 
+#[test]
+fn gui_mutation_proof_scenario_and_oversized_inputs_are_rejected_before_bridge() {
+    let (runtime, bridge, _frames) = make_runtime();
+
+    // Proof scenario from issue: 2000 hide rules must be rejected before reaching HostBridge.
+    let rule_flood_script = r##"globalThis.__sunrise_register({
+        start(ctx) {
+            for (let i = 0; i < 2000; i++) {
+                ctx.gui.hide("canary-rule-" + i, "#canary-el-" + i);
+            }
+        }
+    });"##;
+    let err = runtime
+        .load_js_plugin(
+            manifest("canary-flood", false, PluginPermission::UI_SLOTS),
+            rule_flood_script,
+            "index.js",
+        )
+        .expect_err("2000 GUI mutation rules should be rejected");
+    assert!(
+        err.to_string().contains("quota exceeded"),
+        "expected quota exceeded error, got: {err}"
+    );
+    assert!(
+        bridge.gui_rules.lock().is_empty(),
+        "rejected staging plugin must not commit rules to HostBridge"
+    );
+
+    // Proof scenario: oversized selector (8192 bytes) and 2000-node tree must be rejected.
+    let oversized_selector_and_tree_script = r##"globalThis.__sunrise_register({
+        start(ctx) {
+            const nodes = Array.from({ length: 2000 }, (_, i) => ({
+                id: i + 1, widget_type: { Text: "canary" }, style: {}, classes: [],
+                on_click: null, on_change: null, children: []
+            }));
+            ctx.gui.append("canary-large-tree", "#" + "a".repeat(8192), JSON.stringify(nodes));
+        }
+    });"##;
+    let err = runtime
+        .load_js_plugin(
+            manifest("canary-large", false, PluginPermission::UI_SLOTS),
+            oversized_selector_and_tree_script,
+            "index.js",
+        )
+        .expect_err("oversized selector and node tree should be rejected");
+    assert!(
+        err.to_string().contains("invalid argument"),
+        "expected invalid argument error, got: {err}"
+    );
+    assert!(bridge.gui_rules.lock().is_empty());
+
+    // Valid selector with oversized 2000-node payload must also be rejected before HostBridge.
+    let oversized_nodes_script = r##"globalThis.__sunrise_register({
+        start(ctx) {
+            const nodes = Array.from({ length: 2000 }, (_, i) => ({
+                id: i + 1, widget_type: { Text: "canary" }, style: {}, classes: [],
+                on_click: null, on_change: null, children: []
+            }));
+            ctx.gui.append("canary-large-tree", "#chatbar", JSON.stringify(nodes));
+        }
+    });"##;
+    let err = runtime
+        .load_js_plugin(
+            manifest("canary-nodes", false, PluginPermission::UI_SLOTS),
+            oversized_nodes_script,
+            "index.js",
+        )
+        .expect_err("2000 UiNode entries should be rejected");
+    assert!(
+        err.to_string().contains("invalid argument"),
+        "expected invalid argument error, got: {err}"
+    );
+    assert!(bridge.gui_rules.lock().is_empty());
+
+    // Oversized style_json must be rejected before deserialization.
+    let oversized_style_script = r##"globalThis.__sunrise_register({
+        start(ctx) {
+            const pad = " ".repeat(20000);
+            ctx.gui.patchStyle("big-style", "#chatbar", "{" + pad + "}");
+        }
+    });"##;
+    let err = runtime
+        .load_js_plugin(
+            manifest("canary-style", false, PluginPermission::UI_SLOTS),
+            oversized_style_script,
+            "index.js",
+        )
+        .expect_err("oversized style_json should be rejected");
+    assert!(
+        err.to_string().contains("invalid argument"),
+        "expected invalid argument error, got: {err}"
+    );
+    assert!(bridge.gui_rules.lock().is_empty());
+}
+
+#[test]
+fn gui_mutation_quotas_allow_in_place_updates_and_release_on_remove_clear_and_unload() {
+    let (runtime, bridge, _frames) = make_runtime();
+    let max_rules = sunrise_abi::MAX_GUI_MUTATION_RULES_PER_PLUGIN;
+
+    let script = format!(
+        r##"globalThis.__sunrise_register({{
+            start(ctx) {{
+                for (let i = 0; i < {max_rules}; i++) {{
+                    ctx.gui.hide(`rule-${{i}}`, `#el-${{i}}`);
+                }}
+                // Updating an existing rule_id during staging must not consume a new slot.
+                ctx.gui.hide("rule-0", "#el-0-updated");
+                // Removing a staged rule frees a slot for a new rule during staging.
+                ctx.gui.removeRule("rule-0");
+                ctx.gui.hide("rule-replacement", "#el-replacement");
+
+                ctx.slots.onEvent(1, () => {{
+                    // Live in-place update at cap must succeed.
+                    ctx.gui.hide("rule-replacement", "#el-replacement-v2");
+                    // Live overflow must fail with quota exceeded.
+                    let overflowErr = "";
+                    try {{
+                        ctx.gui.hide("rule-overflow", "#el-overflow");
+                    }} catch (e) {{
+                        overflowErr = String(e);
+                    }}
+                    if (!overflowErr.includes("quota exceeded")) {{
+                        throw new Error("expected quota exceeded, got: " + overflowErr);
+                    }}
+                    // Removing a rule live frees a slot.
+                    ctx.gui.removeRule("rule-replacement");
+                    ctx.gui.hide("rule-overflow", "#el-overflow");
+                }});
+
+                ctx.slots.onEvent(2, () => {{
+                    ctx.gui.clearAll();
+                    for (let i = 0; i < {max_rules}; i++) {{
+                        ctx.gui.hide(`after-clear-${{i}}`, `#ac-${{i}}`);
+                    }}
+                }});
+            }}
+        }});"##
+    );
+
+    runtime
+        .load_js_plugin(
+            manifest("gui-quota-plug", false, PluginPermission::UI_SLOTS),
+            &script,
+            "index.js",
+        )
+        .expect("load plugin at exact quota cap");
+    assert_eq!(bridge.gui_rules.lock().len(), max_rules);
+
+    runtime
+        .dispatch_ui_event("gui-quota-plug", 1, UiEvent::Click)
+        .expect("live update, overflow check, and remove+add should succeed");
+    assert_eq!(bridge.gui_rules.lock().len(), max_rules);
+
+    runtime
+        .dispatch_ui_event("gui-quota-plug", 2, UiEvent::Click)
+        .expect("clearAll should release quota slots for fresh rules");
+    assert_eq!(bridge.gui_rules.lock().len(), max_rules);
+
+    // Unloading the plugin must release all active quota slots so reloading succeeds.
+    runtime
+        .unload_plugin("gui-quota-plug")
+        .expect("unload plugin");
+    assert!(bridge.gui_rules.lock().is_empty());
+
+    runtime
+        .load_js_plugin(
+            manifest("gui-quota-plug", false, PluginPermission::UI_SLOTS),
+            &script,
+            "index.js",
+        )
+        .expect("re-loading after unload should succeed with cleared quota");
+    assert_eq!(bridge.gui_rules.lock().len(), max_rules);
+}
+
+fn check_quota_error_can_run_plugin_code(add: &str, max: usize) {
+    let script = format!(
+        r##"globalThis.__sunrise_register({{
+            start(ctx) {{
+                const add = (i) => {add};
+                let busy = false;
+                Object.defineProperty(Error.prototype, "message", {{
+                    configurable: true,
+                    set() {{
+                        if (busy) return;
+                        busy = true;
+                        try {{ add(9999); }} catch {{}}
+                    }},
+                }});
+                try {{
+                    for (let i = 1; i <= {max} + 1; i++) add(i);
+                }} catch {{}}
+            }}
+        }});"##
+    );
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let (runtime, _bridge, _frames) = make_runtime();
+        let manifest = manifest("quota-setter", false, PluginPermission::UI_SLOTS);
+        let _ = runtime.load_js_plugin(manifest, &script, "index.js");
+        let _ = done.send(());
+    });
+    finished.recv_timeout(Duration::from_secs(20)).expect("the plugin load hung");
+}
+
+#[test]
+fn gui_quota_errors_can_run_plugin_code() {
+    check_quota_error_can_run_plugin_code(
+        r##"ctx.gui.hide("r" + i, "#el-" + i)"##,
+        sunrise_abi::MAX_GUI_MUTATION_RULES_PER_PLUGIN,
+    );
+    check_quota_error_can_run_plugin_code(
+        r#"ctx.gui.addDecorator("p" + i + "-", i)"#,
+        sunrise_abi::MAX_DECORATORS_PER_PLUGIN,
+    );
+    check_quota_error_can_run_plugin_code(
+        r#"ctx.gui.addContextMenuItem(JSON.stringify({ item_id: "i" + i, menus: ["message"], label: "x", handler_id: i }))"#,
+        sunrise_abi::MAX_CONTEXT_MENU_ITEMS_PER_PLUGIN,
+    );
+}
+
+#[test]
+fn js_endpoint_rules_enforce_quotas_and_length_bounds_in_staging_and_live_modes() {
+    use sunrise_abi::{MAX_ENDPOINT_PATH_PATTERN_LEN, MAX_ENDPOINT_RULES_PER_PLUGIN};
+
+    let (runtime, bridge, _ipc) = make_runtime();
+    let perms = PluginPermission::REST_INTERCEPT | PluginPermission::STORAGE_KV;
+
+    // 1. Boundary proof: oversized path_pattern and > MAX_ENDPOINT_RULES_PER_PLUGIN in start(ctx)
+    //    must be rejected rather than silently staging unbounded rules.
+    let boundary_proof_js = format!(
+        r#"
+        globalThis.__sunrise_register({{
+            start(ctx) {{
+                const longPath = "/" + "a".repeat(1024);
+                let rejectedLong = 0;
+                let rejectedQuota = 0;
+                let accepted = 0;
+                for (let i = 0; i < 400; i++) {{
+                    try {{
+                        ctx.net.setEndpointRule(JSON.stringify({{
+                            rule_id: "rule-" + i,
+                            method: "POST",
+                            path_pattern: i === 0 ? longPath : "/channels/" + i + "/typing",
+                            action: "pass"
+                        }}));
+                        accepted += 1;
+                    }} catch (e) {{
+                        const msg = String(e).toLowerCase();
+                        if (i === 0 && msg.includes("path_pattern")) {{
+                            rejectedLong += 1;
+                        }} else if (msg.includes("quota")) {{
+                            rejectedQuota += 1;
+                        }} else {{
+                            throw e;
+                        }}
+                    }}
+                }}
+                // Updating an existing rule at the cap must succeed in-place.
+                ctx.net.setEndpointRule(JSON.stringify({{
+                    rule_id: "rule-1",
+                    method: "POST",
+                    path_pattern: "/channels/1/typing",
+                    action: "drop"
+                }}));
+                // Removing a staged rule frees a slot immediately.
+                ctx.net.removeEndpointRule("rule-2");
+                ctx.net.setEndpointRule(JSON.stringify({{
+                    rule_id: "rule-replacement",
+                    method: "POST",
+                    path_pattern: "/channels/999/typing",
+                    action: "pass"
+                }}));
+                ctx.storage.set("accepted", String(accepted));
+                ctx.storage.set("rejected_long", String(rejectedLong));
+                ctx.storage.set("rejected_quota", String(rejectedQuota));
+            }}
+        }});
+        "#
+    );
+
+    runtime
+        .load_js_plugin(
+            manifest("endpoint-quota-staging", false, perms),
+            &boundary_proof_js,
+            "endpoint-quota-staging.js",
+        )
+        .expect("staging quota test plugin should load");
+
+    assert_eq!(
+        bridge
+            .kv
+            .lock()
+            .get(&("endpoint-quota-staging".to_owned(), "accepted".to_owned()))
+            .map(String::as_str),
+        Some(MAX_ENDPOINT_RULES_PER_PLUGIN.to_string().as_str())
+    );
+    assert_eq!(
+        bridge
+            .kv
+            .lock()
+            .get(&("endpoint-quota-staging".to_owned(), "rejected_long".to_owned()))
+            .map(String::as_str),
+        Some("1")
+    );
+    assert_eq!(
+        bridge
+            .kv
+            .lock()
+            .get(&("endpoint-quota-staging".to_owned(), "rejected_quota".to_owned()))
+            .map(String::as_str),
+        Some((399 - MAX_ENDPOINT_RULES_PER_PLUGIN).to_string().as_str())
+    );
+    assert_eq!(
+        bridge
+            .endpoint_rules
+            .lock()
+            .iter()
+            .filter(|r| r.plugin_id == "endpoint-quota-staging")
+            .count(),
+        MAX_ENDPOINT_RULES_PER_PLUGIN
+    );
+
+    // 2. Live (non-staging) mode via UI event handler: enforces validation, quota, update at cap,
+    //    removeEndpointRule slot release, and clearEndpointRules slot release.
+    let live_js = format!(
+        r#"
+        let liveCtx = null;
+        export default {{
+            start(ctx) {{
+                liveCtx = ctx;
+            }},
+            onUiEvent(_handlerId, _event) {{
+                const ctx = liveCtx;
+                const cap = {MAX_ENDPOINT_RULES_PER_PLUGIN};
+                let longRejected = false;
+                try {{
+                    ctx.net.setEndpointRule(JSON.stringify({{
+                        rule_id: "too-long",
+                        method: "POST",
+                        path_pattern: "/" + "x".repeat({MAX_ENDPOINT_PATH_PATTERN_LEN}),
+                        action: "pass"
+                    }}));
+                }} catch (_e) {{
+                    longRejected = true;
+                }}
+                if (!longRejected) throw new Error("expected oversized path_pattern rejection");
+
+                for (let i = 0; i < cap; i++) {{
+                    ctx.net.setEndpointRule(JSON.stringify({{
+                        rule_id: "live-" + i,
+                        method: "POST",
+                        path_pattern: "/channels/" + i + "/typing",
+                        action: "pass"
+                    }}));
+                }}
+                // In-place update at cap must succeed.
+                ctx.net.setEndpointRule(JSON.stringify({{
+                    rule_id: "live-0",
+                    method: "POST",
+                    path_pattern: "/channels/0/typing",
+                    action: "drop"
+                }}));
+                // Next distinct rule_id must fail with quota error.
+                let quotaRejected = false;
+                try {{
+                    ctx.net.setEndpointRule(JSON.stringify({{
+                        rule_id: "live-overflow",
+                        method: "POST",
+                        path_pattern: "/channels/overflow/typing",
+                        action: "pass"
+                    }}));
+                }} catch (e) {{
+                    quotaRejected = String(e).toLowerCase().includes("quota");
+                }}
+                if (!quotaRejected) throw new Error("expected live quota error");
+
+                // Removing one rule frees a slot immediately.
+                ctx.net.removeEndpointRule("live-1");
+                ctx.net.setEndpointRule(JSON.stringify({{
+                    rule_id: "live-after-remove",
+                    method: "POST",
+                    path_pattern: "/channels/after-remove/typing",
+                    action: "pass"
+                }}));
+
+                // Clearing rules frees all slots immediately.
+                ctx.net.clearEndpointRules();
+                ctx.net.setEndpointRule(JSON.stringify({{
+                    rule_id: "live-after-clear",
+                    method: "POST",
+                    path_pattern: "/channels/after-clear/typing",
+                    action: "pass"
+                }}));
+                ctx.storage.set("live_ok", "1");
+            }}
+        }};
+        "#
+    );
+
+    runtime
+        .load_js_plugin(
+            manifest("endpoint-quota-live", false, perms),
+            &live_js,
+            "endpoint-quota-live.js",
+        )
+        .expect("live quota test plugin should load");
+    runtime
+        .dispatch_ui_event("endpoint-quota-live", 1, UiEvent::Click)
+        .expect("live UI event should succeed");
+    assert_eq!(
+        bridge
+            .kv
+            .lock()
+            .get(&("endpoint-quota-live".to_owned(), "live_ok".to_owned()))
+            .map(String::as_str),
+        Some("1")
+    );
+    assert_eq!(
+        bridge
+            .endpoint_rules
+            .lock()
+            .iter()
+            .filter(|r| r.plugin_id == "endpoint-quota-live")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn endpoint_quota_error_can_run_plugin_code() {
+    let script = format!(
+        r##"globalThis.__sunrise_register({{
+            start(ctx) {{
+                const add = (i) => ctx.net.setEndpointRule(JSON.stringify({{ rule_id: "r" + i, method: "POST", path_pattern: "/a/" + i, action: "pass" }}));
+                let busy = false;
+                Object.defineProperty(Error.prototype, "message", {{
+                    configurable: true,
+                    set() {{
+                        if (busy) return;
+                        busy = true;
+                        try {{ add(9999); }} catch {{}}
+                    }},
+                }});
+                try {{
+                    for (let i = 0; i <= {}; i++) add(i);
+                }} catch {{}}
+            }}
+        }});"##,
+        sunrise_abi::MAX_ENDPOINT_RULES_PER_PLUGIN
+    );
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let (runtime, _bridge, _frames) = make_runtime();
+        let manifest = manifest("quota-setter", false, PluginPermission::REST_INTERCEPT);
+        let _ = runtime.load_js_plugin(manifest, &script, "index.js");
+        let _ = done.send(());
+    });
+    finished.recv_timeout(Duration::from_secs(20)).expect("the plugin load hung");
+}
+
+#[test]
+fn js_zero_permission_meta_quotas_clear_and_unload_reclaim() {
+    let (runtime, bridge, _frames) = make_runtime();
+
+    // Seed victim plugin metadata in both HostBridge and FastMetaStore.
+    sunrise_abi::MetaStore::set_meta(bridge.as_ref(), "victim-plugin", 42, "keep", r#""safe""#)
+        .expect("seed victim bridge");
+    runtime
+        .slots()
+        .meta_store()
+        .set_meta_json("victim-plugin", 42, "keep", r#""safe""#)
+        .expect("seed victim fast meta");
+
+    let attacker_script = r#"
+globalThis.__sunrise_register({
+    start(ctx) {
+        // 1. Oversized key must fail with quota exceeded.
+        let keyErr = "";
+        try {
+            ctx.meta.set("", "1", "k".repeat(200), "1");
+        } catch (e) {
+            keyErr = String(e);
+        }
+        ctx.log("info", "key_err:" + keyErr);
+
+        // 2. Oversized value must fail with quota exceeded.
+        let valErr = "";
+        try {
+            ctx.meta.set("", "1", "ok", JSON.stringify("v".repeat(9000)));
+        } catch (e) {
+            valErr = String(e);
+        }
+        ctx.log("info", "val_err:" + valErr);
+
+        // 3. Unbounded 4 KiB writes with distinct keys must hit quota error.
+        const val = JSON.stringify("a".repeat(4096));
+        let okCount = 0;
+        let quotaErr = "";
+        for (let i = 0; i < 5000; i++) {
+            try {
+                ctx.meta.set("", String(i + 1), "canary_key_" + i, val);
+                okCount++;
+            } catch (e) {
+                quotaErr = String(e);
+                break;
+            }
+        }
+        ctx.log("info", "loop_ok:" + okCount);
+        ctx.log("info", "loop_err:" + quotaErr);
+
+        // 4. meta.clear() must clear both HostBridge and FastMetaStore and reclaim keys.
+        ctx.meta.clear();
+        const afterClear = ctx.meta.get("", "1", "canary_key_0");
+        ctx.log("info", "after_clear:" + String(afterClear));
+
+        // 5. Write fresh entries that will be left behind for unload_plugin to reclaim.
+        ctx.meta.set("", "10", "after_clear_key", JSON.stringify("reclaim-me"));
+        ctx.meta.set("", "11", "after_clear_key_2", JSON.stringify("reclaim-me-too"));
+    }
+});
+"#;
+
+    runtime
+        .load_js_plugin(
+            manifest("meta-dos-attacker", false, PluginPermission::empty()),
+            attacker_script,
+            "meta_dos.js",
+        )
+        .expect("load attacker");
+
+    let logs: Vec<String> = bridge
+        .logs
+        .lock()
+        .iter()
+        .map(|(_, _, msg)| msg.clone())
+        .collect();
+    assert!(
+        logs.iter().any(|m| m.starts_with("key_err:") && m.contains("quota exceeded")),
+        "expected oversized key quota error, got logs: {logs:?}"
+    );
+    assert!(
+        logs.iter().any(|m| m.starts_with("val_err:") && m.contains("quota exceeded")),
+        "expected oversized value quota error, got logs: {logs:?}"
+    );
+    assert!(
+        logs.iter().any(|m| m.starts_with("loop_err:") && m.contains("quota exceeded")),
+        "expected loop quota error, got logs: {logs:?}"
+    );
+    assert!(
+        logs.iter().any(|m| m == "after_clear:null" || m == "after_clear:undefined"),
+        "expected meta.get after clear to return null/undefined, got logs: {logs:?}"
+    );
+
+    // Before unload: only the 2 post-clear entries remain.
+    let retained_before_unload = bridge
+        .meta
+        .lock()
+        .keys()
+        .filter(|(s, _, _)| s == "meta-dos-attacker")
+        .count();
+    assert_eq!(retained_before_unload, 2);
+    assert_eq!(runtime.slots().meta_store().scope_entry_count("meta-dos-attacker"), 2);
+    assert_eq!(runtime.slots().meta_store().scope_interned_key_count("meta-dos-attacker"), 2);
+
+    // After unload_plugin: HostBridge entries, FastMetaStore entries, and interned keys are all 0.
+    runtime
+        .unload_plugin("meta-dos-attacker")
+        .expect("unload attacker");
+    let retained_after_unload = bridge
+        .meta
+        .lock()
+        .keys()
+        .filter(|(s, _, _)| s == "meta-dos-attacker")
+        .count();
+    assert_eq!(retained_after_unload, 0);
+    assert_eq!(runtime.slots().meta_store().scope_entry_count("meta-dos-attacker"), 0);
+    assert_eq!(runtime.slots().meta_store().scope_byte_count("meta-dos-attacker"), 0);
+    assert_eq!(runtime.slots().meta_store().scope_interned_key_count("meta-dos-attacker"), 0);
+
+    // Victim metadata remains completely intact.
+    assert_eq!(
+        sunrise_abi::MetaStore::get_meta(bridge.as_ref(), "victim-plugin", 42, "keep").as_deref(),
+        Some(r#""safe""#)
+    );
+    assert_eq!(runtime.slots().meta_store().scope_entry_count("victim-plugin"), 1);
+}
+
+#[test]
+fn js_template_remains_valid_across_meta_clear_and_reclaims_keys_on_unload() {
+    let (runtime, _bridge, _frames) = make_runtime();
+
+    let script = r#"
+globalThis.__sunrise_register({
+    start(ctx) {
+        ctx.slots.mountTemplate(JSON.stringify({
+            plugin_id: "tpl-meta-plugin",
+            slot_id: "message.header",
+            when_expr: { Meta: "badge" },
+            badge_text: { Meta: "badge" },
+            classes: [],
+            style: {},
+            on_click: null,
+            children: [],
+            intrinsic_size: null
+        }));
+        ctx.meta.set("", "100", "badge", JSON.stringify("first"));
+        ctx.meta.set("", "100", "ephemeral_1", JSON.stringify("tmp"));
+        ctx.meta.set("", "100", "ephemeral_2", JSON.stringify("tmp"));
+        ctx.meta.clear();
+        ctx.meta.set("", "100", "badge", JSON.stringify("second"));
+    }
+});
+"#;
+
+    runtime
+        .load_js_plugin(
+            manifest("tpl-meta-plugin", false, PluginPermission::UI_SLOTS),
+            script,
+            "tpl_meta.js",
+        )
+        .expect("load template plugin");
+
+    // Ephemeral keys were reclaimed by meta.clear(), only pinned "badge" remains.
+    assert_eq!(runtime.slots().meta_store().scope_interned_key_count("tpl-meta-plugin"), 1);
+    assert_eq!(runtime.slots().meta_store().scope_entry_count("tpl-meta-plugin"), 1);
+
+    let evaluated = runtime.slots().evaluate_slot("message.header", 100, None);
+    assert_eq!(evaluated.len(), 1);
+    match &evaluated[0] {
+        sunrise_runtime::SlotEvalResult::Template(rendered) => {
+            assert_eq!(rendered.text, "second");
+        }
+        other => panic!("expected rendered template, got {other:?}"),
+    }
+
+    // Unloading drops compiled template and reclaims pinned key as well.
+    runtime.unload_plugin("tpl-meta-plugin").expect("unload");
+    assert_eq!(runtime.slots().meta_store().scope_entry_count("tpl-meta-plugin"), 0);
+    assert_eq!(runtime.slots().meta_store().scope_interned_key_count("tpl-meta-plugin"), 0);
+}
+
+#[test]
+fn meta_set_in_start_survives_a_reload_and_goes_on_unload() {
+    let (runtime, bridge, _frames) = make_runtime();
+    let script = r#"
+globalThis.__sunrise_register({
+    start(ctx) {
+        ctx.meta.set("", "100", "badge", JSON.stringify("new"));
+        return () => ctx.meta.clear();
+    }
+});
+"#;
+    let load = || {
+        let manifest = manifest("meta-reload", false, PluginPermission::empty());
+        runtime.load_js_plugin(manifest, script, "meta_reload.js").unwrap();
+    };
+    let badge = || sunrise_abi::MetaStore::get_meta(bridge.as_ref(), "meta-reload", 100, "badge");
+    let count = || runtime.slots().meta_store().scope_entry_count("meta-reload");
+
+    load();
+    runtime.reload_js_plugin("meta-reload", script, "meta_reload.js").unwrap();
+    assert_eq!((badge().as_deref(), count()), (Some(r#""new""#), 1));
+    load();
+    assert_eq!((badge().as_deref(), count()), (Some(r#""new""#), 1));
+
+    runtime.unload_plugin("meta-reload").unwrap();
+    assert_eq!((badge(), count()), (None, 0));
+}
+
+#[test]
+fn presence_watchers_deduplicate_and_enforce_quota_across_staging_and_post_staging() {
+    let (runtime, bridge, _) = make_runtime();
+    let max = MAX_PRESENCE_WATCHERS_PER_PLUGIN;
+    let source = format!(
+        r#"
+export default {{
+    start(ctx) {{
+        // Repeated calls for handler 1 during staging must deduplicate to 1.
+        for (let i = 0; i < 500; i++) {{
+            ctx.host.store.watchPresences(1);
+        }}
+        // Fill remaining staging slots up to quota.
+        for (let h = 2; h <= {max}; h++) {{
+            ctx.host.store.watchPresences(h);
+        }}
+        // Duplicate at quota stays idempotent.
+        ctx.host.store.watchPresences(1);
+
+        // Next distinct handler during staging must fail with quota exceeded.
+        let stagingErr = "";
+        try {{
+            ctx.host.store.watchPresences({max} + 1);
+        }} catch (e) {{
+            stagingErr = String(e);
+        }}
+        ctx.storage.set("staging_err", stagingErr);
+
+        // Unwatching during staging frees a slot.
+        ctx.host.store.unwatchPresences(2);
+        ctx.host.store.watchPresences({max} + 1);
+
+        // Post-staging UI event handler tests.
+        ctx.slots.onEvent(100, () => {{
+            // Duplicate of already-active handler 1 must NOT forward to bridge.
+            for (let i = 0; i < 100; i++) {{
+                ctx.host.store.watchPresences(1);
+            }}
+            // Over-quota distinct handler post-staging must fail with quota exceeded.
+            let postErr = "";
+            try {{
+                ctx.host.store.watchPresences({max} + 2);
+            }} catch (e) {{
+                postErr = String(e);
+            }}
+            ctx.storage.set("post_err", postErr);
+
+            // Unwatching post-staging frees a slot and allows a new registration.
+            ctx.host.store.unwatchPresences(3);
+            ctx.host.store.watchPresences({max} + 2);
+            ctx.storage.set("post_ok", "1");
+        }});
+    }}
+}};
+"#
+    );
+
+    let perms = PluginPermission::STORE_READ
+        | PluginPermission::STORAGE_KV
+        | PluginPermission::UI_SLOTS;
+    runtime
+        .load_js_plugin(manifest("presence-quota", false, perms), &source, "presence_quota.js")
+        .expect("load presence-quota plugin");
+
+    let staging_err = bridge
+        .kv
+        .lock()
+        .get(&("presence-quota".to_owned(), "staging_err".to_owned()))
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        staging_err.contains("quota exceeded"),
+        "expected quota exceeded during staging, got: {staging_err}"
+    );
+
+    {
+        let calls = bridge.presence_watch_calls.lock();
+        assert_eq!(calls.len(), max, "expected exactly {max} committed presence watchers");
+        let handler_1_count = calls.iter().filter(|(p, h)| p == "presence-quota" && *h == 1).count();
+        assert_eq!(handler_1_count, 1, "handler 1 must be forwarded at most once");
+    }
+
+    runtime
+        .dispatch_ui_event("presence-quota", 100, UiEvent::Click)
+        .expect("dispatch post-staging event");
+
+    let post_err = bridge
+        .kv
+        .lock()
+        .get(&("presence-quota".to_owned(), "post_err".to_owned()))
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        post_err.contains("quota exceeded"),
+        "expected quota exceeded post-staging, got: {post_err}"
+    );
+    assert_eq!(
+        bridge
+            .kv
+            .lock()
+            .get(&("presence-quota".to_owned(), "post_ok".to_owned()))
+            .map(String::as_str),
+        Some("1")
+    );
+
+    {
+        let calls = bridge.presence_watch_calls.lock();
+        let handler_1_count = calls.iter().filter(|(p, h)| p == "presence-quota" && *h == 1).count();
+        assert_eq!(handler_1_count, 1, "post-staging duplicate watchPresences(1) must not forward");
+        assert_eq!(calls.len(), max + 1, "expected 1 additional forwarded watch after unwatch");
+    }
+
+    runtime.unload_plugin("presence-quota").expect("unload");
+    let unwatches = bridge.presence_unwatch_calls.lock();
+    assert!(
+        unwatches.len() >= max,
+        "expected unload to unwatch active presence handlers, got {}",
+        unwatches.len()
+    );
+}
+
+#[test]
+fn media_watchers_enforce_quota_and_clean_up_js_handlers_on_error() {
+    let (runtime, bridge, _) = make_runtime();
+    let max = MAX_MEDIA_WATCHERS_PER_PLUGIN;
+    let source = format!(
+        r#"
+export default {{
+    start(ctx) {{
+        // Verification scenario: 500 loops deleting __sunrise_ui_handlers must still be bounded.
+        let stagingSuccess = 0;
+        let stagingQuotaErrs = 0;
+        const ids = [];
+        for (let i = 0; i < 500; i++) {{
+            try {{
+                const id = ctx.host.media.watch("spotify", () => {{}});
+                ids.push(id);
+                delete globalThis.__sunrise_ui_handlers[String(id)];
+                stagingSuccess++;
+            }} catch (e) {{
+                if (String(e).includes("quota exceeded")) {{
+                    stagingQuotaErrs++;
+                }}
+            }}
+        }}
+        ctx.storage.set("staging_success", String(stagingSuccess));
+        ctx.storage.set("staging_quota_errs", String(stagingQuotaErrs));
+        ctx.storage.set("staging_handlers_after", String(Object.keys(globalThis.__sunrise_ui_handlers).length));
+
+        // Unwatch one staged watch and verify a new one can be registered.
+        ctx.host.media.unwatch(ids[0]);
+        const replacement = ctx.host.media.watch("spotify", () => {{}});
+        ids[0] = replacement;
+        ctx.storage.set("staging_replaced", String(replacement));
+
+        // Post-staging event: verify quota rejection does not insert into __sunrise_ui_handlers,
+        // unwatch frees a slot, and bridge failure removes the JS handler entry.
+        ctx.slots.onEvent(200, () => {{
+            const beforeKeys = Object.keys(globalThis.__sunrise_ui_handlers).length;
+            let overErr = "";
+            try {{
+                ctx.host.media.watch("spotify", () => {{}});
+            }} catch (e) {{
+                overErr = String(e);
+            }}
+            const afterOverKeys = Object.keys(globalThis.__sunrise_ui_handlers).length;
+            ctx.storage.set("post_over_err", overErr);
+            ctx.storage.set("post_over_keys_unchanged", String(beforeKeys === afterOverKeys));
+
+            // Free a slot and register post-staging.
+            ctx.host.media.unwatch(ids[1]);
+            const freshId = ctx.host.media.watch("spotify", () => {{}});
+            ids[1] = freshId;
+            ctx.storage.set("post_fresh_registered", String(freshId > 0));
+        }});
+
+        // Event 201: free a slot while bridge.watch_media is configured to fail; handler must be removed.
+        ctx.slots.onEvent(201, () => {{
+            ctx.host.media.unwatch(ids[2]);
+            const beforeFailKeys = Object.keys(globalThis.__sunrise_ui_handlers).length;
+            let failErr = "";
+            try {{
+                ctx.host.media.watch("spotify", () => {{}});
+            }} catch (e) {{
+                failErr = String(e);
+            }}
+            const afterFailKeys = Object.keys(globalThis.__sunrise_ui_handlers).length;
+            ctx.storage.set("bridge_fail_err", failErr);
+            ctx.storage.set("bridge_fail_keys_cleaned", String(beforeFailKeys === afterFailKeys));
+        }});
+    }}
+}};
+"#
+    );
+
+    let perms = PluginPermission::MEDIA_CONTROL
+        | PluginPermission::STORAGE_KV
+        | PluginPermission::UI_SLOTS;
+    runtime
+        .load_js_plugin(manifest("media-quota", false, perms), &source, "media_quota.js")
+        .expect("load media-quota plugin");
+
+    let kv = |key: &str| {
+        bridge
+            .kv
+            .lock()
+            .get(&("media-quota".to_owned(), key.to_owned()))
+            .cloned()
+            .unwrap_or_default()
+    };
+
+    assert_eq!(kv("staging_success"), max.to_string());
+    assert_eq!(kv("staging_quota_errs"), (500 - max).to_string());
+    assert_eq!(kv("staging_handlers_after"), "0");
+    assert_eq!(
+        bridge.media_watches.lock().len(),
+        max,
+        "bridge must hold at most MAX_MEDIA_WATCHERS_PER_PLUGIN watches"
+    );
+
+    runtime
+        .dispatch_ui_event("media-quota", 200, UiEvent::Click)
+        .expect("dispatch event 200");
+    assert!(
+        kv("post_over_err").contains("quota exceeded"),
+        "got: {}",
+        kv("post_over_err")
+    );
+    assert_eq!(kv("post_over_keys_unchanged"), "true");
+    assert_eq!(kv("post_fresh_registered"), "true");
+
+    bridge
+        .fail_media_watch
+        .store(true, std::sync::atomic::Ordering::Release);
+    runtime
+        .dispatch_ui_event("media-quota", 201, UiEvent::Click)
+        .expect("dispatch event 201");
+    assert!(
+        kv("bridge_fail_err").contains("injected media watch failure"),
+        "got: {}",
+        kv("bridge_fail_err")
+    );
+    assert_eq!(
+        kv("bridge_fail_keys_cleaned"),
+        "true",
+        "JS handler entry must be removed when bridge.watch_media fails"
+    );
+
+    runtime.unload_plugin("media-quota").expect("unload");
+    assert!(
+        bridge.media_watches.lock().is_empty(),
+        "unloading plugin must remove all plugin-owned media watches"
+    );
+}

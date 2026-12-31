@@ -8,7 +8,10 @@ use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
-use sunrise_abi::{DisplayValue, NodeId, StyleProps, TaffyPatch, UiNode, VisualStylePatch};
+use sunrise_abi::{
+    BridgeError, DisplayValue, MAX_GUI_MUTATION_RULES_PER_PLUGIN, NodeId, StyleProps, TaffyPatch,
+    UiNode, VisualStylePatch,
+};
 
 use crate::decorate::{HostTree, fill_host_div, global_decorations};
 use crate::ffi_guard::{
@@ -410,12 +413,46 @@ impl GuiMutationEngine {
         result
     }
 
-    pub fn register_rule(&self, rule: GuiMutationRule) {
+    fn try_change<T, E>(
+        &self,
+        change: impl FnOnce(&mut FxHashMap<(String, String), Arc<GuiMutationRule>>) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let mut rules = self.rules.write();
+        let result = change(&mut rules)?;
+        let has_rules = rules.values().any(|rule| rule.enabled);
+        if !has_rules {
+            self.filter.clear();
+        }
+        for rule in rules.values().filter(|rule| rule.enabled) {
+            rule.selector.let_through(&self.filter);
+        }
+        self.has_rules.store(has_rules, Ordering::Release);
+        DOM_MUTATIONS_ACTIVE.store(has_rules, Ordering::Release);
+        self.version.fetch_add(1, Ordering::Release);
+        Ok(result)
+    }
+
+    pub fn register_rule(&self, rule: GuiMutationRule) -> Result<(), BridgeError> {
         let rule = Arc::new(rule);
-        self.change(|rules| {
-            rules.insert((rule.plugin_id.clone(), rule.rule_id.clone()), rule.clone())
-        });
+        self.try_change(|rules| {
+            let key = (rule.plugin_id.clone(), rule.rule_id.clone());
+            if !rules.contains_key(&key) {
+                let active = rules
+                    .values()
+                    .filter(|existing| existing.plugin_id == rule.plugin_id)
+                    .count();
+                if active >= MAX_GUI_MUTATION_RULES_PER_PLUGIN {
+                    return Err(BridgeError::QuotaExceeded(format!(
+                        "plugin {} exceeded max active GUI mutation rule count of {MAX_GUI_MUTATION_RULES_PER_PLUGIN}",
+                        rule.plugin_id
+                    )));
+                }
+            }
+            rules.insert(key, rule.clone());
+            Ok(())
+        })?;
         crate::sidebar::rule_changed(&rule);
+        Ok(())
     }
 
     pub fn unregister_rule(&self, plugin_id: &str, rule_id: &str) -> bool {
@@ -1389,14 +1426,16 @@ mod tests {
     fn a_look_stays_when_discord_draws_again_without_a_new_frame() {
         let engine = GuiMutationEngine::new();
         let taken = |op: GuiMutationOp| {
-            engine.register_rule(GuiMutationRule {
-                rule_id: "test".to_owned(),
-                plugin_id: "test".to_owned(),
-                selector: ElementSelector::parse("#dm-avatar-7"),
-                op,
-                priority: 0,
-                enabled: true,
-            });
+            engine
+                .register_rule(GuiMutationRule {
+                    rule_id: "test".to_owned(),
+                    plugin_id: "test".to_owned(),
+                    selector: ElementSelector::parse("#dm-avatar-7"),
+                    op,
+                    priority: 0,
+                    enabled: true,
+                })
+                .unwrap();
             engine.on_frame_end();
             [(); 3].map(|()| engine.take_rules_for_div("dm-avatar-7", 0x1000).len())
         };
@@ -1408,22 +1447,26 @@ mod tests {
     #[test]
     fn overview_distinguishes_unmatched_rules_from_matched_but_undrawn_hosts() {
         let engine = GuiMutationEngine::new();
-        engine.register_rule(GuiMutationRule {
-            rule_id: "seen".to_owned(),
-            plugin_id: "test".to_owned(),
-            selector: ElementSelector::parse("#account-row"),
-            op: GuiMutationOp::Append { root: 1, nodes: Vec::new() },
-            priority: 0,
-            enabled: true,
-        });
-        engine.register_rule(GuiMutationRule {
-            rule_id: "unseen".to_owned(),
-            plugin_id: "test".to_owned(),
-            selector: ElementSelector::parse("#missing-row"),
-            op: GuiMutationOp::Append { root: 1, nodes: Vec::new() },
-            priority: 0,
-            enabled: true,
-        });
+        engine
+            .register_rule(GuiMutationRule {
+                rule_id: "seen".to_owned(),
+                plugin_id: "test".to_owned(),
+                selector: ElementSelector::parse("#account-row"),
+                op: GuiMutationOp::Append { root: 1, nodes: Vec::new() },
+                priority: 0,
+                enabled: true,
+            })
+            .unwrap();
+        engine
+            .register_rule(GuiMutationRule {
+                rule_id: "unseen".to_owned(),
+                plugin_id: "test".to_owned(),
+                selector: ElementSelector::parse("#missing-row"),
+                op: GuiMutationOp::Append { root: 1, nodes: Vec::new() },
+                priority: 0,
+                enabled: true,
+            })
+            .unwrap();
         let mut plan = NodePlan::default();
         engine.plan_node(&[("account-row", true)], &mut plan);
         let mut plan = NodePlan::default();
@@ -1549,7 +1592,7 @@ mod tests {
     #[test]
     fn non_matching_div_skips_drawing_lock_and_rebuild_in_take_rules_and_match_element_id() {
         let engine = GuiMutationEngine::new();
-        engine.register_rule(rule_for("exact", "#channel-header-bar"));
+        engine.register_rule(rule_for("exact", "#channel-header-bar")).unwrap();
 
         let non_matching = "unrelated-sidebar-item";
         assert!(
@@ -1582,7 +1625,7 @@ mod tests {
     fn name_filter_handles_all_selector_kinds_with_no_false_negatives() {
         // Long prefix (>= 4 bytes): filters out non-matching names before locking.
         let engine = GuiMutationEngine::new();
-        engine.register_rule(rule_for("prefix", r#"[id^="message-item-"]"#));
+        engine.register_rule(rule_for("prefix", r#"[id^="message-item-"]"#)).unwrap();
         let miss = "guild-sidebar-row";
         assert!(!engine.filter().may_have(miss.as_bytes()));
         assert!(engine.take_rules_for_div(miss, 0x1000).is_empty());
@@ -1600,7 +1643,7 @@ mod tests {
         ];
         for (id, selector, matching, non_matching) in cases {
             let engine = GuiMutationEngine::new();
-            engine.register_rule(rule_for(id, selector));
+            engine.register_rule(rule_for(id, selector)).unwrap();
             assert!(
                 engine.filter().may_have(matching.as_bytes()),
                 "{id}: matching name must pass NameFilter"
@@ -1635,16 +1678,18 @@ mod tests {
 
         assert!(!may_have_div_additions("anything", Some(&engine), &decorations));
 
-        engine.register_rule(rule_for("exact", "#channel-header-bar"));
+        engine.register_rule(rule_for("exact", "#channel-header-bar")).unwrap();
         assert!(may_have_div_additions("channel-header-bar", Some(&engine), &decorations));
         assert!(!may_have_div_additions("unrelated-sidebar-item", Some(&engine), &decorations));
 
-        decorations.add(DecoratorSpec {
-            plugin_id: "test".to_owned(),
-            handler_id: 1,
-            prefix: "message-username-".to_owned(),
-            place: DecorationPlace::End,
-        });
+        decorations
+            .add(DecoratorSpec {
+                plugin_id: "test".to_owned(),
+                handler_id: 1,
+                prefix: "message-username-".to_owned(),
+                place: DecorationPlace::End,
+            })
+            .unwrap();
         assert!(may_have_div_additions(
             "message-username-123456789012345",
             Some(&engine),
@@ -1652,5 +1697,44 @@ mod tests {
         ));
         assert!(!may_have_div_additions("unrelated-sidebar-item", Some(&engine), &decorations));
         assert!(HostId::parse("snr-r1").is_some());
+    }
+
+    #[test]
+    fn register_rule_enforces_per_plugin_quota_and_allows_in_place_updates() {
+        let engine = GuiMutationEngine::new();
+        for i in 0..MAX_GUI_MUTATION_RULES_PER_PLUGIN {
+            engine
+                .register_rule(rule_for(&format!("r-{i}"), &format!("#target-{i}")))
+                .expect("within quota");
+        }
+        let version_at_cap = engine.version.load(Ordering::Acquire);
+
+        // Updating an existing (plugin_id, rule_id) must succeed.
+        engine
+            .register_rule(rule_for("r-0", "#updated-target"))
+            .expect("in-place update should succeed");
+        assert_eq!(engine.rule_count(), MAX_GUI_MUTATION_RULES_PER_PLUGIN);
+
+        let version_after_update = engine.version.load(Ordering::Acquire);
+        assert!(version_after_update > version_at_cap);
+
+        // Inserting a new rule past the cap must fail without bumping version.
+        let err = engine
+            .register_rule(rule_for("r-overflow", "#overflow"))
+            .expect_err("overflow rule should be rejected");
+        assert!(matches!(err, BridgeError::QuotaExceeded(_)));
+        assert_eq!(engine.rule_count(), MAX_GUI_MUTATION_RULES_PER_PLUGIN);
+        assert_eq!(engine.version.load(Ordering::Acquire), version_after_update);
+
+        // Another plugin has its own independent quota.
+        let mut other = rule_for("r-0", "#other");
+        other.plugin_id = "other-plugin".to_owned();
+        engine.register_rule(other).expect("separate plugin should succeed");
+
+        // Removing a rule frees a slot for the original plugin.
+        assert!(engine.unregister_rule("test", "r-0"));
+        engine
+            .register_rule(rule_for("r-overflow", "#overflow"))
+            .expect("slot freed after unregister");
     }
 }

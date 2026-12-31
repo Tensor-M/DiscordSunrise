@@ -2,6 +2,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::bridge::BridgeError;
 
+/// Maximum number of active media watchers a single plugin may register concurrently.
+pub const MAX_MEDIA_WATCHERS_PER_PLUGIN: usize = 16;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MediaApp {
     Spotify,

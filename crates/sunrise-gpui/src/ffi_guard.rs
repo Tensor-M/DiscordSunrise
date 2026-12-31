@@ -17,6 +17,9 @@ pub const MAX_VALID_USER_PTR: usize = 0x7FFF_FFFE_FFFF;
 /// Hard upper bound on UTF-16 code units scanned from Windows clipboard memory.
 pub const MAX_CLIPBOARD_UTF16_UNITS: usize = 1_048_576;
 
+/// Byte size of a Phoenix `SharedString` header (`[u8; 24]`).
+pub const PHOENIX_SHARED_STRING_HEADER_SIZE: usize = 24;
+
 /// Tag byte for a Phoenix 24-byte `SharedString` backed by a `&'static str`.
 pub const PHOENIX_SHARED_STRING_STATIC_TAG: u8 = 24;
 
@@ -251,6 +254,7 @@ pub unsafe fn read_phoenix_shared_string_bytes<'a>(
     max_len: usize,
 ) -> Option<&'a [u8]> {
     let base = ptr as usize;
+    checked_user_add(base, PHOENIX_SHARED_STRING_HEADER_SIZE - 1)?;
     let tag = unsafe { checked_read_at::<u8>(base, 0) }?;
     if tag < PHOENIX_SHARED_STRING_STATIC_TAG {
         let len = tag as usize;
@@ -640,8 +644,20 @@ mod tests {
         arc_hdr[8..16].copy_from_slice(&(MIN_VALID_USER_PTR - 8).to_le_bytes());
         assert_eq!(unsafe { read_phoenix_shared_string(arc_hdr.as_ptr()) }, None);
 
-        // Null / out-of-range header pointers rejected.
+        // Null / out-of-range / boundary-straddling header pointers rejected without dereferencing.
         assert_eq!(unsafe { read_phoenix_shared_string(std::ptr::null()) }, None);
+        assert_eq!(
+            unsafe { read_phoenix_shared_string(MAX_VALID_USER_PTR as *const u8) },
+            None
+        );
+        assert_eq!(
+            unsafe {
+                read_phoenix_shared_string(
+                    (MAX_VALID_USER_PTR - (PHOENIX_SHARED_STRING_HEADER_SIZE - 2)) as *const u8,
+                )
+            },
+            None
+        );
         assert_eq!(
             unsafe { read_phoenix_shared_string((MAX_VALID_USER_PTR + 1) as *const u8) },
             None

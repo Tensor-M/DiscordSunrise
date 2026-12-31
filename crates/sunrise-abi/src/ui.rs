@@ -564,6 +564,12 @@ impl GuiSelector {
         (!cleaned.is_empty()).then(|| Self::Exact(cleaned.to_owned()))
     }
 
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Exact(s) | Self::Prefix(s) | Self::Contains(s) => s.as_str(),
+        }
+    }
+
     pub fn matches(&self, element_id: &str) -> bool {
         match self {
             Self::Exact(want) => element_id == want,
@@ -590,6 +596,386 @@ pub struct GuiMutationRule {
     pub plugin_id: String,
     pub selector: GuiSelector,
     pub action: GuiMutationAction,
+}
+
+pub const MAX_GUI_MUTATION_RULES_PER_PLUGIN: usize = 256;
+pub const MAX_GUI_RULE_ID_LEN: usize = 128;
+pub const MAX_GUI_SELECTOR_LEN: usize = 256;
+pub const MAX_GUI_INSERT_BEFORE_NAME_LEN: usize = 256;
+pub const MAX_GUI_MUTATION_NODES_PER_RULE: usize = 256;
+pub const MAX_GUI_MUTATION_TREE_DEPTH: usize = 32;
+pub const MAX_GUI_MUTATION_JSON_BYTES: usize = 256 * 1024;
+pub const MAX_GUI_MUTATION_STYLE_JSON_BYTES: usize = 16 * 1024;
+pub const MAX_GUI_MUTATION_PAYLOAD_BYTES: usize = 256 * 1024;
+const MAX_GUI_STYLE_NESTING_DEPTH: usize = 4;
+
+/// Validates a raw GUI selector string before parsing.
+pub fn validate_gui_selector_raw(raw: &str) -> Result<(), BridgeError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(BridgeError::InvalidArgument(
+            "gui selector must not be empty or whitespace-only".to_owned(),
+        ));
+    }
+    if raw.len() > MAX_GUI_SELECTOR_LEN {
+        return Err(BridgeError::InvalidArgument(format!(
+            "gui selector exceeds maximum length of {MAX_GUI_SELECTOR_LEN} bytes (got {} bytes)",
+            raw.len()
+        )));
+    }
+    if raw.chars().any(char::is_control) {
+        return Err(BridgeError::InvalidArgument(
+            "gui selector must not contain control characters".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Validates a GUI mutation `rule_id`.
+pub fn validate_gui_rule_id(rule_id: &str) -> Result<(), BridgeError> {
+    if rule_id.trim().is_empty() {
+        return Err(BridgeError::InvalidArgument(
+            "gui mutation rule_id must not be empty or whitespace-only".to_owned(),
+        ));
+    }
+    if rule_id.len() > MAX_GUI_RULE_ID_LEN {
+        return Err(BridgeError::InvalidArgument(format!(
+            "gui mutation rule_id exceeds maximum length of {MAX_GUI_RULE_ID_LEN} bytes (got {} bytes)",
+            rule_id.len()
+        )));
+    }
+    if rule_id.chars().any(char::is_control) {
+        return Err(BridgeError::InvalidArgument(format!(
+            "gui mutation rule_id must not contain control characters: {rule_id:?}"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_style_props(style: &StyleProps, depth: usize, total_bytes: &mut usize) -> Result<(), BridgeError> {
+    if depth > MAX_GUI_STYLE_NESTING_DEPTH {
+        return Err(BridgeError::InvalidArgument(format!(
+            "gui mutation style nesting exceeds maximum depth of {MAX_GUI_STYLE_NESTING_DEPTH}"
+        )));
+    }
+    let color_bytes = |c: &Option<ColorValue>| match c {
+        Some(ColorValue::Token(s)) => s.len(),
+        _ => 0,
+    };
+    *total_bytes = total_bytes
+        .saturating_add(color_bytes(&style.bg))
+        .saturating_add(color_bytes(&style.fg))
+        .saturating_add(color_bytes(&style.border_color))
+        .saturating_add(style.align_items.as_deref().map_or(0, str::len))
+        .saturating_add(style.justify_content.as_deref().map_or(0, str::len))
+        .saturating_add(style.overflow.as_deref().map_or(0, str::len))
+        .saturating_add(style.cursor.as_deref().map_or(0, str::len));
+    if *total_bytes > MAX_GUI_MUTATION_PAYLOAD_BYTES {
+        return Err(BridgeError::InvalidArgument(format!(
+            "gui mutation payload exceeds maximum size of {MAX_GUI_MUTATION_PAYLOAD_BYTES} bytes"
+        )));
+    }
+    if let Some(hover) = &style.hover {
+        validate_style_props(hover, depth + 1, total_bytes)?;
+    }
+    if let Some(focus) = &style.focus {
+        validate_style_props(focus, depth + 1, total_bytes)?;
+    }
+    Ok(())
+}
+
+fn estimate_widget_bytes(widget: &WidgetType) -> usize {
+    match widget {
+        WidgetType::Box
+        | WidgetType::Row
+        | WidgetType::Column
+        | WidgetType::ScrollView
+        | WidgetType::Spacer
+        | WidgetType::Divider
+        | WidgetType::Toggle(_)
+        | WidgetType::Slider { .. }
+        | WidgetType::Spinner { .. }
+        | WidgetType::Clock(_)
+        | WidgetType::TimeBar { .. } => 0,
+        WidgetType::Text(s)
+        | WidgetType::Icon(s)
+        | WidgetType::Badge(s)
+        | WidgetType::Tooltip(s)
+        | WidgetType::Markdown(s) => s.len(),
+        WidgetType::Image { url, .. } => url.len(),
+        WidgetType::Button { label, variant, .. } => label.len().saturating_add(variant.len()),
+        WidgetType::Input { value, placeholder, .. } => {
+            value.len().saturating_add(placeholder.len())
+        }
+        WidgetType::Select { selected, options } => options
+            .iter()
+            .fold(selected.len(), |acc, (k, v)| {
+                acc.saturating_add(k.len()).saturating_add(v.len())
+            }),
+        WidgetType::CodeBlock { language, code } => language.len().saturating_add(code.len()),
+        WidgetType::Checkbox { label, .. } | WidgetType::Progress { label, .. } => {
+            label.as_deref().map_or(0, str::len)
+        }
+        WidgetType::Radio { value, label, .. } => {
+            value.len().saturating_add(label.as_deref().map_or(0, str::len))
+        }
+        WidgetType::Tabs { active, items } => items.iter().fold(active.len(), |acc, item| {
+            acc.saturating_add(item.id.len())
+                .saturating_add(item.label.len())
+                .saturating_add(item.badge.as_deref().map_or(0, str::len))
+        }),
+        WidgetType::Card { title, subtitle, .. } => title
+            .as_deref()
+            .map_or(0, str::len)
+            .saturating_add(subtitle.as_deref().map_or(0, str::len)),
+    }
+}
+
+fn measure_node_depth(
+    id: NodeId,
+    current_depth: usize,
+    map: &BTreeMap<NodeId, &UiNode>,
+    visiting: &mut BTreeSet<NodeId>,
+    memo: &mut BTreeMap<NodeId, usize>,
+) -> Result<usize, BridgeError> {
+    if current_depth > MAX_GUI_MUTATION_TREE_DEPTH {
+        return Err(BridgeError::InvalidArgument(format!(
+            "gui mutation node tree exceeds maximum depth of {MAX_GUI_MUTATION_TREE_DEPTH}"
+        )));
+    }
+    if let Some(&subtree_depth) = memo.get(&id) {
+        if current_depth.saturating_sub(1).saturating_add(subtree_depth) > MAX_GUI_MUTATION_TREE_DEPTH {
+            return Err(BridgeError::InvalidArgument(format!(
+                "gui mutation node tree exceeds maximum depth of {MAX_GUI_MUTATION_TREE_DEPTH}"
+            )));
+        }
+        return Ok(subtree_depth);
+    }
+    if !visiting.insert(id) {
+        return Err(BridgeError::InvalidArgument(format!(
+            "gui mutation node tree contains a cycle at node {id}"
+        )));
+    }
+    let mut max_child_depth = 0usize;
+    if let Some(node) = map.get(&id) {
+        for &child_id in &node.children {
+            let child_depth =
+                measure_node_depth(child_id, current_depth + 1, map, visiting, memo)?;
+            if child_depth > max_child_depth {
+                max_child_depth = child_depth;
+            }
+        }
+    }
+    visiting.remove(&id);
+    let subtree_depth = 1 + max_child_depth;
+    if current_depth.saturating_sub(1).saturating_add(subtree_depth) > MAX_GUI_MUTATION_TREE_DEPTH {
+        return Err(BridgeError::InvalidArgument(format!(
+            "gui mutation node tree exceeds maximum depth of {MAX_GUI_MUTATION_TREE_DEPTH}"
+        )));
+    }
+    memo.insert(id, subtree_depth);
+    Ok(subtree_depth)
+}
+
+fn validate_gui_mutation_nodes(nodes: &[UiNode]) -> Result<(), BridgeError> {
+    if nodes.len() > MAX_GUI_MUTATION_NODES_PER_RULE {
+        return Err(BridgeError::InvalidArgument(format!(
+            "gui mutation rule exceeds maximum node count of {MAX_GUI_MUTATION_NODES_PER_RULE} (got {})",
+            nodes.len()
+        )));
+    }
+    let mut total_bytes = 0usize;
+    let mut map: BTreeMap<NodeId, &UiNode> = BTreeMap::new();
+    for node in nodes {
+        map.insert(node.id, node);
+        total_bytes = total_bytes
+            .saturating_add(64)
+            .saturating_add(estimate_widget_bytes(&node.widget_type))
+            .saturating_add(node.classes.iter().map(String::len).sum::<usize>())
+            .saturating_add(node.children.len().saturating_mul(std::mem::size_of::<NodeId>()))
+            .saturating_add(node.key.as_deref().map_or(0, str::len))
+            .saturating_add(node.tooltip.as_deref().map_or(0, str::len))
+            .saturating_add(match &node.bind {
+                Some(BindTarget::Setting { plugin_id, key }) => {
+                    plugin_id.len().saturating_add(key.len())
+                }
+                Some(BindTarget::Local { surface_id, key }) => {
+                    surface_id.len().saturating_add(key.len())
+                }
+                None => 0,
+            });
+        if total_bytes > MAX_GUI_MUTATION_PAYLOAD_BYTES {
+            return Err(BridgeError::InvalidArgument(format!(
+                "gui mutation payload exceeds maximum size of {MAX_GUI_MUTATION_PAYLOAD_BYTES} bytes"
+            )));
+        }
+        validate_style_props(&node.style, 0, &mut total_bytes)?;
+    }
+
+    let mut visiting = BTreeSet::new();
+    let mut memo = BTreeMap::new();
+    for node in nodes {
+        measure_node_depth(node.id, 1, &map, &mut visiting, &mut memo)?;
+    }
+    Ok(())
+}
+
+/// Validates a `GuiMutationRule` before staging or registration.
+pub fn validate_gui_mutation_rule(rule: &GuiMutationRule) -> Result<(), BridgeError> {
+    if rule.plugin_id.trim().is_empty() || rule.plugin_id.chars().any(char::is_control) {
+        return Err(BridgeError::InvalidArgument(format!(
+            "invalid plugin_id for gui mutation rule: {:?}",
+            rule.plugin_id
+        )));
+    }
+    validate_gui_rule_id(&rule.rule_id)?;
+    let selector_text = rule.selector.as_str();
+    if selector_text.trim().is_empty() {
+        return Err(BridgeError::InvalidArgument(
+            "gui selector must not be empty or whitespace-only".to_owned(),
+        ));
+    }
+    if selector_text.len() > MAX_GUI_SELECTOR_LEN {
+        return Err(BridgeError::InvalidArgument(format!(
+            "gui selector exceeds maximum length of {MAX_GUI_SELECTOR_LEN} bytes (got {} bytes)",
+            selector_text.len()
+        )));
+    }
+    if selector_text.chars().any(char::is_control) {
+        return Err(BridgeError::InvalidArgument(
+            "gui selector must not contain control characters".to_owned(),
+        ));
+    }
+    match &rule.action {
+        GuiMutationAction::Prepend { nodes, .. }
+        | GuiMutationAction::Append { nodes, .. }
+        | GuiMutationAction::ReplaceChildren { nodes, .. } => {
+            validate_gui_mutation_nodes(nodes)?;
+        }
+        GuiMutationAction::InsertBefore { name, nodes, .. } => {
+            if name.trim().is_empty() {
+                return Err(BridgeError::InvalidArgument(
+                    "insertBefore needs a name".to_owned(),
+                ));
+            }
+            if name.len() > MAX_GUI_INSERT_BEFORE_NAME_LEN {
+                return Err(BridgeError::InvalidArgument(format!(
+                    "insertBefore target name exceeds maximum length of {MAX_GUI_INSERT_BEFORE_NAME_LEN} bytes (got {} bytes)",
+                    name.len()
+                )));
+            }
+            if name.chars().any(char::is_control) {
+                return Err(BridgeError::InvalidArgument(
+                    "insertBefore target name must not contain control characters".to_owned(),
+                ));
+            }
+            validate_gui_mutation_nodes(nodes)?;
+        }
+        GuiMutationAction::PatchStyle { style } => {
+            let mut total_bytes = 0usize;
+            validate_style_props(style, 0, &mut total_bytes)?;
+        }
+        GuiMutationAction::RemoveChildren | GuiMutationAction::Hide => {}
+    }
+    Ok(())
+}
+
+/// Staged GUI mutation rule operation used when validating quotas during plugin staging.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuiMutationQuotaOp<'a> {
+    Upsert(&'a str),
+    Remove(&'a str),
+    ClearAll,
+}
+
+/// Tracks per-plugin active GUI mutation rule IDs to enforce `MAX_GUI_MUTATION_RULES_PER_PLUGIN`.
+#[derive(Debug, Default)]
+pub struct PluginGuiMutationQuotaTracker {
+    plugins: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl PluginGuiMutationQuotaTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Checks whether `rule` is valid and within the per-plugin active rule quota without mutating state.
+    pub fn check_can_upsert(&self, rule: &GuiMutationRule) -> Result<(), BridgeError> {
+        validate_gui_mutation_rule(rule)?;
+        let Some(active_ids) = self.plugins.get(&rule.plugin_id) else {
+            return Ok(());
+        };
+        if !active_ids.contains(&rule.rule_id)
+            && active_ids.len() >= MAX_GUI_MUTATION_RULES_PER_PLUGIN
+        {
+            return Err(BridgeError::QuotaExceeded(format!(
+                "plugin {} exceeded max active GUI mutation rule count of {MAX_GUI_MUTATION_RULES_PER_PLUGIN}",
+                rule.plugin_id
+            )));
+        }
+        Ok(())
+    }
+
+    /// Checks whether staging `rule` on top of `staged_ops` stays within the active rule quota.
+    ///
+    /// Active counts are computed from `staged_ops` alone because staging runs before the previous
+    /// plugin instance retires and clears its active GUI mutation rules.
+    pub fn check_staged_upsert<'a>(
+        &self,
+        plugin_id: &str,
+        staged_ops: impl IntoIterator<Item = GuiMutationQuotaOp<'a>>,
+        rule: &GuiMutationRule,
+    ) -> Result<(), BridgeError> {
+        validate_gui_mutation_rule(rule)?;
+        let mut active: BTreeSet<&str> = BTreeSet::new();
+        for op in staged_ops {
+            match op {
+                GuiMutationQuotaOp::Upsert(id) => {
+                    active.insert(id);
+                }
+                GuiMutationQuotaOp::Remove(id) => {
+                    active.remove(id);
+                }
+                GuiMutationQuotaOp::ClearAll => {
+                    active.clear();
+                }
+            }
+        }
+        if !active.contains(rule.rule_id.as_str())
+            && active.len() >= MAX_GUI_MUTATION_RULES_PER_PLUGIN
+        {
+            return Err(BridgeError::QuotaExceeded(format!(
+                "plugin {plugin_id} exceeded max active GUI mutation rule count of {MAX_GUI_MUTATION_RULES_PER_PLUGIN}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Records a successfully upserted GUI mutation rule for `plugin_id`.
+    pub fn record_upserted(&mut self, plugin_id: &str, rule_id: String) {
+        self.plugins
+            .entry(plugin_id.to_owned())
+            .or_default()
+            .insert(rule_id);
+    }
+
+    /// Records removal of a GUI mutation rule, freeing its active slot.
+    pub fn record_removed(&mut self, plugin_id: &str, rule_id: &str) {
+        if let Some(active_ids) = self.plugins.get_mut(plugin_id) {
+            active_ids.remove(rule_id);
+        }
+    }
+
+    /// Clears active GUI mutation rules on plugin unload or `clearAll`.
+    pub fn clear_active(&mut self, plugin_id: &str) {
+        if let Some(active_ids) = self.plugins.get_mut(plugin_id) {
+            active_ids.clear();
+        }
+    }
+
+    pub fn active_count(&self, plugin_id: &str) -> usize {
+        self.plugins.get(plugin_id).map_or(0, BTreeSet::len)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -872,6 +1258,10 @@ mod id_text {
     }
 }
 
+pub const MAX_CONTEXT_MENU_ITEMS_PER_PLUGIN: usize = 16;
+pub const MAX_CONTEXT_MENU_STRING_LEN: usize = 512;
+pub const MAX_CONTEXT_MENU_MENUS: usize = 16;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContextMenuItemSpec {
     pub item_id: String,
@@ -887,6 +1277,41 @@ pub struct ContextMenuItemSpec {
     #[serde(default)]
     pub has_filter: bool,
     pub handler_id: HandlerId,
+}
+
+impl ContextMenuItemSpec {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.plugin_id.len() > MAX_CONTEXT_MENU_STRING_LEN {
+            return Err(format!(
+                "context menu plugin_id exceeds maximum length of {MAX_CONTEXT_MENU_STRING_LEN} bytes"
+            ));
+        }
+        if self.item_id.trim().is_empty() {
+            return Err("a menu item needs an item_id".to_owned());
+        }
+        if self.item_id.len() > MAX_CONTEXT_MENU_STRING_LEN {
+            return Err(format!(
+                "context menu item_id exceeds maximum length of {MAX_CONTEXT_MENU_STRING_LEN} bytes"
+            ));
+        }
+        if self.label.trim().is_empty() {
+            return Err("a menu item needs a label".to_owned());
+        }
+        if self.label.len() > MAX_CONTEXT_MENU_STRING_LEN {
+            return Err(format!(
+                "context menu label exceeds maximum length of {MAX_CONTEXT_MENU_STRING_LEN} bytes"
+            ));
+        }
+        if self.menus.is_empty() {
+            return Err("a menu item needs a label and a menu".to_owned());
+        }
+        if self.menus.len() > MAX_CONTEXT_MENU_MENUS {
+            return Err(format!(
+                "context menu menus exceeds maximum of {MAX_CONTEXT_MENU_MENUS} entries"
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -1156,5 +1581,242 @@ mod tests {
             tracker.check_staged_upsert("p", [], &brand_new),
             Err(BridgeError::QuotaExceeded(_))
         ));
+    }
+
+    fn make_gui_hide_rule(plugin_id: &str, rule_id: &str, selector: &str) -> GuiMutationRule {
+        GuiMutationRule {
+            rule_id: rule_id.to_owned(),
+            plugin_id: plugin_id.to_owned(),
+            selector: GuiSelector::Exact(selector.to_owned()),
+            action: GuiMutationAction::Hide,
+        }
+    }
+
+    #[test]
+    fn validates_gui_mutation_rule_limits() {
+        assert!(validate_gui_selector_raw("#chatbar").is_ok());
+        assert!(validate_gui_selector_raw(&"a".repeat(MAX_GUI_SELECTOR_LEN)).is_ok());
+        assert!(matches!(
+            validate_gui_selector_raw(&"a".repeat(MAX_GUI_SELECTOR_LEN + 1)),
+            Err(BridgeError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            validate_gui_selector_raw("   "),
+            Err(BridgeError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            validate_gui_selector_raw("#bad\0sel"),
+            Err(BridgeError::InvalidArgument(_))
+        ));
+
+        // Oversized rule_id
+        let long_id = make_gui_hide_rule("plug", &"r".repeat(MAX_GUI_RULE_ID_LEN + 1), "chatbar");
+        assert!(matches!(
+            validate_gui_mutation_rule(&long_id),
+            Err(BridgeError::InvalidArgument(_))
+        ));
+
+        // Oversized selector
+        let long_sel = make_gui_hide_rule("plug", "r1", &"s".repeat(MAX_GUI_SELECTOR_LEN + 1));
+        assert!(matches!(
+            validate_gui_mutation_rule(&long_sel),
+            Err(BridgeError::InvalidArgument(_))
+        ));
+
+        // Oversized node count
+        let too_many_nodes: Vec<UiNode> = (0..=MAX_GUI_MUTATION_NODES_PER_RULE)
+            .map(|i| UiNode {
+                id: (i + 1) as NodeId,
+                widget_type: WidgetType::Text("x".to_owned()),
+                ..Default::default()
+            })
+            .collect();
+        let over_nodes = GuiMutationRule {
+            rule_id: "nodes".to_owned(),
+            plugin_id: "plug".to_owned(),
+            selector: GuiSelector::Exact("chatbar".to_owned()),
+            action: GuiMutationAction::Append {
+                root: Some(1),
+                nodes: too_many_nodes,
+            },
+        };
+        assert!(matches!(
+            validate_gui_mutation_rule(&over_nodes),
+            Err(BridgeError::InvalidArgument(_))
+        ));
+
+        // Excessive tree depth
+        let deep_nodes: Vec<UiNode> = (1..=(MAX_GUI_MUTATION_TREE_DEPTH as u32 + 1))
+            .map(|id| UiNode {
+                id,
+                widget_type: WidgetType::Box,
+                children: if id <= MAX_GUI_MUTATION_TREE_DEPTH as u32 {
+                    vec![id + 1]
+                } else {
+                    Vec::new()
+                },
+                ..Default::default()
+            })
+            .collect();
+        let deep_rule = GuiMutationRule {
+            rule_id: "deep".to_owned(),
+            plugin_id: "plug".to_owned(),
+            selector: GuiSelector::Exact("chatbar".to_owned()),
+            action: GuiMutationAction::Append {
+                root: Some(1),
+                nodes: deep_nodes,
+            },
+        };
+        assert!(matches!(
+            validate_gui_mutation_rule(&deep_rule),
+            Err(BridgeError::InvalidArgument(_))
+        ));
+
+        // Cyclic node graph
+        let cyclic_rule = GuiMutationRule {
+            rule_id: "cycle".to_owned(),
+            plugin_id: "plug".to_owned(),
+            selector: GuiSelector::Exact("chatbar".to_owned()),
+            action: GuiMutationAction::Append {
+                root: Some(1),
+                nodes: vec![
+                    UiNode {
+                        id: 1,
+                        widget_type: WidgetType::Box,
+                        children: vec![2],
+                        ..Default::default()
+                    },
+                    UiNode {
+                        id: 2,
+                        widget_type: WidgetType::Box,
+                        children: vec![1],
+                        ..Default::default()
+                    },
+                ],
+            },
+        };
+        assert!(matches!(
+            validate_gui_mutation_rule(&cyclic_rule),
+            Err(BridgeError::InvalidArgument(_))
+        ));
+
+        // Oversized payload bytes within node count cap
+        let huge_payload = GuiMutationRule {
+            rule_id: "huge".to_owned(),
+            plugin_id: "plug".to_owned(),
+            selector: GuiSelector::Exact("chatbar".to_owned()),
+            action: GuiMutationAction::Append {
+                root: Some(1),
+                nodes: vec![UiNode {
+                    id: 1,
+                    widget_type: WidgetType::Text("a".repeat(MAX_GUI_MUTATION_PAYLOAD_BYTES + 1)),
+                    ..Default::default()
+                }],
+            },
+        };
+        assert!(matches!(
+            validate_gui_mutation_rule(&huge_payload),
+            Err(BridgeError::InvalidArgument(_))
+        ));
+    }
+
+    #[test]
+    fn gui_mutation_quota_enforces_active_cap_updates_and_staged_removals() {
+        let mut tracker = PluginGuiMutationQuotaTracker::new();
+
+        for i in 0..MAX_GUI_MUTATION_RULES_PER_PLUGIN {
+            let rule = make_gui_hide_rule("p", &format!("rule-{i}"), "target");
+            tracker.check_can_upsert(&rule).unwrap();
+            tracker.record_upserted("p", rule.rule_id);
+        }
+        assert_eq!(tracker.active_count("p"), MAX_GUI_MUTATION_RULES_PER_PLUGIN);
+
+        // Updating an existing rule must succeed without consuming a new slot.
+        let update_existing = make_gui_hide_rule("p", "rule-0", "target-2");
+        tracker.check_can_upsert(&update_existing).unwrap();
+        tracker.record_upserted("p", update_existing.rule_id);
+        assert_eq!(tracker.active_count("p"), MAX_GUI_MUTATION_RULES_PER_PLUGIN);
+
+        // Exceeding active cap with a new rule must fail with QuotaExceeded.
+        let overflow = make_gui_hide_rule("p", "rule-overflow", "target");
+        assert!(matches!(
+            tracker.check_can_upsert(&overflow),
+            Err(BridgeError::QuotaExceeded(_))
+        ));
+
+        // Removing a rule frees a slot.
+        tracker.record_removed("p", "rule-0");
+        assert_eq!(tracker.active_count("p"), MAX_GUI_MUTATION_RULES_PER_PLUGIN - 1);
+        tracker.check_can_upsert(&overflow).unwrap();
+        tracker.record_upserted("p", overflow.rule_id.clone());
+
+        // Clearing active rules frees all slots.
+        tracker.clear_active("p");
+        assert_eq!(tracker.active_count("p"), 0);
+
+        // Staged ops account for removals and clearAll before checking the next upsert.
+        let ids: Vec<String> = (0..MAX_GUI_MUTATION_RULES_PER_PLUGIN)
+            .map(|i| format!("staged-{i}"))
+            .collect();
+        let mut ops: Vec<GuiMutationQuotaOp<'_>> = ids
+            .iter()
+            .map(|id| GuiMutationQuotaOp::Upsert(id.as_str()))
+            .collect();
+        let extra = make_gui_hide_rule("p", "staged-extra", "target");
+        assert!(matches!(
+            tracker.check_staged_upsert("p", ops.iter().copied(), &extra),
+            Err(BridgeError::QuotaExceeded(_))
+        ));
+
+        ops.push(GuiMutationQuotaOp::Remove("staged-0"));
+        assert!(tracker.check_staged_upsert("p", ops.iter().copied(), &extra).is_ok());
+
+        ops.push(GuiMutationQuotaOp::Upsert("staged-extra"));
+        ops.push(GuiMutationQuotaOp::ClearAll);
+        let after_clear = make_gui_hide_rule("p", "staged-after-clear", "target");
+        assert!(tracker.check_staged_upsert("p", ops.iter().copied(), &after_clear).is_ok());
+    }
+
+    #[test]
+    fn context_menu_item_spec_validate_enforces_required_fields_and_bounds() {
+        let base = ContextMenuItemSpec {
+            item_id: "item-1".to_owned(),
+            plugin_id: "plugin-a".to_owned(),
+            menus: vec![MenuType::Message],
+            label: "Inspect".to_owned(),
+            icon: Some("icon.svg".to_owned()),
+            danger: false,
+            disabled: false,
+            has_filter: false,
+            handler_id: 1,
+        };
+        assert!(base.validate().is_ok());
+
+        let max_str = "x".repeat(MAX_CONTEXT_MENU_STRING_LEN);
+        let at_limit = ContextMenuItemSpec {
+            item_id: max_str.clone(),
+            plugin_id: max_str.clone(),
+            menus: vec![MenuType::Message; MAX_CONTEXT_MENU_MENUS],
+            label: max_str.clone(),
+            icon: Some(max_str),
+            ..base.clone()
+        };
+        assert!(at_limit.validate().is_ok());
+
+        let too_long = "x".repeat(MAX_CONTEXT_MENU_STRING_LEN + 1);
+        for invalid in [
+            ContextMenuItemSpec { item_id: " ".to_owned(), ..base.clone() },
+            ContextMenuItemSpec { item_id: too_long.clone(), ..base.clone() },
+            ContextMenuItemSpec { plugin_id: too_long.clone(), ..base.clone() },
+            ContextMenuItemSpec { label: "  ".to_owned(), ..base.clone() },
+            ContextMenuItemSpec { label: too_long.clone(), ..base.clone() },
+            ContextMenuItemSpec { menus: Vec::new(), ..base.clone() },
+            ContextMenuItemSpec {
+                menus: vec![MenuType::Message; MAX_CONTEXT_MENU_MENUS + 1],
+                ..base.clone()
+            },
+        ] {
+            assert!(invalid.validate().is_err(), "expected invalid spec: {invalid:?}");
+        }
     }
 }

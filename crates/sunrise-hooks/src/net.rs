@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use parking_lot::RwLock;
 use sunrise_abi::{
     DispatchPhase, EndpointRuleAction, EndpointRuleSpec, HttpMethod,
-    normalize_endpoint_path,
+    MAX_ENDPOINT_RULES_PER_PLUGIN, normalize_endpoint_path, validate_endpoint_rule_spec,
 };
 
 use crate::allocator::global_allocator;
@@ -33,9 +33,24 @@ impl EndpointRuleRegistry {
         }
     }
 
-    pub fn upsert_rule(&mut self, rule: EndpointRuleSpec) {
+    pub fn upsert_rule(&mut self, rule: EndpointRuleSpec) -> Result<(), String> {
+        validate_endpoint_rule_spec(&rule)?;
         let key = (rule.plugin_id.clone(), rule.rule_id.clone());
+        if !self.rules.contains_key(&key) {
+            let count = self
+                .rules
+                .keys()
+                .filter(|(pid, _)| pid == &rule.plugin_id)
+                .count();
+            if count >= MAX_ENDPOINT_RULES_PER_PLUGIN {
+                return Err(format!(
+                    "plugin {} exceeded endpoint rule quota of {MAX_ENDPOINT_RULES_PER_PLUGIN}",
+                    rule.plugin_id
+                ));
+            }
+        }
         self.rules.insert(key, rule);
+        Ok(())
     }
 
     pub fn remove_rule(&mut self, plugin_id: &str, rule_id: &str) -> bool {
@@ -146,10 +161,12 @@ fn sync_typing_fast_path(reg: &EndpointRuleRegistry) {
     TYPING_DROP_RULE_ACTIVE.store(any_candidate, Ordering::Release);
 }
 
-pub fn upsert_endpoint_rule(rule: EndpointRuleSpec) {
+pub fn upsert_endpoint_rule(rule: EndpointRuleSpec) -> Result<(), String> {
+    validate_endpoint_rule_spec(&rule)?;
     let mut reg = ENDPOINT_RULES.write();
-    reg.upsert_rule(rule);
+    reg.upsert_rule(rule)?;
     sync_typing_fast_path(&reg);
+    Ok(())
 }
 
 pub fn remove_endpoint_rule(plugin_id: &str, rule_id: &str) -> bool {
@@ -442,7 +459,8 @@ mod tests {
             method: "POST".to_owned(),
             path_pattern: "/channels/*/typing".to_owned(),
             action: EndpointRuleAction::Drop,
-        });
+        })
+        .expect("install typing drop rule");
     }
 
     #[test]

@@ -86,7 +86,7 @@ use crate::slots::{BoundsTreeSnapshot, SlotRegistry, TemplateContextProvider};
 use crate::splicer::{PhoenixHostOps, SimulatedPhoenixHostOps, VNodeMaterializer};
 use crate::theme_colors::{ThemeColors, set_theme_colors, show_theme_soon};
 use crate::theme_rules::{THEME_RULES, theme_rules};
-use crate::underlay::UnderlayWallpaper;
+use crate::underlay::{UnderlayWallpaper, WallpaperSourceFingerprint};
 use crate::wndproc::{
     HotkeyAction, InputRouter, register_global_input_router, request_overlay_redraw,
     subclassed_hwnd,
@@ -124,6 +124,8 @@ pub struct GpuiSubsystem {
     ui_event_tx: Sender<(HandlerId, UiEvent)>,
     ui_event_rx: Receiver<(HandlerId, UiEvent)>,
     stylesheet_side_effects_count: AtomicU64,
+    wallpaper_source: Mutex<Option<WallpaperSourceFingerprint>>,
+    wallpaper_load_count: AtomicU64,
 }
 
 impl GpuiSubsystem {
@@ -158,6 +160,8 @@ impl GpuiSubsystem {
             ui_event_tx,
             ui_event_rx,
             stylesheet_side_effects_count: AtomicU64::new(0),
+            wallpaper_source: Mutex::new(None),
+            wallpaper_load_count: AtomicU64::new(0),
         }
     }
 
@@ -183,7 +187,7 @@ impl GpuiSubsystem {
                 d.lock().set_open(true);
             }
             if let Some(r) = router_weak.upgrade() {
-                r.lock().drawer_open = true;
+                r.lock().set_drawer_open(true);
             }
             set_live_overlay_active_fast(true);
             let hwnd = subclassed_hwnd().or_else(|| dcomp_weak.upgrade().and_then(|dc| dc.lock().hwnd()));
@@ -246,11 +250,11 @@ impl GpuiSubsystem {
         let picker_active = self.picker.lock().active;
         {
             let mut router = self.input_router.lock();
-            router.drawer_open = drawer_open;
+            router.set_drawer_open(drawer_open);
             router.drawer_rect = drawer_rect;
-            router.picker_active = picker_active;
+            router.set_picker_active(picker_active);
             if !drawer_open {
-                router.egui_wants_keyboard = false;
+                router.set_egui_wants_keyboard(false);
             }
         }
         let overlay_active = drawer_open || picker_active || has_fallback_batches;
@@ -272,8 +276,8 @@ impl GpuiSubsystem {
         self.drawer.lock().set_open(true);
         {
             let mut router = self.input_router.lock();
-            router.picker_active = false;
-            router.drawer_open = true;
+            router.set_picker_active(false);
+            router.set_drawer_open(true);
         }
         set_live_overlay_active_fast(true);
         self.sync_fast_path_flags();
@@ -293,11 +297,11 @@ impl GpuiSubsystem {
         }
         {
             let mut router = self.input_router.lock();
-            router.drawer_open = now_open;
+            router.set_drawer_open(now_open);
             if now_open {
-                router.picker_active = false;
+                router.set_picker_active(false);
             } else {
-                router.egui_wants_keyboard = false;
+                router.set_egui_wants_keyboard(false);
             }
         }
         set_live_overlay_active_fast(now_open || self.picker.lock().active);
@@ -401,45 +405,43 @@ impl GpuiSubsystem {
                 .build_overlay_fallback_batches(&mut tree, bounds_tree, template_ctx_provider)
         };
 
-        let events = {
+        let (pointer, events) = {
             let mut router = self.input_router.lock();
             router.set_hit_rects(hit_rects);
-            let pointer = router.pointer_pos;
-            let raw_events = router.drain_egui_events();
-            let picker_clicked_primary = raw_events.iter().any(|ev| {
-                matches!(
-                    ev,
-                    egui::Event::PointerButton {
-                        button: egui::PointerButton::Primary,
-                        pressed: true,
-                        ..
-                    }
-                )
-            });
-            let picker_clicked_secondary = raw_events.iter().any(|ev| {
-                matches!(
-                    ev,
-                    egui::Event::PointerButton {
-                        button: egui::PointerButton::Secondary,
-                        pressed: true,
-                        ..
-                    }
-                )
-            });
-            {
-                let tree = self.scope_tree.read();
-                let mut picker = self.picker.lock();
-                if picker.active {
-                    let _ = picker.update_hover_scaled(&tree, pointer.x, pointer.y, pixels_per_point);
-                    if picker_clicked_secondary {
-                        picker.set_active(false);
-                    } else if picker_clicked_primary {
-                        let _ = picker.pick_current(true);
-                    }
+            (router.pointer_pos, router.drain_egui_events())
+        };
+        let picker_clicked_primary = events.iter().any(|ev| {
+            matches!(
+                ev,
+                egui::Event::PointerButton {
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    ..
+                }
+            )
+        });
+        let picker_clicked_secondary = events.iter().any(|ev| {
+            matches!(
+                ev,
+                egui::Event::PointerButton {
+                    button: egui::PointerButton::Secondary,
+                    pressed: true,
+                    ..
+                }
+            )
+        });
+        {
+            let tree = self.scope_tree.read();
+            let mut picker = self.picker.lock();
+            if picker.active {
+                let _ = picker.update_hover_scaled(&tree, pointer.x, pointer.y, pixels_per_point);
+                if picker_clicked_secondary {
+                    picker.set_active(false);
+                } else if picker_clicked_primary {
+                    let _ = picker.pick_current(true);
                 }
             }
-            raw_events
-        };
+        }
 
         crate::theme_tokens::sync_live_tokens_if_changed();
         let tokens = self.seams.theme_tokens.read().clone();
@@ -473,7 +475,9 @@ impl GpuiSubsystem {
             });
             (out, ctx.wants_keyboard_input())
         };
-        self.input_router.lock().egui_wants_keyboard = wants_keyboard;
+        self.input_router
+            .lock()
+            .set_egui_wants_keyboard(wants_keyboard);
 
         if !egui_output.platform_output.copied_text.is_empty() {
             let _ = copy_text_to_windows_clipboard(&egui_output.platform_output.copied_text);
@@ -510,6 +514,14 @@ impl GpuiSubsystem {
         self.stylesheet_side_effects_count.load(Ordering::Relaxed)
     }
 
+    pub fn wallpaper_load_count(&self) -> u64 {
+        self.wallpaper_load_count.load(Ordering::Relaxed)
+    }
+
+    pub fn loaded_wallpaper_source(&self) -> Option<WallpaperSourceFingerprint> {
+        self.wallpaper_source.lock().clone()
+    }
+
     pub fn apply_merged_stylesheet_side_effects(&self) {
         self.stylesheet_side_effects_count
             .fetch_add(1, Ordering::Relaxed);
@@ -529,10 +541,36 @@ impl GpuiSubsystem {
             let raw = wp_spec.url_or_path.trim();
             if crate::underlay::is_safe_local_wallpaper_path(raw) {
                 let path = std::path::Path::new(raw);
-                if std::fs::metadata(path).is_ok_and(|meta| meta.is_file()) {
-                    if let Ok(loaded) = UnderlayWallpaper::load_from_path(path, wp_spec) {
-                        *self.underlay.write() = loaded;
-                        self.dcomp.lock().set_underlay_active(true);
+                if let Ok(meta) = std::fs::metadata(path) {
+                    if meta.is_file() {
+                        let incoming_fp = WallpaperSourceFingerprint::from_metadata(raw, &meta);
+                        let mut cache_hit = false;
+                        if let Some(ref fp) = incoming_fp {
+                            let cached = self.wallpaper_source.lock();
+                            if cached.as_ref() == Some(fp) {
+                                let mut wl = self.underlay.write();
+                                if !wl.frames.is_empty() {
+                                    wl.apply_spec_params(wp_spec);
+                                    cache_hit = true;
+                                }
+                            }
+                        }
+
+                        if cache_hit {
+                            self.dcomp.lock().set_underlay_active(true);
+                        } else {
+                            self.wallpaper_load_count.fetch_add(1, Ordering::Relaxed);
+                            match UnderlayWallpaper::load_from_path_with_fingerprint(path, wp_spec) {
+                                Ok((loaded, loaded_fp)) => {
+                                    let mut cached = self.wallpaper_source.lock();
+                                    *self.underlay.write() = loaded;
+                                    *cached = loaded_fp;
+                                    drop(cached);
+                                    self.dcomp.lock().set_underlay_active(true);
+                                }
+                                Err(error) => tracing::warn!(%error, "wallpaper not loaded"),
+                            }
+                        }
                     }
                 }
             }

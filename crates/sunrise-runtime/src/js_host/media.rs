@@ -1,5 +1,7 @@
 use super::*;
-use sunrise_abi::{BridgeError, MediaApp, MediaCommand, RepeatMode};
+use sunrise_abi::{
+    BridgeError, MAX_MEDIA_WATCHERS_PER_PLUGIN, MediaApp, MediaCommand, RepeatMode,
+};
 
 static NEXT_WATCH: AtomicU32 = AtomicU32::new(0x4000_0000);
 
@@ -26,6 +28,16 @@ impl Watches {
         app: MediaApp,
         run: Option<Function<'js>>,
     ) -> rquickjs::Result<u32> {
+        if self.started.lock().len() >= MAX_MEDIA_WATCHERS_PER_PLUGIN {
+            return Err(throw_js(
+                ctx,
+                BridgeError::QuotaExceeded(format!(
+                    "plugin {} exceeded max media watcher count of {MAX_MEDIA_WATCHERS_PER_PLUGIN}",
+                    self.state.plugin_id
+                ))
+                .into(),
+            ));
+        }
         let watch = NEXT_WATCH.fetch_add(1, Ordering::Relaxed);
         let run = match run {
             Some(run) => run,
@@ -36,11 +48,12 @@ impl Watches {
             }
         };
         let handlers: Object = ctx.globals().get("__sunrise_ui_handlers")?;
-        handlers.set(watch.to_string(), run)?;
-        self.state
-            .bridge
-            .watch_media(app, &self.state.plugin_id, watch)
-            .map_err(|e| throw_js(ctx, e.into()))?;
+        let key = watch.to_string();
+        handlers.set(&key, run)?;
+        if let Err(err) = self.state.bridge.watch_media(app, &self.state.plugin_id, watch) {
+            let _ = handlers.remove(&key);
+            return Err(throw_js(ctx, err.into()));
+        }
         self.started.lock().push((app, watch));
         Ok(watch)
     }

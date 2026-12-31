@@ -48,6 +48,17 @@ describe("VolumeBooster", () => {
     volumeBooster.stop();
     host.cleanup();
   });
+
+  test("says so if another plugin has raised the limit", () => {
+    const host = createHost();
+    host.voice.owner = "other";
+    volumeBooster.start();
+    expect(host.state.notices.map((notice) => notice.message)).toEqual([
+      expect.stringContaining("Another plugin"),
+    ]);
+    volumeBooster.stop();
+    host.cleanup();
+  });
 });
 
 describe("ctx.voice", () => {

@@ -1,7 +1,12 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::borrow::Cow;
+#[cfg(test)]
+use std::cell::Cell;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Component, Path};
 use std::sync::atomic::{AtomicU64, Ordering};
+
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use sunrise_abi::css::{
     AlignValue, CompiledRule, CompiledSelector, CompiledStylesheet, DisplayValue, EffectPatch,
@@ -76,13 +81,198 @@ pub fn compile_stylesheet_with_options(
     compile_ast(&ast, options)
 }
 
+#[cfg(test)]
+thread_local! {
+    static VAR_RESOLUTION_HOPS: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+#[inline]
+fn record_var_resolution_hop() {
+    VAR_RESOLUTION_HOPS.with(|hops| hops.set(hops.get() + 1));
+}
+
+#[cfg(not(test))]
+#[inline]
+fn record_var_resolution_hop() {}
+
+const MAX_VAR_CHAIN: usize = 64;
+const MIN_EXPANDED_LEN: usize = 1024 * 1024;
+
+enum ResolvedRootEntry<'a> {
+    Resolved(Cow<'a, str>),
+    Cycle { cycle_var: String, raw: &'a str },
+}
+
+struct ResolvedRootVars<'a> {
+    entries: FxHashMap<&'a str, ResolvedRootEntry<'a>>,
+}
+
+impl<'a> ResolvedRootVars<'a> {
+    fn build(
+        vars: &'a BTreeMap<String, String>,
+        diagnostics: &mut Vec<ThemeImportDiagnostic>,
+    ) -> (Self, BTreeMap<String, String>) {
+        let mut entries: FxHashMap<&'a str, ResolvedRootEntry<'a>> =
+            FxHashMap::with_capacity_and_hasher(vars.len(), Default::default());
+        let mut visiting: FxHashSet<&'a str> = FxHashSet::default();
+        let mut room = vars.values().map(String::len).sum::<usize>() * 16 + MIN_EXPANDED_LEN;
+        let mut tokens = BTreeMap::new();
+
+        for (key, raw_val) in vars {
+            resolve_root_entry(key.as_str(), vars, &mut entries, &mut visiting, &mut room);
+            let token_key = key.strip_prefix("--sunrise-").unwrap_or(key).to_owned();
+            match entries.get(key.as_str()) {
+                Some(ResolvedRootEntry::Resolved(val)) => {
+                    tokens.insert(token_key, val.as_ref().to_owned());
+                }
+                Some(ResolvedRootEntry::Cycle { cycle_var, raw }) => {
+                    diagnostics.push(ThemeImportDiagnostic {
+                        line: 0,
+                        severity: "warning".to_owned(),
+                        message: format!("custom property cycle on {cycle_var}"),
+                    });
+                    tokens.insert(token_key, (*raw).to_owned());
+                }
+                None => {
+                    tokens.insert(token_key, raw_val.clone());
+                }
+            }
+        }
+
+        (Self { entries }, tokens)
+    }
+
+    fn get(&self, key: &str) -> Option<&ResolvedRootEntry<'a>> {
+        self.entries.get(key)
+    }
+
+    fn resolve_key(
+        &self,
+        key: &str,
+        diagnostics: &mut Vec<ThemeImportDiagnostic>,
+        line: usize,
+    ) -> Option<&str> {
+        match self.entries.get(key)? {
+            ResolvedRootEntry::Resolved(val) => Some(val.as_ref()),
+            ResolvedRootEntry::Cycle { cycle_var, raw } => {
+                diagnostics.push(ThemeImportDiagnostic {
+                    line,
+                    severity: "warning".to_owned(),
+                    message: format!("custom property cycle on {cycle_var}"),
+                });
+                Some(*raw)
+            }
+        }
+    }
+}
+
+fn resolve_root_entry<'a>(
+    key: &'a str,
+    vars: &'a BTreeMap<String, String>,
+    entries: &mut FxHashMap<&'a str, ResolvedRootEntry<'a>>,
+    visiting: &mut FxHashSet<&'a str>,
+    room: &mut usize,
+) {
+    if entries.contains_key(key) {
+        return;
+    }
+    let Some((stored_key, raw_val)) = vars.get_key_value(key) else {
+        return;
+    };
+    let stored_key = stored_key.as_str();
+    let raw_str = raw_val.as_str();
+
+    visiting.insert(stored_key);
+    let result = resolve_root_expr(raw_str, vars, entries, visiting, room, 0);
+    visiting.remove(stored_key);
+
+    let entry = match result {
+        Ok(val) => ResolvedRootEntry::Resolved(val),
+        Err(CssError::Cycle(cycle_var)) => ResolvedRootEntry::Cycle {
+            cycle_var,
+            raw: raw_str,
+        },
+        Err(_) => ResolvedRootEntry::Resolved(Cow::Borrowed(raw_str)),
+    };
+    entries.insert(stored_key, entry);
+}
+
+fn resolve_root_expr<'a>(
+    input: &'a str,
+    vars: &'a BTreeMap<String, String>,
+    entries: &mut FxHashMap<&'a str, ResolvedRootEntry<'a>>,
+    visiting: &mut FxHashSet<&'a str>,
+    room: &mut usize,
+    fallback_depth: usize,
+) -> Result<Cow<'a, str>, CssError> {
+    if fallback_depth > 16 || visiting.len() > MAX_VAR_CHAIN {
+        return Ok(Cow::Borrowed(input));
+    }
+    let Some(first_idx) = find_ascii_ci(input, "var(") else {
+        return Ok(Cow::Borrowed(input));
+    };
+
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    let mut next_idx = Some(first_idx);
+
+    while let Some(idx) = next_idx {
+        out.push_str(&rest[..idx]);
+        let after_fn = &rest[idx + 4..];
+        let Some(end_offset) = find_matching_paren(after_fn) else {
+            out.push_str(&rest[idx..]);
+            return Ok(Cow::Owned(out));
+        };
+        let inner = &after_fn[..end_offset];
+        let (var_name, fallback) = split_first_top_level_comma(inner);
+        let key = var_name.trim();
+        record_var_resolution_hop();
+
+        if visiting.contains(key) {
+            return Err(CssError::Cycle(key.to_owned()));
+        }
+        if let Some((stored_key, _)) = vars.get_key_value(key) {
+            let stored_key = stored_key.as_str();
+            resolve_root_entry(stored_key, vars, entries, visiting, room);
+            match entries.get(stored_key) {
+                Some(ResolvedRootEntry::Resolved(val)) => {
+                    let Some(left) = room.checked_sub(val.len()) else {
+                        return Ok(Cow::Borrowed(input));
+                    };
+                    *room = left;
+                    out.push_str(val.as_ref());
+                }
+                Some(ResolvedRootEntry::Cycle { cycle_var, .. }) => {
+                    return Err(CssError::Cycle(cycle_var.clone()));
+                }
+                None => {}
+            }
+        } else if let Some(fb) = fallback {
+            let resolved =
+                resolve_root_expr(fb.trim(), vars, entries, visiting, room, fallback_depth + 1)?;
+            out.push_str(resolved.as_ref());
+        } else {
+            out.push_str("var(");
+            out.push_str(inner);
+            out.push(')');
+        }
+        rest = &after_fn[end_offset + 1..];
+        next_idx = find_ascii_ci(rest, "var(");
+    }
+
+    out.push_str(rest);
+    Ok(Cow::Owned(out))
+}
+
 struct VarScope<'a> {
     base: &'a BTreeMap<String, String>,
+    resolved_base: Option<&'a ResolvedRootVars<'a>>,
     local: Option<BTreeMap<&'a str, &'a str>>,
 }
 
 impl<'a> VarScope<'a> {
-    fn get(&self, key: &str) -> Option<&str> {
+    fn get(&self, key: &str) -> Option<&'a str> {
         self.local
             .as_ref()
             .and_then(|local| local.get(key).copied())
@@ -143,35 +333,55 @@ pub fn compile_ast(ast: &StylesheetAst, options: &CompileOptions<'_>) -> Compile
         }
     }
 
-    sheet.tokens = resolve_tokens(&vars, &mut sheet.diagnostics);
-    sheet.root_font =
-        root_font.map(|font| resolve_vars(&font.value, &vars, &mut sheet.diagnostics, font.line));
+    let (resolved_root, tokens) = ResolvedRootVars::build(&vars, &mut sheet.diagnostics);
+    sheet.tokens = tokens;
+    sheet.root_font = root_font.map(|font| {
+        resolve_vars_from_resolved_root(
+            &font.value,
+            &resolved_root,
+            &mut sheet.diagnostics,
+            font.line,
+        )
+        .into_owned()
+    });
     if has_modes {
-        sheet.light_tokens = Some(resolve_tokens(&light_vars, &mut Vec::new()));
+        let (_, light_tokens) = ResolvedRootVars::build(&light_vars, &mut Vec::new());
+        sheet.light_tokens = Some(light_tokens);
     }
 
-    apply_wallpaper_from_vars(&vars, options.base_dir, &mut sheet.wallpaper, &mut sheet.diagnostics);
+    apply_wallpaper_from_vars(
+        &resolved_root,
+        options.base_dir,
+        &mut sheet.wallpaper,
+        &mut sheet.diagnostics,
+    );
 
     for item in &ast.items {
         match item {
             AstItem::Wallpaper(wp) => {
-                if let Some(spec) =
-                    compile_wallpaper_block(wp, &vars, options.base_dir, &mut sheet.diagnostics)
-                {
+                if let Some(spec) = compile_wallpaper_block(
+                    wp,
+                    &resolved_root,
+                    options.base_dir,
+                    &mut sheet.diagnostics,
+                ) {
                     sheet.wallpaper = Some(spec);
                 }
             }
             AstItem::FontFace(ff) => {
                 if options.load_fonts {
-                    if let Some(spec) =
-                        compile_font_face(ff, &vars, options.base_dir, &mut sheet.diagnostics)
-                    {
+                    if let Some(spec) = compile_font_face(
+                        ff,
+                        &resolved_root,
+                        options.base_dir,
+                        &mut sheet.diagnostics,
+                    ) {
                         sheet.fonts.push(spec);
                     }
                 }
             }
             AstItem::Keyframes(kf) => {
-                let def = compile_keyframes(kf, &vars, &mut sheet.diagnostics);
+                let def = compile_keyframes(kf, &vars, &resolved_root, &mut sheet.diagnostics);
                 sheet.keyframes.insert(def.name.clone(), def);
             }
             AstItem::Rule(_) => {}
@@ -212,7 +422,11 @@ pub fn compile_ast(ast: &StylesheetAst, options: &CompileOptions<'_>) -> Compile
         } else {
             None
         };
-        let scope = VarScope { base: &vars, local };
+        let scope = VarScope {
+            base: &vars,
+            resolved_base: Some(&resolved_root),
+            local,
+        };
 
         if is_var_scope_rule(rule) && has_bg_url {
             for decl in &rule.declarations {
@@ -280,18 +494,6 @@ pub fn compile_ast(ast: &StylesheetAst, options: &CompileOptions<'_>) -> Compile
     }
 
     sheet
-}
-
-fn resolve_tokens(
-    vars: &BTreeMap<String, String>,
-    diagnostics: &mut Vec<ThemeImportDiagnostic>,
-) -> BTreeMap<String, String> {
-    vars.iter()
-        .map(|(key, val)| {
-            let resolved = resolve_vars(val, vars, diagnostics, 0);
-            (key.strip_prefix("--sunrise-").unwrap_or(key).to_owned(), resolved)
-        })
-        .collect()
 }
 
 fn merge_tokens<'a>(
@@ -823,7 +1025,7 @@ pub fn resolve_wallpaper_path(raw: &str, base_dir: Option<&Path>) -> Result<Stri
 
 fn compile_wallpaper_block(
     wp: &WallpaperAst,
-    vars: &BTreeMap<String, String>,
+    resolved_root: &ResolvedRootVars<'_>,
     base_dir: Option<&Path>,
     diagnostics: &mut Vec<ThemeImportDiagnostic>,
 ) -> Option<WallpaperSpec> {
@@ -833,7 +1035,8 @@ fn compile_wallpaper_block(
     let mut animated: Option<bool> = None;
 
     for decl in &wp.declarations {
-        let resolved = resolve_vars(&decl.value, vars, diagnostics, decl.line);
+        let resolved =
+            resolve_vars_from_resolved_root(&decl.value, resolved_root, diagnostics, decl.line);
         match decl.name.as_str() {
             "url" | "src" | "image" | "background-image" => {
                 if let Some(extracted) = extract_url_arg(&resolved) {
@@ -887,7 +1090,7 @@ fn compile_wallpaper_block(
 }
 
 fn apply_wallpaper_from_vars(
-    vars: &BTreeMap<String, String>,
+    resolved_root: &ResolvedRootVars<'_>,
     base_dir: Option<&Path>,
     wallpaper: &mut Option<WallpaperSpec>,
     diagnostics: &mut Vec<ThemeImportDiagnostic>,
@@ -895,12 +1098,11 @@ fn apply_wallpaper_from_vars(
     let url_keys = ["--app-bg", "--wallpaper-url", "--background-image", "--bg-image"];
     let mut url: Option<String> = None;
     for key in url_keys {
-        if let Some(raw) = vars.get(key) {
-            let resolved = resolve_vars(raw, vars, diagnostics, 0);
+        if let Some(resolved) = resolved_root.resolve_key(key, diagnostics, 0) {
             if resolved.eq_ignore_ascii_case("none") || resolved.is_empty() {
                 continue;
             }
-            let candidate = extract_url_arg(&resolved).unwrap_or_else(|| unquote(&resolved));
+            let candidate = extract_url_arg(resolved).unwrap_or_else(|| unquote(resolved));
             if !candidate.is_empty() && !candidate.starts_with('#') && !candidate.starts_with("rgb") {
                 url = Some(candidate);
                 break;
@@ -921,31 +1123,22 @@ fn apply_wallpaper_from_vars(
             return;
         }
     };
-    let opacity = vars
-        .get("--wallpaper-opacity")
-        .or_else(|| vars.get("--background-opacity"))
-        .and_then(|v| {
-            let r = resolve_vars(v, vars, diagnostics, 0);
-            parse_f32(&r)
-        })
+    let opacity = resolved_root
+        .resolve_key("--wallpaper-opacity", diagnostics, 0)
+        .or_else(|| resolved_root.resolve_key("--background-opacity", diagnostics, 0))
+        .and_then(parse_f32)
         .unwrap_or(1.0)
         .clamp(0.0, 1.0);
-    let blur_px = vars
-        .get("--wallpaper-blur")
-        .or_else(|| vars.get("--backdrop-blur"))
-        .or_else(|| vars.get("--background-blur"))
-        .and_then(|v| {
-            let r = resolve_vars(v, vars, diagnostics, 0);
-            parse_px(&r)
-        })
+    let blur_px = resolved_root
+        .resolve_key("--wallpaper-blur", diagnostics, 0)
+        .or_else(|| resolved_root.resolve_key("--backdrop-blur", diagnostics, 0))
+        .or_else(|| resolved_root.resolve_key("--background-blur", diagnostics, 0))
+        .and_then(parse_px)
         .unwrap_or(0.0)
         .max(0.0);
-    let animated = vars
-        .get("--wallpaper-animated")
-        .map(|v| {
-            let r = resolve_vars(v, vars, diagnostics, 0);
-            matches!(r.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes")
-        })
+    let animated = resolved_root
+        .resolve_key("--wallpaper-animated", diagnostics, 0)
+        .map(|r| matches!(r.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes"))
         .unwrap_or_else(|| is_animated_url(&url_or_path));
 
     *wallpaper = Some(WallpaperSpec {
@@ -958,7 +1151,7 @@ fn apply_wallpaper_from_vars(
 
 fn compile_font_face(
     ff: &FontFaceAst,
-    vars: &BTreeMap<String, String>,
+    resolved_root: &ResolvedRootVars<'_>,
     base_dir: Option<&Path>,
     diagnostics: &mut Vec<ThemeImportDiagnostic>,
 ) -> Option<FontFaceSpec> {
@@ -968,7 +1161,8 @@ fn compile_font_face(
     let mut italic: Option<bool> = None;
 
     for decl in &ff.declarations {
-        let resolved = resolve_vars(&decl.value, vars, diagnostics, decl.line);
+        let resolved =
+            resolve_vars_from_resolved_root(&decl.value, resolved_root, diagnostics, decl.line);
         match decl.name.as_str() {
             "font-family" => family = Some(unquote(&resolved)),
             "src" => src = extract_url_arg(&resolved),
@@ -1006,13 +1200,20 @@ fn compile_font_face(
 fn compile_keyframes(
     kf: &KeyframesAst,
     vars: &BTreeMap<String, String>,
+    resolved_root: &ResolvedRootVars<'_>,
     diagnostics: &mut Vec<ThemeImportDiagnostic>,
 ) -> KeyframeDef {
+    let scope = VarScope {
+        base: vars,
+        resolved_base: Some(resolved_root),
+        local: None,
+    };
     let mut stops: Vec<KeyframeStop> = kf
         .stops
         .iter()
         .map(|s| {
-            let (taffy, visual, _effect) = compile_declarations(&s.declarations, vars, diagnostics);
+            let (taffy, visual, _effect) =
+                compile_declarations_in_scope(&s.declarations, &scope, diagnostics);
             KeyframeStop {
                 offset: s.offset,
                 visual,
@@ -1034,6 +1235,7 @@ pub fn compile_declarations(
 ) -> (TaffyPatch, VisualStylePatch, EffectPatch) {
     let scope = VarScope {
         base: vars,
+        resolved_base: None,
         local: None,
     };
     compile_declarations_in_scope(declarations, &scope, diagnostics)
@@ -1388,18 +1590,134 @@ pub fn resolve_vars(
 ) -> String {
     let scope = VarScope {
         base: vars,
+        resolved_base: None,
         local: None,
     };
-    resolve_vars_in_scope(input, &scope, diagnostics, line)
+    resolve_vars_in_scope(input, &scope, diagnostics, line).into_owned()
 }
 
-fn resolve_vars_in_scope(
-    input: &str,
-    scope: &VarScope<'_>,
+fn resolve_vars_from_resolved_root<'a>(
+    input: &'a str,
+    resolved_root: &'a ResolvedRootVars<'a>,
     diagnostics: &mut Vec<ThemeImportDiagnostic>,
     line: usize,
-) -> String {
-    let mut visited = HashSet::new();
+) -> Cow<'a, str> {
+    match resolve_vars_from_resolved_root_inner(input, resolved_root, 0) {
+        Ok(val) => val,
+        Err(CssError::Cycle(name)) => {
+            diagnostics.push(ThemeImportDiagnostic {
+                line,
+                severity: "warning".to_owned(),
+                message: format!("custom property cycle on {name}"),
+            });
+            Cow::Borrowed(input)
+        }
+        Err(_) => Cow::Borrowed(input),
+    }
+}
+
+fn resolve_vars_from_resolved_root_inner<'a>(
+    input: &'a str,
+    resolved_root: &'a ResolvedRootVars<'a>,
+    depth: usize,
+) -> Result<Cow<'a, str>, CssError> {
+    if depth > 16 {
+        return Ok(Cow::Borrowed(input));
+    }
+    let Some(first_idx) = find_ascii_ci(input, "var(") else {
+        return Ok(Cow::Borrowed(input));
+    };
+
+    // Fast path: the entire value is a single `var(...)` expression.
+    if first_idx == 0 {
+        let after_fn = &input[4..];
+        if let Some(end_offset) = find_matching_paren(after_fn) {
+            if end_offset + 1 == after_fn.len() {
+                let inner = &after_fn[..end_offset];
+                let (var_name, fallback) = split_first_top_level_comma(inner);
+                let key = var_name.trim();
+                record_var_resolution_hop();
+                return match resolved_root.get(key) {
+                    Some(ResolvedRootEntry::Resolved(val)) => Ok(Cow::Borrowed(val.as_ref())),
+                    Some(ResolvedRootEntry::Cycle { cycle_var, .. }) => {
+                        Err(CssError::Cycle(cycle_var.clone()))
+                    }
+                    None => {
+                        if let Some(fb) = fallback {
+                            resolve_vars_from_resolved_root_inner(
+                                fb.trim(),
+                                resolved_root,
+                                depth + 1,
+                            )
+                        } else {
+                            Ok(Cow::Borrowed(input))
+                        }
+                    }
+                };
+            }
+        }
+    }
+
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    let mut next_idx = Some(first_idx);
+
+    while let Some(idx) = next_idx {
+        out.push_str(&rest[..idx]);
+        let after_fn = &rest[idx + 4..];
+        let Some(end_offset) = find_matching_paren(after_fn) else {
+            out.push_str(&rest[idx..]);
+            return Ok(Cow::Owned(out));
+        };
+        let inner = &after_fn[..end_offset];
+        let (var_name, fallback) = split_first_top_level_comma(inner);
+        let key = var_name.trim();
+        record_var_resolution_hop();
+        match resolved_root.get(key) {
+            Some(ResolvedRootEntry::Resolved(val)) => {
+                out.push_str(val.as_ref());
+            }
+            Some(ResolvedRootEntry::Cycle { cycle_var, .. }) => {
+                return Err(CssError::Cycle(cycle_var.clone()));
+            }
+            None => {
+                if let Some(fb) = fallback {
+                    let resolved = resolve_vars_from_resolved_root_inner(
+                        fb.trim(),
+                        resolved_root,
+                        depth + 1,
+                    )?;
+                    out.push_str(resolved.as_ref());
+                } else {
+                    out.push_str("var(");
+                    out.push_str(inner);
+                    out.push(')');
+                }
+            }
+        }
+        rest = &after_fn[end_offset + 1..];
+        next_idx = find_ascii_ci(rest, "var(");
+    }
+
+    out.push_str(rest);
+    Ok(Cow::Owned(out))
+}
+
+fn resolve_vars_in_scope<'a>(
+    input: &'a str,
+    scope: &VarScope<'a>,
+    diagnostics: &mut Vec<ThemeImportDiagnostic>,
+    line: usize,
+) -> Cow<'a, str> {
+    if scope.local.is_none() {
+        if let Some(resolved_root) = scope.resolved_base {
+            return resolve_vars_from_resolved_root(input, resolved_root, diagnostics, line);
+        }
+    }
+    if find_ascii_ci(input, "var(").is_none() {
+        return Cow::Borrowed(input);
+    }
+    let mut visited: FxHashSet<&'a str> = FxHashSet::default();
     match resolve_vars_inner(input, scope, &mut visited, 0) {
         Ok(val) => val,
         Err(CssError::Cycle(name)) => {
@@ -1408,55 +1726,62 @@ fn resolve_vars_in_scope(
                 severity: "warning".to_owned(),
                 message: format!("custom property cycle on {name}"),
             });
-            input.to_owned()
+            Cow::Borrowed(input)
         }
-        Err(_) => input.to_owned(),
+        Err(_) => Cow::Borrowed(input),
     }
 }
 
-fn resolve_vars_inner(
-    input: &str,
-    scope: &VarScope<'_>,
-    visited: &mut HashSet<String>,
+fn resolve_vars_inner<'a>(
+    input: &'a str,
+    scope: &VarScope<'a>,
+    visited: &mut FxHashSet<&'a str>,
     depth: usize,
-) -> Result<String, CssError> {
-    if depth > 16 || !input.contains("var(") {
-        return Ok(input.to_owned());
+) -> Result<Cow<'a, str>, CssError> {
+    if depth > 16 {
+        return Ok(Cow::Borrowed(input));
     }
+    let Some(first_idx) = find_ascii_ci(input, "var(") else {
+        return Ok(Cow::Borrowed(input));
+    };
+
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
+    let mut next_idx = Some(first_idx);
 
-    while let Some(idx) = find_ascii_ci(rest, "var(") {
+    while let Some(idx) = next_idx {
         out.push_str(&rest[..idx]);
         let after_fn = &rest[idx + 4..];
         let Some(end_offset) = find_matching_paren(after_fn) else {
             out.push_str(&rest[idx..]);
-            return Ok(out);
+            return Ok(Cow::Owned(out));
         };
         let inner = &after_fn[..end_offset];
         let (var_name, fallback) = split_first_top_level_comma(inner);
         let key = var_name.trim();
+        record_var_resolution_hop();
         if visited.contains(key) {
             return Err(CssError::Cycle(key.to_owned()));
         }
         if let Some(raw_val) = scope.get(key) {
-            visited.insert(key.to_owned());
+            visited.insert(key);
             let resolved = resolve_vars_inner(raw_val, scope, visited, depth + 1)?;
             visited.remove(key);
-            out.push_str(&resolved);
+            out.push_str(resolved.as_ref());
         } else if let Some(fb) = fallback {
             let resolved = resolve_vars_inner(fb.trim(), scope, visited, depth + 1)?;
-            out.push_str(&resolved);
+            out.push_str(resolved.as_ref());
         } else {
             out.push_str("var(");
             out.push_str(inner);
             out.push(')');
         }
         rest = &after_fn[end_offset + 1..];
+        next_idx = find_ascii_ci(rest, "var(");
     }
 
     out.push_str(rest);
-    Ok(out)
+    Ok(Cow::Owned(out))
 }
 
 pub fn parse_length(input: &str) -> Option<LengthValue> {
@@ -2449,5 +2774,203 @@ mod tests {
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
         assert_eq!(actual, expected);
+    }
+
+    fn build_chained_root_css(num_vars: usize, depth: usize, num_rules: usize) -> String {
+        assert!(depth >= 1);
+        let mut css = String::with_capacity(num_vars * 48 + num_rules * 96);
+        css.push_str(":root {\n");
+        let chains = num_vars / depth;
+        let mut leaves = Vec::with_capacity(chains);
+        for c in 0..chains {
+            let base = format!("--c{c}-d0");
+            let r = ((c * 37) % 256) as u8;
+            let g = ((c * 73) % 256) as u8;
+            let b = ((c * 109) % 256) as u8;
+            css.push_str(&format!("  {base}: #{r:02x}{g:02x}{b:02x};\n"));
+            for d in 1..depth {
+                css.push_str(&format!("  --c{c}-d{d}: var(--c{c}-d{});\n", d - 1));
+            }
+            leaves.push(format!("--c{c}-d{}", depth - 1));
+        }
+        // Pad any remainder variables if num_vars is not a multiple of depth.
+        for extra in (chains * depth)..num_vars {
+            css.push_str(&format!("  --extra-{extra}: #abcdef;\n"));
+        }
+        css.push_str("}\n");
+
+        for r in 0..num_rules {
+            let v1 = &leaves[r % leaves.len()];
+            let v2 = &leaves[(r + 1) % leaves.len()];
+            let v3 = &leaves[(r + 2) % leaves.len()];
+            css.push_str(&format!(
+                "#rule-{r} {{ color: var({v1}); background-color: var({v2}); border-color: var({v3}); padding: {}px; }}\n",
+                (r % 16) + 2
+            ));
+        }
+        css
+    }
+
+    fn measure_compile_hops(ast: &StylesheetAst) -> (CompiledStylesheet, usize) {
+        VAR_RESOLUTION_HOPS.with(|h| h.set(0));
+        let sheet = compile_ast(ast, &CompileOptions::default());
+        let hops = VAR_RESOLUTION_HOPS.with(|h| h.get());
+        (sheet, hops)
+    }
+
+    #[test]
+    fn pre_resolved_root_vars_avoid_transitive_reexpansion_on_local_none_rules() {
+        let css_d1 = build_chained_root_css(320, 1, 1000);
+        let css_d8 = build_chained_root_css(320, 8, 1000);
+        let ast_d1 = parse_stylesheet_with_options(&css_d1, ParseOptions::default());
+        let ast_d8 = parse_stylesheet_with_options(&css_d8, ParseOptions::default());
+
+        let (sheet_d1, hops_d1) = measure_compile_hops(&ast_d1);
+        let (sheet_d8, hops_d8) = measure_compile_hops(&ast_d8);
+
+        assert_eq!(sheet_d1.rules.len(), 1000);
+        assert_eq!(sheet_d8.rules.len(), 1000);
+        assert_eq!(sheet_d1.tokens.len(), 320);
+        assert_eq!(sheet_d8.tokens.len(), 320);
+        assert!(sheet_d1.diagnostics.is_empty());
+        assert!(sheet_d8.diagnostics.is_empty());
+
+        // Verify depth-8 resolved color matches depth-1 color for chain 0.
+        assert_eq!(
+            sheet_d8.rules[0].visual.text_color,
+            Some(ColorValue::Rgba(0, 0, 0, 255))
+        );
+        assert_eq!(
+            sheet_d8.rules[1].visual.text_color,
+            Some(ColorValue::Rgba(37, 73, 109, 255))
+        );
+
+        // Regression guard:
+        // At depth 1: 0 root var hops + 3,000 declaration lookups = 3,000 hops.
+        // At depth 8: 280 memoized root var hops + 3,000 direct declaration lookups = 3,280 hops.
+        // If local: None reverted to per-declaration transitive expansion, depth 8 would perform
+        // 3,000 * 8 = 24,000+ hops and fail this assertion.
+        assert_eq!(hops_d1, 3000, "expected 3,000 direct lookups at depth 1");
+        assert!(
+            hops_d8 <= hops_d1 + 320,
+            "local: None rules re-expanded transitive :root chains: depth-1 hops={hops_d1}, depth-8 hops={hops_d8}"
+        );
+    }
+
+    #[test]
+    fn pre_resolved_root_vars_cow_borrowed_on_literals_and_single_var() {
+        let mut vars = BTreeMap::new();
+        vars.insert("--base".to_owned(), "#112233".to_owned());
+        vars.insert("--alias".to_owned(), "var(--base)".to_owned());
+        let mut diags = Vec::new();
+        let (resolved, tokens) = ResolvedRootVars::build(&vars, &mut diags);
+        assert!(diags.is_empty());
+        assert_eq!(tokens.get("--alias").map(String::as_str), Some("#112233"));
+
+        let literal = resolve_vars_from_resolved_root("12px", &resolved, &mut diags, 1);
+        assert!(matches!(literal, Cow::Borrowed("12px")));
+
+        let single_var =
+            resolve_vars_from_resolved_root("var(--alias)", &resolved, &mut diags, 2);
+        assert!(matches!(single_var, Cow::Borrowed("#112233")));
+
+        let composed =
+            resolve_vars_from_resolved_root("1px solid var(--alias)", &resolved, &mut diags, 3);
+        assert_eq!(composed.as_ref(), "1px solid #112233");
+        assert!(diags.is_empty());
+    }
+
+    #[test]
+    fn pre_resolved_root_vars_fallbacks_cycles_and_local_shadowing_semantics() {
+        let css = r#"
+:root {
+    --d0: #102030;
+    --d1: var(--d0);
+    --d2: var(--d1);
+    --d3: var(--d2);
+    --d4: var(--d3);
+    --d5: var(--d4);
+    --d6: var(--d5);
+    --d7: var(--d6);
+    --d8: var(--d7);
+    --accent: #aa0000;
+    --derived: var(--accent);
+    --cyc-a: var(--cyc-b);
+    --cyc-b: var(--cyc-a);
+    --cyc-ref: var(--cyc-a);
+    --cross-a: var(--cross-b);
+    font-family: var(--font-missing, "Inter");
+}
+
+#chain {
+    color: var(--d8);
+    background-color: var(--missing, var(--d8));
+    border-color: var(--missing-literal, #445566);
+}
+
+#cyclic-user {
+    color: var(--cyc-ref);
+}
+
+#local-shadow {
+    --accent: #00bb00;
+    color: var(--derived);
+}
+
+#cross-cycle {
+    --cross-b: var(--cross-a);
+    color: var(--cross-a);
+}
+"#;
+        let sheet = compile_stylesheet(css);
+        assert_eq!(sheet.tokens.get("--d8").map(String::as_str), Some("#102030"));
+        assert_eq!(sheet.root_font.as_deref(), Some("\"Inter\""));
+        assert_eq!(sheet.rules.len(), 5);
+        assert_eq!(sheet.rules[0].visual.font_family.as_deref(), Some("Inter"));
+
+        // #chain (local: None) resolves depth-8 chain and both fallbacks.
+        assert_eq!(
+            sheet.rules[1].visual.text_color,
+            Some(ColorValue::Rgba(0x10, 0x20, 0x30, 0xFF))
+        );
+        assert_eq!(
+            sheet.rules[1].visual.background,
+            Some(ColorValue::Rgba(0x10, 0x20, 0x30, 0xFF))
+        );
+        assert_eq!(
+            sheet.rules[1].visual.border_color,
+            Some(ColorValue::Rgba(0x44, 0x55, 0x66, 0xFF))
+        );
+
+        // #cyclic-user (local: None) emits cycle warning at its declaration line and preserves original text.
+        assert!(
+            sheet
+                .diagnostics
+                .iter()
+                .any(|d| d.line > 0 && d.severity == "warning" && d.message.contains("cycle")),
+            "expected cycle warning diagnostic at decl.line for #cyclic-user, got {:?}",
+            sheet.diagnostics
+        );
+        // Preserving original text `var(--cyc-ref)` parses as ColorValue::Token("--cyc-ref"), matching prior resolve_vars behavior.
+        assert_eq!(
+            sheet.rules[2].visual.text_color,
+            Some(ColorValue::Token("--cyc-ref".to_owned()))
+        );
+
+        // #local-shadow (local: Some) shadows --accent through --derived.
+        assert_eq!(
+            sheet.rules[3].visual.text_color,
+            Some(ColorValue::Rgba(0x00, 0xBB, 0x00, 0xFF))
+        );
+
+        // #cross-cycle (local: Some) detects mutual cycle across :root and local scope.
+        assert!(
+            sheet
+                .diagnostics
+                .iter()
+                .any(|d| d.message.contains("cycle") && d.message.contains("--cross-")),
+            "expected cross-scope cycle diagnostic, got {:?}",
+            sheet.diagnostics
+        );
     }
 }

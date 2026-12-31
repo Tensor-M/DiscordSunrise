@@ -1,10 +1,12 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import type { FetchResponse, MediaState } from "@sunrise/sdk";
 import callTimer, { settings as callTimerSettings } from "../builtin/call-timer.ts";
+import emojiCloner from "../builtin/emoji-cloner.ts";
 import gameActivity from "../builtin/game-activity.ts";
 import messageLogger, { settings as messageLoggerSettings } from "../builtin/message-logger.ts";
 import noTrack, { settings as noTrackSettings } from "../builtin/no-track.ts";
 import platformIndicators, { settings as platformIndicatorsSettings } from "../builtin/platform-indicators.ts";
+import quickDelete, { settings as quickDeleteSettings } from "../builtin/quick-delete.ts";
 import quickReply, { settings as quickReplySettings } from "../builtin/quick-reply.ts";
 import readAll, { settings as readAllSettings } from "../builtin/read-all-notifications.ts";
 import silentTyping, { settings as silentTypingSettings } from "../builtin/silent-typing.ts";
@@ -42,6 +44,7 @@ describe("Built-in plugin teardown lifecycle", () => {
     messageLoggerSettings.reset();
     noTrackSettings.reset();
     platformIndicatorsSettings.reset();
+    quickDeleteSettings.reset();
     quickReplySettings.reset();
     readAllSettings.reset();
     silentTypingSettings.reset();
@@ -811,6 +814,81 @@ describe("Built-in plugin teardown lifecycle", () => {
 
     await verifyPluginLifecycle({
       plugin: spotifyControls,
+      host,
+    });
+  });
+
+  test("quick-delete: stopping clears deleteKey, persists post-stop settings without re-enabling, and remounts with updated key", async () => {
+    const host = track(createMockHost("quick-delete", quickDelete.permissions));
+    quickDelete.start();
+    expect(host.state.deleteKey).toBe("backspace");
+
+    quickDelete.onSettingChange?.("key", "delete");
+    expect(host.state.deleteKey).toBe("delete");
+
+    await verifyPluginLifecycle({
+      plugin: quickDelete,
+      host,
+      settingChanges: [["key", "backspace"]],
+    });
+
+    expect(quickDeleteSettings.store.key).toBe("backspace");
+
+    quickDelete.start();
+    expect(host.state.deleteKey).toBe("backspace");
+    quickDelete.stop();
+    expect(host.state.deleteKey).toBeNull();
+  });
+
+  test("quick-delete: starts cleanly with null currentUserId and tears down cleanly", async () => {
+    const host = track(createMockHost("quick-delete", quickDelete.permissions));
+    host.state.currentUserId = null;
+    quickDelete.start();
+    expect(host.state.deleteKey).toBe("backspace");
+
+    await verifyPluginLifecycle({
+      plugin: quickDelete,
+      host,
+    });
+  });
+
+  test("emoji-cloner: stopping removes expression menu item, closes open modal, and ignores late load/icon completions", async () => {
+    const host = track(createMockHost("emoji-cloner", emojiCloner.permissions));
+    host.expressions.state.servers = [{ id: "1300000000000000001", name: "Cats", icon: null }];
+    emojiCloner.start();
+    expect(host.expressions.state.menuItem).not.toBeNull();
+
+    host.expressions.click({
+      kind: "emoji",
+      id: "1300000000000000300",
+      animated: false,
+      format: "png",
+    });
+    expect(host.state.modals.has("clone-expression")).toBe(true);
+    expect(host.expressions.state.loads).toHaveLength(1);
+    expect(host.expressions.state.iconRequests).toHaveLength(1);
+
+    await verifyPluginLifecycle({
+      plugin: emojiCloner,
+      host,
+      settingChanges: [["unused", true]],
+      afterStop: () => {
+        host.expressions.finishLoad({ picture: "sunrise/pictures/1.png", name: "late_cat" });
+        host.expressions.finishIcons(true);
+        expect(host.state.modals.size).toBe(0);
+      },
+    });
+  });
+
+  test("emoji-cloner: starts cleanly with null currentUserId and empty server list", async () => {
+    const host = track(createMockHost("emoji-cloner", emojiCloner.permissions));
+    host.state.currentUserId = null;
+    host.expressions.state.servers = [];
+    emojiCloner.start();
+    expect(host.expressions.state.menuItem).not.toBeNull();
+
+    await verifyPluginLifecycle({
+      plugin: emojiCloner,
       host,
     });
   });

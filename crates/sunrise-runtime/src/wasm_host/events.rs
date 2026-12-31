@@ -115,11 +115,12 @@ impl LoadedWasmPlugin {
         event: &GatewayEventRef<'_>,
         json: &mut Option<String>,
     ) -> Result<GatewayInterceptOutcome, RuntimeError> {
-        let Self::Component { store, bindings, epoch_deadline_ticks, .. } = self else {
+        let Self::Component { store, bindings, epoch_deadline_ticks, ticker, .. } = self else {
             let answer = self.call_core("sunrise_on_gateway_event", &[json_of(event, json)?])?;
             let outcome = answer.map(|answer| parse_gateway_outcome(&answer));
             return Ok(outcome.unwrap_or(GatewayInterceptOutcome::Pass));
         };
+        let _epoch_guard = ticker.enter();
         start_time_limit(store, *epoch_deadline_ticks);
         let event = wit::GatewayEvent {
             name: event.name.to_owned(),
@@ -144,7 +145,7 @@ impl LoadedWasmPlugin {
         request: &RestRequest,
         json: &mut Option<String>,
     ) -> Result<RequestAnswer, RuntimeError> {
-        let Self::Component { store, bindings, epoch_deadline_ticks, .. } = self else {
+        let Self::Component { store, bindings, epoch_deadline_ticks, ticker, .. } = self else {
             let answer = self.call_core("sunrise_on_rest_request", &[json_of(request, json)?])?;
             return Ok(match answer.as_deref() {
                 None => RequestAnswer::Pass,
@@ -152,6 +153,7 @@ impl LoadedWasmPlugin {
                 Some(changed) => RequestAnswer::Change(serde_json::from_str(changed)?),
             });
         };
+        let _epoch_guard = ticker.enter();
         start_time_limit(store, *epoch_deadline_ticks);
         let outcome = bindings
             .sunrise_plugin_events()
@@ -171,11 +173,12 @@ impl LoadedWasmPlugin {
         (request, request_json): (&RestRequest, &mut Option<String>),
         (response, response_json): (&RestResponse, &mut Option<String>),
     ) -> Result<Option<RestResponse>, RuntimeError> {
-        let Self::Component { store, bindings, epoch_deadline_ticks, .. } = self else {
+        let Self::Component { store, bindings, epoch_deadline_ticks, ticker, .. } = self else {
             let both = [json_of(request, request_json)?, json_of(response, response_json)?];
             let answer = self.call_core("sunrise_on_rest_response", &both)?;
             return Ok(answer.map(|answer| serde_json::from_str(&answer)).transpose()?);
         };
+        let _epoch_guard = ticker.enter();
         start_time_limit(store, *epoch_deadline_ticks);
         let changed = bindings
             .sunrise_plugin_events()
@@ -193,9 +196,10 @@ impl LoadedWasmPlugin {
         item_id: &str,
         target: MenuTarget,
     ) -> Result<Option<wit::MenuItemLook>, RuntimeError> {
-        let Self::Component { store, bindings, epoch_deadline_ticks, .. } = self else {
+        let Self::Component { store, bindings, epoch_deadline_ticks, ticker, .. } = self else {
             return Ok(None);
         };
+        let _epoch_guard = ticker.enter();
         start_time_limit(store, *epoch_deadline_ticks);
         bindings
             .sunrise_plugin_events()
@@ -204,12 +208,13 @@ impl LoadedWasmPlugin {
     }
 
     fn call_core(&mut self, export: &str, args: &[&str]) -> Result<Option<String>, RuntimeError> {
-        let Self::Core { store, instance, epoch_deadline_ticks } = self else {
+        let Self::Core { store, instance, epoch_deadline_ticks, ticker } = self else {
             return Ok(None);
         };
         let Some(func) = instance.get_func(&mut *store, export) else {
             return Ok(None);
         };
+        let _epoch_guard = ticker.enter();
         store.set_epoch_deadline(*epoch_deadline_ticks);
         let mut params = Vec::with_capacity(args.len() * 2);
         for arg in args {

@@ -1,9 +1,10 @@
 use image::codecs::gif::GifDecoder;
-use image::{AnimationDecoder, ImageFormat};
-use std::fs::File;
+use image::{AnimationDecoder, ImageDecoder, ImageFormat, ImageReader, Limits};
+use std::fs::{File, Metadata};
 use std::io::{Cursor, Read};
 use std::path::{Component, Path, Prefix};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::SystemTime;
 use sunrise_abi::WallpaperSpec;
 use windows::Win32::Graphics::Direct3D::D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
 use windows::Win32::Graphics::Direct3D11::{
@@ -24,6 +25,42 @@ use crate::dcomp::create_premultiplied_swapchain_desc;
 use crate::error::GpuiError;
 
 pub const MAX_WALLPAPER_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_WALLPAPER_WIDTH: u32 = 16384;
+pub const MAX_WALLPAPER_HEIGHT: u32 = 16384;
+pub const MAX_WALLPAPER_GIF_FRAMES: usize = 2000;
+pub const MAX_WALLPAPER_DECODED_BYTES: usize = 128 * 1024 * 1024;
+
+fn wallpaper_decode_limits() -> Limits {
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_WALLPAPER_WIDTH);
+    limits.max_image_height = Some(MAX_WALLPAPER_HEIGHT);
+    limits
+}
+
+fn validate_frame_dimensions(width: u32, height: u32) -> Result<usize, GpuiError> {
+    if width == 0 || height == 0 {
+        return Err(GpuiError::WallpaperDecode(
+            "wallpaper image has zero width or height".to_owned(),
+        ));
+    }
+    if width > MAX_WALLPAPER_WIDTH || height > MAX_WALLPAPER_HEIGHT {
+        return Err(GpuiError::WallpaperDecode(format!(
+            "wallpaper dimensions {width}x{height} exceed maximum allowed {MAX_WALLPAPER_WIDTH}x{MAX_WALLPAPER_HEIGHT}"
+        )));
+    }
+    let rgba_bytes = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(|| {
+            GpuiError::WallpaperDecode("wallpaper decoded byte size overflow".to_owned())
+        })?;
+    if rgba_bytes > MAX_WALLPAPER_DECODED_BYTES {
+        return Err(GpuiError::WallpaperDecode(format!(
+            "wallpaper decoded size ({rgba_bytes} bytes) exceeds maximum allowed ({MAX_WALLPAPER_DECODED_BYTES} bytes)"
+        )));
+    }
+    Ok(rgba_bytes)
+}
 
 static LAST_WALLPAPER_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -101,6 +138,24 @@ struct UnderlayConstants {
     blur_px: f32,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WallpaperSourceFingerprint {
+    pub path: String,
+    pub len: u64,
+    pub modified: SystemTime,
+}
+
+impl WallpaperSourceFingerprint {
+    pub fn from_metadata(trimmed_path: &str, meta: &Metadata) -> Option<Self> {
+        let modified = meta.modified().ok()?;
+        Some(Self {
+            path: trimmed_path.to_owned(),
+            len: meta.len(),
+            modified,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct UnderlayWallpaper {
     pub id: u64,
@@ -138,6 +193,13 @@ impl UnderlayWallpaper {
     }
 
     pub fn load_from_path(path: &Path, spec: &WallpaperSpec) -> Result<Self, GpuiError> {
+        Self::load_from_path_with_fingerprint(path, spec).map(|(wallpaper, _)| wallpaper)
+    }
+
+    pub(crate) fn load_from_path_with_fingerprint(
+        path: &Path,
+        spec: &WallpaperSpec,
+    ) -> Result<(Self, Option<WallpaperSourceFingerprint>), GpuiError> {
         let Some(path_str) = path.to_str() else {
             return Err(GpuiError::WallpaperDecode(
                 "wallpaper path is not valid UTF-8".to_owned(),
@@ -189,7 +251,21 @@ impl UnderlayWallpaper {
             ));
         }
 
-        Self::load_from_bytes(&bytes, spec)
+        let fingerprint = WallpaperSourceFingerprint::from_metadata(path_str.trim(), &open_meta);
+        let wallpaper = Self::load_from_bytes(&bytes, spec)?;
+        Ok((wallpaper, fingerprint))
+    }
+
+    pub fn apply_spec_params(&mut self, spec: &WallpaperSpec) -> bool {
+        let next_opacity = spec.opacity.clamp(0.0, 1.0);
+        let next_blur_px = spec.blur_px.max(0.0);
+        if self.opacity == next_opacity && self.blur_px == next_blur_px {
+            return false;
+        }
+        self.opacity = next_opacity;
+        self.blur_px = next_blur_px;
+        self.dirty = true;
+        true
     }
 
     pub fn load_from_bytes(bytes: &[u8], spec: &WallpaperSpec) -> Result<Self, GpuiError> {
@@ -199,14 +275,28 @@ impl UnderlayWallpaper {
         let frames = if format == ImageFormat::Gif {
             decode_gif_frames(bytes)?
         } else {
-            let dyn_img = image::load_from_memory_with_format(bytes, format)
+            let mut decode_reader = ImageReader::with_format(Cursor::new(bytes), format);
+            decode_reader.limits(wallpaper_decode_limits());
+            let mut dyn_img = decode_reader
+                .decode()
                 .map_err(|e| GpuiError::WallpaperDecode(e.to_string()))?;
-            let rgba = dyn_img.to_rgba8();
+            let (mut fit_w, mut fit_h) = (dyn_img.width(), dyn_img.height());
+            while fit_w as usize * fit_h as usize * 4 > MAX_WALLPAPER_DECODED_BYTES {
+                fit_w /= 2;
+                fit_h /= 2;
+            }
+            if fit_w < dyn_img.width() {
+                dyn_img = dyn_img.thumbnail_exact(fit_w, fit_h);
+            }
+            let rgba = dyn_img.into_rgba8();
             let (width, height) = rgba.dimensions();
+            validate_frame_dimensions(width, height)?;
+            let mut raw = rgba.into_raw();
+            premultiply_rgba_in_place(&mut raw);
             vec![DecodedWallpaperFrame {
                 width,
                 height,
-                rgba_premultiplied: premultiply_rgba(rgba.as_raw()),
+                rgba_premultiplied: raw,
                 delay_ms: 0,
             }]
         };
@@ -294,14 +384,23 @@ impl UnderlayWallpaper {
 }
 
 fn decode_gif_frames(bytes: &[u8]) -> Result<Vec<DecodedWallpaperFrame>, GpuiError> {
-    let decoder = GifDecoder::new(Cursor::new(bytes))
+    let mut decoder = GifDecoder::new(Cursor::new(bytes))
         .map_err(|e| GpuiError::WallpaperDecode(e.to_string()))?;
-    let frames = decoder
-        .into_frames()
-        .collect_frames()
+    decoder
+        .set_limits(wallpaper_decode_limits())
         .map_err(|e| GpuiError::WallpaperDecode(e.to_string()))?;
-    let mut decoded = Vec::with_capacity(frames.len());
-    for frame in frames {
+    let (canvas_w, canvas_h) = decoder.dimensions();
+    validate_frame_dimensions(canvas_w, canvas_h)?;
+
+    let mut decoded = Vec::new();
+    let mut total_decoded_bytes: usize = 0;
+
+    for frame_res in decoder.into_frames() {
+        if decoded.len() >= MAX_WALLPAPER_GIF_FRAMES {
+            keep_first_frame(&mut decoded);
+            break;
+        }
+        let frame = frame_res.map_err(|e| GpuiError::WallpaperDecode(e.to_string()))?;
         let (num, den) = frame.delay().numer_denom_ms();
         let delay_ms = if den == 0 {
             100
@@ -310,24 +409,50 @@ fn decode_gif_frames(bytes: &[u8]) -> Result<Vec<DecodedWallpaperFrame>, GpuiErr
         };
         let buffer = frame.into_buffer();
         let (width, height) = buffer.dimensions();
+        let frame_bytes = validate_frame_dimensions(width, height)?;
+        let mut raw = buffer.into_raw();
+        let accounted_bytes = frame_bytes.max(raw.len());
+        total_decoded_bytes = total_decoded_bytes.saturating_add(accounted_bytes);
+        if total_decoded_bytes > MAX_WALLPAPER_DECODED_BYTES {
+            keep_first_frame(&mut decoded);
+            break;
+        }
+        premultiply_rgba_in_place(&mut raw);
         decoded.push(DecodedWallpaperFrame {
             width,
             height,
-            rgba_premultiplied: premultiply_rgba(buffer.as_raw()),
+            rgba_premultiplied: raw,
             delay_ms,
         });
     }
     Ok(decoded)
 }
 
+fn keep_first_frame(frames: &mut Vec<DecodedWallpaperFrame>) {
+    tracing::warn!("animated wallpaper is too large, showing its first frame only");
+    frames.truncate(1);
+    frames.shrink_to_fit();
+    if let Some(first) = frames.first_mut() {
+        first.delay_ms = 0;
+    }
+}
+
+pub fn premultiply_rgba_in_place(rgba: &mut [u8]) {
+    for px in rgba.chunks_exact_mut(4) {
+        let a = px[3] as u32;
+        px[0] = ((px[0] as u32 * a + 127) / 255) as u8;
+        px[1] = ((px[1] as u32 * a + 127) / 255) as u8;
+        px[2] = ((px[2] as u32 * a + 127) / 255) as u8;
+    }
+}
+
 pub fn premultiply_rgba(raw: &[u8]) -> Vec<u8> {
-    let mut out = vec![0u8; raw.len()];
-    for (src, dst) in raw.chunks_exact(4).zip(out.chunks_exact_mut(4)) {
-        let a = src[3] as u32;
-        dst[0] = ((src[0] as u32 * a + 127) / 255) as u8;
-        dst[1] = ((src[1] as u32 * a + 127) / 255) as u8;
-        dst[2] = ((src[2] as u32 * a + 127) / 255) as u8;
-        dst[3] = src[3];
+    let mut out = raw.to_vec();
+    premultiply_rgba_in_place(&mut out);
+    let rem = out.len() % 4;
+    if rem != 0 {
+        let start = out.len() - rem;
+        out[start..].fill(0);
     }
     out
 }
@@ -601,5 +726,110 @@ impl D3D11UnderlayRenderer {
         wallpaper.dirty = false;
         let hr = unsafe { self.swapchain.Present(0, DXGI_PRESENT(0)) };
         hr.ok().map_err(GpuiError::from)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn encode_test_gif() -> Vec<u8> {
+        let mut gif_bytes = Vec::new();
+        {
+            let mut encoder = image::codecs::gif::GifEncoder::new(&mut gif_bytes);
+            let f1 = image::Frame::from_parts(
+                image::RgbaImage::from_pixel(2, 2, image::Rgba([255, 0, 0, 255])),
+                0,
+                0,
+                image::Delay::from_numer_denom_ms(50, 1),
+            );
+            let f2 = image::Frame::from_parts(
+                image::RgbaImage::from_pixel(2, 2, image::Rgba([0, 255, 0, 255])),
+                0,
+                0,
+                image::Delay::from_numer_denom_ms(50, 1),
+            );
+            encoder.encode_frames([f1, f2]).expect("encode test gif");
+        }
+        gif_bytes
+    }
+
+    #[test]
+    fn apply_spec_params_updates_in_place_without_resetting_animation_frame() {
+        let gif_bytes = encode_test_gif();
+        let initial = WallpaperSpec {
+            url_or_path: "anim.gif".to_owned(),
+            opacity: 0.5,
+            blur_px: 4.0,
+            animated: true,
+        };
+        let mut wp = UnderlayWallpaper::load_from_bytes(&gif_bytes, &initial).expect("decode gif");
+        assert!(wp.tick(60));
+        assert_eq!(wp.current_frame, 1);
+        wp.dirty = false;
+
+        // Identical params are a no-op and do not mark dirty.
+        assert!(!wp.apply_spec_params(&initial));
+        assert!(!wp.dirty);
+        assert_eq!(wp.current_frame, 1);
+
+        // Updated params clamp/sanitize, mark dirty, and preserve current_frame.
+        let updated = WallpaperSpec {
+            url_or_path: "anim.gif".to_owned(),
+            opacity: 1.5,
+            blur_px: -3.0,
+            animated: true,
+        };
+        assert!(wp.apply_spec_params(&updated));
+        assert!(wp.dirty);
+        assert_eq!(wp.opacity, 1.0);
+        assert_eq!(wp.blur_px, 0.0);
+        assert_eq!(wp.current_frame, 1);
+    }
+
+    #[test]
+    fn source_fingerprint_tracks_path_length_and_mtime() {
+        let unique = format!(
+            "sunrise_wp_fp_test_{}_{}.bin",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let path = std::env::temp_dir().join(unique);
+        std::fs::write(&path, b"abcd").expect("write temp file");
+        let path_str = path.to_str().expect("utf-8 temp path");
+
+        let meta1 = std::fs::metadata(&path).expect("metadata 1");
+        let fp1 = WallpaperSourceFingerprint::from_metadata(path_str, &meta1)
+            .expect("fingerprint 1");
+        assert_eq!(fp1.path, path_str);
+        assert_eq!(fp1.len, 4);
+
+        let fp_other_path = WallpaperSourceFingerprint::from_metadata("other.png", &meta1)
+            .expect("fingerprint other path");
+        assert_ne!(fp1, fp_other_path);
+
+        // Update mtime while keeping the same byte length.
+        let file = File::options().write(true).open(&path).expect("open for mtime");
+        file.set_modified(fp1.modified + Duration::from_secs(5))
+            .expect("set_modified");
+        drop(file);
+        let meta2 = std::fs::metadata(&path).expect("metadata 2");
+        let fp2 = WallpaperSourceFingerprint::from_metadata(path_str, &meta2)
+            .expect("fingerprint 2");
+        assert_ne!(fp1, fp2);
+
+        // Update byte length.
+        std::fs::write(&path, b"abcdefgh").expect("rewrite temp file");
+        let meta3 = std::fs::metadata(&path).expect("metadata 3");
+        let fp3 = WallpaperSourceFingerprint::from_metadata(path_str, &meta3)
+            .expect("fingerprint 3");
+        assert_eq!(fp3.len, 8);
+        assert_ne!(fp2, fp3);
+
+        let _ = std::fs::remove_file(&path);
     }
 }

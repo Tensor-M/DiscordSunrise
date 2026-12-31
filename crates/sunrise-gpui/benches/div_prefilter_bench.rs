@@ -19,24 +19,28 @@ fn median_ns(samples: &mut [f64]) -> f64 {
 fn main() {
     let engine = GuiMutationEngine::new();
     for i in 0..16 {
-        engine.register_rule(GuiMutationRule {
-            rule_id: format!("rule-{i}"),
-            plugin_id: "bench-plugin".to_owned(),
-            selector: ElementSelector::parse(&format!("#target-slot-anchor-{i}")),
-            op: GuiMutationOp::Hide,
-            priority: 0,
-            enabled: true,
-        });
+        engine
+            .register_rule(GuiMutationRule {
+                rule_id: format!("rule-{i}"),
+                plugin_id: "bench-plugin".to_owned(),
+                selector: ElementSelector::parse(&format!("#target-slot-anchor-{i}")),
+                op: GuiMutationOp::Hide,
+                priority: 0,
+                enabled: true,
+            })
+            .unwrap();
     }
 
     let decorations = Decorations::default();
     for i in 0..8 {
-        decorations.add(DecoratorSpec {
-            plugin_id: "bench-plugin".to_owned(),
-            handler_id: i + 1,
-            prefix: format!("message-username-{i}-"),
-            place: DecorationPlace::End,
-        });
+        decorations
+            .add(DecoratorSpec {
+                plugin_id: "bench-plugin".to_owned(),
+                handler_id: i + 1,
+                prefix: format!("message-username-{i}-"),
+                place: DecorationPlace::End,
+            })
+            .unwrap();
     }
     decorations.flush();
 

@@ -38,6 +38,7 @@ impl sunrise_abi::MetaStore for BenchBridge {
     fn set_meta(&self, _: &str, _: Snowflake, _: &str, _: &str) -> Result<(), BridgeError> { Ok(()) }
     fn remove_meta(&self, _: &str, _: Snowflake, _: &str) -> Result<(), BridgeError> { Ok(()) }
     fn snapshot_meta(&self, _: &str, _: Snowflake) -> BTreeMap<String, String> { BTreeMap::new() }
+    fn clear_meta_scope(&self, _: &str) -> Result<(), BridgeError> { Ok(()) }
 }
 
 impl sunrise_abi::SlotCommitSink for BenchBridge {

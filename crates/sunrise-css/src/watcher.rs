@@ -42,9 +42,9 @@ enum WorkerCommand {
 }
 
 struct SharedState {
-    stylesheet: RwLock<Arc<CompiledStylesheet>>,
-    stylesheets: RwLock<Arc<Vec<CompiledStylesheet>>>,
-    index: RwLock<Arc<SelectorIndex>>,
+    stylesheet: RwLock<Option<(u64, Arc<CompiledStylesheet>)>>,
+    stylesheets: RwLock<(u64, Arc<Vec<CompiledStylesheet>>)>,
+    index: RwLock<Option<(u64, Arc<SelectorIndex>)>>,
     generation: AtomicU64,
     last_compile_us: AtomicU64,
 }
@@ -62,12 +62,11 @@ impl StylesheetWatcher {
         debounce: Duration,
         on_reload: Option<Arc<dyn Fn(ReloadEvent) + Send + Sync>>,
     ) -> Result<Self, CssError> {
-        let (initial_sheets, initial_sheet, _) = compile_sources(&sources)?;
-        let initial_index = SelectorIndex::build(&initial_sheet);
+        let (initial_sheets, _) = compile_sources(&sources)?;
         let state = Arc::new(SharedState {
-            stylesheet: RwLock::new(Arc::new(initial_sheet)),
-            stylesheets: RwLock::new(Arc::new(initial_sheets)),
-            index: RwLock::new(Arc::new(initial_index)),
+            stylesheet: RwLock::new(None),
+            stylesheets: RwLock::new((1, Arc::new(initial_sheets))),
+            index: RwLock::new(None),
             generation: AtomicU64::new(1),
             last_compile_us: AtomicU64::new(0),
         });
@@ -107,7 +106,8 @@ impl StylesheetWatcher {
                                     match msg {
                                         Ok(WorkerCommand::Stop) | Err(_) => break,
                                         Ok(WorkerCommand::ReloadNow(reply)) => {
-                                            let res = execute_reload(&sources, &worker_state, on_reload.as_ref());
+                                            let res = execute_reload(&sources, &worker_state, on_reload.as_ref(), true)
+                                                .map(|evt| evt.expect("ReloadNow always returns ReloadEvent"));
                                             let _ = reply.send(res);
                                             deadline = None;
                                         }
@@ -124,7 +124,7 @@ impl StylesheetWatcher {
                                     }
                                 }
                                 default(wait) => {
-                                    let _ = execute_reload(&sources, &worker_state, on_reload.as_ref());
+                                    let _ = execute_reload(&sources, &worker_state, on_reload.as_ref(), false);
                                     deadline = None;
                                 }
                             }
@@ -135,7 +135,8 @@ impl StylesheetWatcher {
                                     match msg {
                                         Ok(WorkerCommand::Stop) | Err(_) => break,
                                         Ok(WorkerCommand::ReloadNow(reply)) => {
-                                            let res = execute_reload(&sources, &worker_state, on_reload.as_ref());
+                                            let res = execute_reload(&sources, &worker_state, on_reload.as_ref(), true)
+                                                .map(|evt| evt.expect("ReloadNow always returns ReloadEvent"));
                                             let _ = reply.send(res);
                                         }
                                     }
@@ -165,16 +166,61 @@ impl StylesheetWatcher {
         })
     }
 
+    fn snapshot_with_generation(&self) -> (u64, Arc<CompiledStylesheet>) {
+        let (sheet_gen, sheets) = {
+            let guard = self.state.stylesheets.read();
+            (guard.0, Arc::clone(&guard.1))
+        };
+        if let Some((cached_gen, cached)) = self.state.stylesheet.read().as_ref() {
+            if *cached_gen == sheet_gen {
+                return (sheet_gen, Arc::clone(cached));
+            }
+        }
+        let merged = Arc::new(merge_watched_stylesheets(&sheets));
+        let mut sheet_guard = self.state.stylesheet.write();
+        if let Some((cached_gen, cached)) = sheet_guard.as_ref() {
+            if *cached_gen == sheet_gen {
+                return (sheet_gen, Arc::clone(cached));
+            }
+        }
+        if self.state.generation.load(Ordering::Acquire) == sheet_gen {
+            *sheet_guard = Some((sheet_gen, Arc::clone(&merged)));
+        }
+        (sheet_gen, merged)
+    }
+
     pub fn snapshot(&self) -> Arc<CompiledStylesheet> {
-        Arc::clone(&self.state.stylesheet.read())
+        self.snapshot_with_generation().1
     }
 
     pub fn stylesheets_snapshot(&self) -> Arc<Vec<CompiledStylesheet>> {
-        Arc::clone(&self.state.stylesheets.read())
+        Arc::clone(&self.state.stylesheets.read().1)
     }
 
     pub fn index(&self) -> Arc<SelectorIndex> {
-        Arc::clone(&self.state.index.read())
+        let current_gen = self.state.generation.load(Ordering::Acquire);
+        if let Some((cached_gen, cached)) = self.state.index.read().as_ref() {
+            if *cached_gen == current_gen {
+                return Arc::clone(cached);
+            }
+        }
+        let (sheet_gen, sheet) = self.snapshot_with_generation();
+        if let Some((cached_gen, cached)) = self.state.index.read().as_ref() {
+            if *cached_gen == sheet_gen {
+                return Arc::clone(cached);
+            }
+        }
+        let built = Arc::new(SelectorIndex::build(&sheet));
+        let mut idx_guard = self.state.index.write();
+        if let Some((cached_gen, cached)) = idx_guard.as_ref() {
+            if *cached_gen == sheet_gen {
+                return Arc::clone(cached);
+            }
+        }
+        if self.state.generation.load(Ordering::Acquire) == sheet_gen {
+            *idx_guard = Some((sheet_gen, Arc::clone(&built)));
+        }
+        built
     }
 
     pub fn generation(&self) -> u64 {
@@ -240,58 +286,77 @@ fn execute_reload(
     sources: &[WatchSource],
     state: &SharedState,
     on_reload: Option<&Arc<dyn Fn(ReloadEvent) + Send + Sync>>,
-) -> Result<ReloadEvent, CssError> {
+    return_event: bool,
+) -> Result<Option<ReloadEvent>, CssError> {
     let start = Instant::now();
     match compile_sources(sources) {
-        Ok((sheets, sheet, compile_us)) => {
-            let index = SelectorIndex::build(&sheet);
-            let rule_count = sheet.rules.len();
-            let diagnostics = sheet.diagnostics.clone();
-            {
-                let mut sheet_guard = state.stylesheet.write();
+        Ok((sheets, compile_us)) => {
+            let emit_event = return_event || on_reload.is_some();
+            let (rule_count, diagnostics) = if emit_event {
+                (watched_rule_count(&sheets), collect_watched_diagnostics(&sheets))
+            } else {
+                (0, Vec::new())
+            };
+            let (sheets_for_state, sheets_for_event) = if emit_event {
+                (Arc::new(sheets.clone()), Some(sheets))
+            } else {
+                (Arc::new(sheets), None)
+            };
+            let next_gen = {
                 let mut sheets_guard = state.stylesheets.write();
+                let mut sheet_guard = state.stylesheet.write();
                 let mut idx_guard = state.index.write();
-                *sheet_guard = Arc::new(sheet);
-                *sheets_guard = Arc::new(sheets.clone());
-                *idx_guard = Arc::new(index);
-            }
-            let next_gen = state.generation.fetch_add(1, Ordering::Release) + 1;
+                let next_gen = state.generation.fetch_add(1, Ordering::AcqRel) + 1;
+                *sheets_guard = (next_gen, sheets_for_state);
+                *sheet_guard = None;
+                *idx_guard = None;
+                next_gen
+            };
             let total_us = compile_us.max(start.elapsed().as_micros() as u64);
             state.last_compile_us.store(total_us, Ordering::Release);
+            if !emit_event {
+                return Ok(None);
+            }
             let event = ReloadEvent {
                 generation: next_gen,
                 compile_us: total_us,
                 rule_count,
                 diagnostics,
-                stylesheets: sheets,
+                stylesheets: sheets_for_event.unwrap_or_default(),
                 error: None,
             };
-            if let Some(cb) = on_reload {
-                cb(event.clone());
+            if return_event {
+                if let Some(cb) = on_reload {
+                    cb(event.clone());
+                }
+                Ok(Some(event))
+            } else {
+                if let Some(cb) = on_reload {
+                    cb(event);
+                }
+                Ok(None)
             }
-            Ok(event)
         }
         Err(err) => {
             tracing::warn!(error = %err, "stylesheet reload failed; retaining previous snapshot");
-            let event = ReloadEvent {
-                generation: state.generation.load(Ordering::Acquire),
-                compile_us: start.elapsed().as_micros() as u64,
-                rule_count: state.stylesheet.read().rules.len(),
-                diagnostics: Vec::new(),
-                stylesheets: Vec::new(),
-                error: Some(err.to_string()),
-            };
             if let Some(cb) = on_reload {
-                cb(event.clone());
+                let rule_count = watched_rule_count(&state.stylesheets.read().1);
+                let event = ReloadEvent {
+                    generation: state.generation.load(Ordering::Acquire),
+                    compile_us: start.elapsed().as_micros() as u64,
+                    rule_count,
+                    diagnostics: Vec::new(),
+                    stylesheets: Vec::new(),
+                    error: Some(err.to_string()),
+                };
+                cb(event);
             }
             Err(err)
         }
     }
 }
 
-fn compile_sources(
-    sources: &[WatchSource],
-) -> Result<(Vec<CompiledStylesheet>, CompiledStylesheet, u64), CssError> {
+fn compile_sources(sources: &[WatchSource]) -> Result<(Vec<CompiledStylesheet>, u64), CssError> {
     let start = Instant::now();
     let mut compiled = Vec::with_capacity(sources.len());
     for src in sources {
@@ -316,12 +381,33 @@ fn compile_sources(
         };
         compiled.push(sheet);
     }
-    let merged = if compiled.len() == 1 {
-        compiled[0].clone()
+    Ok((compiled, start.elapsed().as_micros() as u64))
+}
+
+fn merge_watched_stylesheets(sheets: &[CompiledStylesheet]) -> CompiledStylesheet {
+    if sheets.len() == 1 {
+        sheets[0].clone()
     } else {
-        merge_stylesheets(&compiled, "watched-bundle")
-    };
-    Ok((compiled, merged, start.elapsed().as_micros() as u64))
+        merge_stylesheets(sheets, "watched-bundle")
+    }
+}
+
+fn watched_rule_count(sheets: &[CompiledStylesheet]) -> usize {
+    sheets.iter().map(|sheet| sheet.rules.len()).sum()
+}
+
+fn collect_watched_diagnostics(sheets: &[CompiledStylesheet]) -> Vec<ThemeImportDiagnostic> {
+    if sheets.len() <= 1 {
+        return sheets.first().map(|sheet| sheet.diagnostics.clone()).unwrap_or_default();
+    }
+    let mut indices: Vec<usize> = (0..sheets.len()).collect();
+    indices.sort_by_key(|&i| (sheets[i].layer_order, i));
+    let total_len: usize = sheets.iter().map(|sheet| sheet.diagnostics.len()).sum();
+    let mut diagnostics = Vec::with_capacity(total_len);
+    for idx in indices {
+        diagnostics.extend(sheets[idx].diagnostics.iter().cloned());
+    }
+    diagnostics
 }
 
 fn is_relevant_event(evt: Result<Event, notify::Error>, targets: &HashSet<PathBuf>) -> bool {

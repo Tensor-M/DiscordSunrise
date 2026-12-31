@@ -1,6 +1,7 @@
 use serde::Deserialize;
 use sunrise_abi::{
-    Decoration, DecorationPlace, DecoratorSpec, HandlerId, NodeId, StyleProps,
+    Decoration, DecorationPlace, DecoratorSpec, HandlerId, MAX_DECORATOR_PLACE_JSON_BYTES,
+    MAX_DECORATORS_PER_PLUGIN, NodeId, StyleProps,
 };
 
 use super::*;
@@ -76,21 +77,51 @@ pub(super) fn add_to<'js>(
                 st.broker
                     .require(PluginPermission::UI_SLOTS, "gui.decorate")
                     .map_err(|e| throw_js(&ctx, e))?;
+                let place = match (place.0.flatten(), beside.0.flatten().as_deref()) {
+                    (Some(place), _) => {
+                        if place.len() > MAX_DECORATOR_PLACE_JSON_BYTES {
+                            return Err(throw_js(
+                                &ctx,
+                                RuntimeError::InvalidArgument(format!(
+                                    "decorator place JSON exceeds maximum size of {MAX_DECORATOR_PLACE_JSON_BYTES} bytes"
+                                )),
+                            ));
+                        }
+                        serde_json::from_str(&place).map_err(|e| throw_js(&ctx, e.into()))?
+                    }
+                    (None, Some("name")) => DecorationPlace::Name,
+                    _ => DecorationPlace::End,
+                };
                 let decorator = DecoratorSpec {
                     plugin_id: st.plugin_id.clone(),
                     handler_id,
                     prefix,
-                    place: match (place.0.flatten(), beside.0.flatten().as_deref()) {
-                        (Some(place), _) => {
-                            serde_json::from_str(&place).map_err(|e| throw_js(&ctx, e.into()))?
-                        }
-                        (None, Some("name")) => DecorationPlace::Name,
-                        _ => DecorationPlace::End,
-                    },
+                    place,
                 };
+                decorator
+                    .validate()
+                    .map_err(|e| throw_js(&ctx, RuntimeError::InvalidArgument(e)))?;
                 if st.is_staging() {
-                    st.pending.lock().decorators.decorators.push(decorator);
-                    return Ok(());
+                    {
+                        let mut pending = st.pending.lock();
+                        let decorators = &mut pending.decorators.decorators;
+                        if let Some(existing) =
+                            decorators.iter_mut().find(|d| d.handler_id == decorator.handler_id)
+                        {
+                            *existing = decorator;
+                            return Ok(());
+                        }
+                        if decorators.len() < MAX_DECORATORS_PER_PLUGIN {
+                            decorators.push(decorator);
+                            return Ok(());
+                        }
+                    }
+                    return Err(throw_js(
+                        &ctx,
+                        RuntimeError::InvalidArgument(format!(
+                            "a plugin can have {MAX_DECORATORS_PER_PLUGIN} decorators"
+                        )),
+                    ));
                 }
                 st.bridge
                     .add_decorator(decorator)

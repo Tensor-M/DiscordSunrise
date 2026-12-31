@@ -19,7 +19,6 @@ use crate::avatar_dots::DotSize;
 use crate::decorate::{HOST_PREFIX, global_decorations};
 use crate::dom_mutations::{are_dom_mutations_active, mutation_engine};
 use crate::redraw::read_at;
-use crate::scope_tree::{PHOENIX_SHARED_STRING_ARC_FLAG, PHOENIX_SHARED_STRING_STATIC_FLAG};
 use crate::seams::{
     MAX_STYLE_REFINEMENT_SIZE, ManaThemeTokens, STYLE_REFINEMENT_SIZE, StyleRefinementPatcher,
     global_seam_coordinator,
@@ -466,26 +465,7 @@ fn is_plausible_ptr(addr: usize) -> bool {
 }
 
 pub(crate) unsafe fn shared_text<'a>(at: usize) -> Option<&'a [u8]> {
-    let tag: u8 = unsafe { read_at(at, 0) };
-    let (start, len) = match tag {
-        PHOENIX_SHARED_STRING_STATIC_FLAG | PHOENIX_SHARED_STRING_ARC_FLAG => {
-            let start: usize = unsafe { read_at(at, 8) };
-            let len: usize = unsafe { read_at(at, 16) };
-            if !(MIN_VALID_USER_PTR..=MAX_VALID_USER_PTR).contains(&start) {
-                return None;
-            }
-            let counts = if tag == PHOENIX_SHARED_STRING_ARC_FLAG {
-                COUNTS_SIZE
-            } else {
-                0
-            };
-            (start + counts, len)
-        }
-        _ if tag < PHOENIX_SHARED_STRING_STATIC_FLAG => (at + 1, tag.into()),
-        _ => return None,
-    };
-    (len != 0 && len <= MAX_NAME_LEN)
-        .then(|| unsafe { std::slice::from_raw_parts(start as *const u8, len) })
+    unsafe { crate::ffi_guard::read_phoenix_shared_string_bytes(at as *const u8, MAX_NAME_LEN) }
 }
 
 #[derive(Clone, Copy)]
@@ -882,18 +862,43 @@ impl NodeRef<'_> {
             .host()
             .style_size()
             .clamp(STYLE_REFINEMENT_SIZE, MAX_STYLE_REFINEMENT_SIZE);
-        let content = (style + COUNTS_SIZE) as *mut u8;
-        let content = unsafe { std::slice::from_raw_parts_mut(content, size) };
+        let Some(content) = (unsafe { style_content_slice_mut(style, size) }) else {
+            return;
+        };
         for patch in styles {
             let _ = patcher.patch_buffer(content, &patch.taffy, &patch.visual, &tokens, true);
         }
     }
 }
 
+unsafe fn style_content_slice_mut<'a>(style: usize, size: usize) -> Option<&'a mut [u8]> {
+    let content = crate::ffi_guard::checked_user_add(style, COUNTS_SIZE)?;
+    unsafe {
+        crate::ffi_guard::bounded_typed_slice_mut::<u8>(
+            content as *mut u8,
+            size,
+            MAX_STYLE_REFINEMENT_SIZE,
+        )
+    }
+}
+
 struct Visit {
-    before: usize,
+    before: Option<usize>,
     is_inside_parent: bool,
     is_hidden: bool,
+}
+
+impl Drop for Visit {
+    fn drop(&mut self) {
+        if let Some(before) = self.before {
+            CURRENT.store(before, Ordering::Relaxed);
+        }
+        if self.is_inside_parent {
+            if let Some(engine) = mutation_engine() {
+                engine.leave_parent();
+            }
+        }
+    }
 }
 
 #[inline]
@@ -955,10 +960,14 @@ unsafe fn visit_named_node(
         return None;
     }
     let mut plan = NodePlan::default();
-    let mut is_inside_parent = false;
-    if let Some(engine) = mutation_engine().filter(|engine| engine.has_rules()) {
-        is_inside_parent = engine.plan_node(&names, &mut plan);
-    }
+    let is_inside_parent = mutation_engine()
+        .filter(|engine| engine.has_rules())
+        .is_some_and(|engine| engine.plan_node(&names, &mut plan));
+    let mut visit = Visit {
+        before: None,
+        is_inside_parent,
+        is_hidden: false,
+    };
     global_decorations().plan_node(&names, window, &mut plan);
     for (id, place) in &plan.hosts {
         unsafe { this.add_host(bindings, *id, place) };
@@ -968,20 +977,9 @@ unsafe fn visit_named_node(
     }
     let before = CURRENT.load(Ordering::Relaxed);
     CURRENT.store(this.at, Ordering::Relaxed);
-    Some(Visit {
-        before,
-        is_inside_parent,
-        is_hidden: plan.is_hidden,
-    })
-}
-
-fn leave_node(visit: &Visit) {
-    CURRENT.store(visit.before, Ordering::Relaxed);
-    if visit.is_inside_parent {
-        if let Some(engine) = mutation_engine() {
-            engine.leave_parent();
-        }
-    }
+    visit.before = Some(before);
+    visit.is_hidden = plan.is_hidden;
+    Some(visit)
 }
 
 #[inline(never)]
@@ -1035,6 +1033,29 @@ pub(crate) fn style_host_div(
     patch_div_style_with(host, div, patcher, tokens, &taffy, &visual, None);
 }
 
+#[inline]
+unsafe fn render_with_visit(
+    out: *mut PhoenixAnyElement,
+    visit: Visit,
+    make_hidden: impl FnOnce() -> Option<PhoenixAnyElement>,
+    render: impl FnOnce() -> *mut PhoenixAnyElement,
+) -> *mut PhoenixAnyElement {
+    let hidden = if visit.is_hidden
+        && crate::ffi_guard::checked_aligned_user_ptr::<PhoenixAnyElement>(out as usize).is_some()
+    {
+        make_hidden()
+    } else {
+        None
+    };
+    match hidden {
+        Some(element) => {
+            unsafe { out.write(element) };
+            out
+        }
+        None => render(),
+    }
+}
+
 unsafe fn render_node(
     out: *mut PhoenixAnyElement,
     node: *mut u8,
@@ -1044,16 +1065,7 @@ unsafe fn render_node(
     let Some(visit) = (unsafe { enter_node(node, window) }) else {
         return render();
     };
-    let hidden = visit.is_hidden.then(hidden_element).flatten();
-    let result = match hidden {
-        Some(element) => {
-            unsafe { out.write(element) };
-            out
-        }
-        None => render(),
-    };
-    leave_node(&visit);
-    result
+    unsafe { render_with_visit(out, visit, hidden_element, render) }
 }
 
 pub unsafe extern "C" fn sunrise_node_render_detour(
@@ -1163,5 +1175,260 @@ mod tests {
         for other in ["snr-", "snr-r", "snr-x5", "snr-r5x", "member-row-5"] {
             assert_eq!(HostId::parse(other), None, "{other}");
         }
+    }
+
+    #[test]
+    fn visit_drop_restores_current_and_parent_scope_after_panic() {
+        use crate::dom_mutations::{
+            ElementSelector, GuiMutationEngine, GuiMutationOp, GuiMutationRule,
+            register_global_mutation_engine,
+        };
+
+        register_global_mutation_engine(Arc::new(GuiMutationEngine::new()));
+        let engine = mutation_engine().expect("global mutation engine registered");
+        let plugin_id = "node_tree_visit_drop_test";
+        engine.register_rule(GuiMutationRule {
+            rule_id: "hide-child-inside-parent".to_owned(),
+            plugin_id: plugin_id.to_owned(),
+            selector: ElementSelector::parse("#visit-drop-parent #visit-drop-child"),
+            op: GuiMutationOp::Hide,
+            priority: 0,
+            enabled: true,
+        }).unwrap();
+
+        let saved_current = CURRENT.load(Ordering::Relaxed);
+
+        // Case 1: Panic inside render_with_visit after CURRENT was updated and parent pushed.
+        let mut plan = NodePlan::default();
+        assert!(engine.plan_node(&[("visit-drop-parent", true)], &mut plan));
+        let mut inside_plan = NodePlan::default();
+        engine.plan_node(&[("visit-drop-child", true)], &mut inside_plan);
+        assert!(inside_plan.is_hidden);
+
+        let before_addr = 0x1111_0000usize;
+        let current_addr = 0x2222_0000usize;
+        CURRENT.store(current_addr, Ordering::Relaxed);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let visit = Visit {
+                before: Some(before_addr),
+                is_inside_parent: true,
+                is_hidden: false,
+            };
+            let _ = unsafe {
+                render_with_visit(
+                    std::ptr::null_mut(),
+                    visit,
+                    || None,
+                    || -> *mut PhoenixAnyElement { panic!("simulated render panic") },
+                )
+            };
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(CURRENT.load(Ordering::Relaxed), before_addr);
+
+        let mut after_plan = NodePlan::default();
+        engine.plan_node(&[("visit-drop-child", true)], &mut after_plan);
+        assert!(
+            !after_plan.is_hidden,
+            "parent scope should have been popped on unwind"
+        );
+
+        // Case 2: Panic after plan_node pushed a parent scope but before CURRENT was updated.
+        let mut plan = NodePlan::default();
+        assert!(engine.plan_node(&[("visit-drop-parent", true)], &mut plan));
+        CURRENT.store(current_addr, Ordering::Relaxed);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _visit = Visit {
+                before: None,
+                is_inside_parent: true,
+                is_hidden: false,
+            };
+            panic!("simulated visit_named_node panic");
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(
+            CURRENT.load(Ordering::Relaxed),
+            current_addr,
+            "Visit with before=None must not overwrite CURRENT"
+        );
+        let mut after_plan = NodePlan::default();
+        engine.plan_node(&[("visit-drop-child", true)], &mut after_plan);
+        assert!(
+            !after_plan.is_hidden,
+            "parent scope should still be popped when before=None"
+        );
+
+        CURRENT.store(saved_current, Ordering::Relaxed);
+        engine.unregister_plugin_rules(plugin_id);
+    }
+
+    #[test]
+    fn render_with_visit_rejects_invalid_or_misaligned_out_without_calling_hidden() {
+        let mut aligned_buf = [0u64; 8];
+        let misaligned_out =
+            ((aligned_buf.as_mut_ptr() as usize) + 1) as *mut PhoenixAnyElement;
+        let below_min_out = (MIN_VALID_USER_PTR - 8) as *mut PhoenixAnyElement;
+        let end_overflow_out =
+            ((MAX_VALID_USER_PTR - 8) & !7) as *mut PhoenixAnyElement;
+
+        for invalid_out in [
+            std::ptr::null_mut(),
+            misaligned_out,
+            below_min_out,
+            end_overflow_out,
+        ] {
+            let hidden_called = Cell::new(false);
+            let render_called = Cell::new(false);
+            let sentinel = aligned_buf.as_mut_ptr() as *mut PhoenixAnyElement;
+            let visit = Visit {
+                before: None,
+                is_inside_parent: false,
+                is_hidden: true,
+            };
+            let result = unsafe {
+                render_with_visit(
+                    invalid_out,
+                    visit,
+                    || {
+                        hidden_called.set(true);
+                        Some(PhoenixAnyElement {
+                            arena_token: 1,
+                            element_ptr: 2,
+                            vtable_ptr: 3,
+                            reserved: 0,
+                        })
+                    },
+                    || {
+                        render_called.set(true);
+                        sentinel
+                    },
+                )
+            };
+            assert!(
+                !hidden_called.get(),
+                "hidden_element must not be called for invalid out {invalid_out:?}"
+            );
+            assert!(
+                render_called.get(),
+                "render fallback must run for invalid out {invalid_out:?}"
+            );
+            assert_eq!(result, sentinel);
+        }
+
+        // Valid aligned output pointer receives the hidden element and skips render().
+        let mut valid_out = PhoenixAnyElement::empty();
+        let expected = PhoenixAnyElement {
+            arena_token: 0x10,
+            element_ptr: 0x20,
+            vtable_ptr: 0x30,
+            reserved: 0,
+        };
+        let render_called = Cell::new(false);
+        let visit = Visit {
+            before: None,
+            is_inside_parent: false,
+            is_hidden: true,
+        };
+        let result = unsafe {
+            render_with_visit(
+                &mut valid_out,
+                visit,
+                || Some(expected),
+                || {
+                    render_called.set(true);
+                    std::ptr::null_mut()
+                },
+            )
+        };
+        assert!(!render_called.get());
+        assert_eq!(result, &mut valid_out as *mut PhoenixAnyElement);
+        assert_eq!(valid_out, expected);
+    }
+
+    #[test]
+    fn shared_text_rejects_boundary_overflow_and_invalid_addresses() {
+        use crate::ffi_guard::{
+            PHOENIX_SHARED_STRING_ARC_TAG, PHOENIX_SHARED_STRING_STATIC_TAG,
+        };
+
+        // Invalid / header-straddling base addresses are rejected without dereferencing.
+        assert_eq!(unsafe { shared_text(0) }, None);
+        assert_eq!(unsafe { shared_text(MAX_VALID_USER_PTR) }, None);
+        assert_eq!(unsafe { shared_text(MAX_VALID_USER_PTR - 22) }, None);
+        assert_eq!(unsafe { shared_text(MAX_VALID_USER_PTR + 1) }, None);
+
+        // Valid inline string.
+        let mut inline_str = [0u8; 24];
+        inline_str[0] = 5;
+        inline_str[1..6].copy_from_slice(b"hello");
+        assert_eq!(
+            unsafe { shared_text(inline_str.as_ptr() as usize) },
+            Some(&b"hello"[..])
+        );
+
+        // Static string whose end address overflows MAX_VALID_USER_PTR must be rejected.
+        let mut static_overflow = [0u8; 24];
+        static_overflow[0] = PHOENIX_SHARED_STRING_STATIC_TAG;
+        static_overflow[8..16].copy_from_slice(&(MAX_VALID_USER_PTR - 4).to_le_bytes());
+        static_overflow[16..24].copy_from_slice(&16usize.to_le_bytes());
+        assert_eq!(
+            unsafe { shared_text(static_overflow.as_ptr() as usize) },
+            None
+        );
+
+        // Arc string whose data start (arc_ptr + COUNTS_SIZE) overflows MAX_VALID_USER_PTR.
+        let mut arc_overflow = [0u8; 24];
+        arc_overflow[0] = PHOENIX_SHARED_STRING_ARC_TAG;
+        arc_overflow[8..16].copy_from_slice(&(MAX_VALID_USER_PTR - 8).to_le_bytes());
+        arc_overflow[16..24].copy_from_slice(&4usize.to_le_bytes());
+        assert_eq!(unsafe { shared_text(arc_overflow.as_ptr() as usize) }, None);
+
+        // Static string exceeding MAX_NAME_LEN must be rejected.
+        let long_buf = [b'a'; MAX_NAME_LEN + 1];
+        let mut too_long = [0u8; 24];
+        too_long[0] = PHOENIX_SHARED_STRING_STATIC_TAG;
+        too_long[8..16].copy_from_slice(&(long_buf.as_ptr() as usize).to_le_bytes());
+        too_long[16..24].copy_from_slice(&(MAX_NAME_LEN + 1).to_le_bytes());
+        assert_eq!(unsafe { shared_text(too_long.as_ptr() as usize) }, None);
+    }
+
+    #[test]
+    fn change_style_slice_rejects_boundary_overflow() {
+        // Valid allocation with ArcInner header + style payload.
+        let mut buf = vec![0u8; COUNTS_SIZE + STYLE_REFINEMENT_SIZE];
+        let slice = unsafe { style_content_slice_mut(buf.as_mut_ptr() as usize, STYLE_REFINEMENT_SIZE) }
+            .expect("valid style buffer should produce a mutable slice");
+        assert_eq!(slice.len(), STYLE_REFINEMENT_SIZE);
+        slice[0] = 0xAB;
+        assert_eq!(buf[COUNTS_SIZE], 0xAB);
+
+        // style + COUNTS_SIZE crosses MAX_VALID_USER_PTR.
+        assert!(
+            unsafe { style_content_slice_mut(MAX_VALID_USER_PTR - 8, STYLE_REFINEMENT_SIZE) }
+                .is_none()
+        );
+
+        // style + COUNTS_SIZE is in bounds, but style + COUNTS_SIZE + size - 1 exceeds MAX_VALID_USER_PTR.
+        assert!(
+            unsafe {
+                style_content_slice_mut(
+                    MAX_VALID_USER_PTR - COUNTS_SIZE - 16,
+                    STYLE_REFINEMENT_SIZE,
+                )
+            }
+            .is_none()
+        );
+
+        // Zero size or size > MAX_STYLE_REFINEMENT_SIZE must be rejected.
+        assert!(unsafe { style_content_slice_mut(buf.as_mut_ptr() as usize, 0) }.is_none());
+        assert!(
+            unsafe {
+                style_content_slice_mut(
+                    buf.as_mut_ptr() as usize,
+                    MAX_STYLE_REFINEMENT_SIZE + 1,
+                )
+            }
+            .is_none()
+        );
     }
 }

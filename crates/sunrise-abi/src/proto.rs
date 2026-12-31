@@ -352,6 +352,11 @@ pub enum EndpointRuleAction {
     Pass,
 }
 
+pub const MAX_ENDPOINT_RULES_PER_PLUGIN: usize = 256;
+pub const MAX_ENDPOINT_RULE_ID_LEN: usize = 128;
+pub const MAX_ENDPOINT_METHOD_LEN: usize = 16;
+pub const MAX_ENDPOINT_PATH_PATTERN_LEN: usize = 256;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EndpointRuleSpec {
     #[serde(alias = "id")]
@@ -361,6 +366,49 @@ pub struct EndpointRuleSpec {
     pub method: String,
     pub path_pattern: String,
     pub action: EndpointRuleAction,
+}
+
+pub fn validate_endpoint_rule_spec(spec: &EndpointRuleSpec) -> Result<(), String> {
+    if spec.rule_id.trim().is_empty() {
+        return Err("endpoint rule_id must not be empty".to_owned());
+    }
+    if spec.rule_id.len() > MAX_ENDPOINT_RULE_ID_LEN {
+        return Err(format!(
+            "endpoint rule_id exceeds maximum length of {MAX_ENDPOINT_RULE_ID_LEN} bytes (got {} bytes)",
+            spec.rule_id.len()
+        ));
+    }
+    if spec.rule_id.chars().any(char::is_control) {
+        return Err("endpoint rule_id must not contain control characters".to_owned());
+    }
+
+    if spec.method.trim().is_empty() {
+        return Err("endpoint rule method must not be empty".to_owned());
+    }
+    if spec.method.len() > MAX_ENDPOINT_METHOD_LEN {
+        return Err(format!(
+            "endpoint rule method exceeds maximum length of {MAX_ENDPOINT_METHOD_LEN} bytes (got {} bytes)",
+            spec.method.len()
+        ));
+    }
+    if spec.method.chars().any(char::is_control) {
+        return Err("endpoint rule method must not contain control characters".to_owned());
+    }
+
+    if spec.path_pattern.trim().is_empty() {
+        return Err("endpoint rule path_pattern must not be empty".to_owned());
+    }
+    if spec.path_pattern.len() > MAX_ENDPOINT_PATH_PATTERN_LEN {
+        return Err(format!(
+            "endpoint rule path_pattern exceeds maximum length of {MAX_ENDPOINT_PATH_PATTERN_LEN} bytes (got {} bytes)",
+            spec.path_pattern.len()
+        ));
+    }
+    if spec.path_pattern.chars().any(char::is_control) {
+        return Err("endpoint rule path_pattern must not contain control characters".to_owned());
+    }
+
+    Ok(())
 }
 
 impl EndpointRuleSpec {

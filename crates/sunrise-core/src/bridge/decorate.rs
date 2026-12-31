@@ -15,15 +15,12 @@ impl RowDecorator for SunriseHostBridge {
     }
 
     fn add_decorator(&self, decorator: DecoratorSpec) -> Result<(), BridgeError> {
-        if decorator.prefix.is_empty() {
-            return Err(BridgeError::InvalidArgument(
-                "gui.decorate needs the start of a name".to_owned(),
-            ));
-        }
+        decorator.validate().map_err(BridgeError::InvalidArgument)?;
         let store = self.shadow_store.clone();
         global_decorations().set_own_user(move || store.current_user_id());
-        global_decorations().add(decorator);
-        Ok(())
+        global_decorations()
+            .add(decorator)
+            .map_err(BridgeError::InvalidArgument)
     }
 
     fn set_decorations(

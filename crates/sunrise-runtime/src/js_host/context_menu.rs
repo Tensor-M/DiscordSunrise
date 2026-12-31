@@ -1,5 +1,7 @@
 use serde::Deserialize;
-use sunrise_abi::{ContextMenuItemSpec, MenuTarget, MenuType};
+use sunrise_abi::{
+    ContextMenuItemSpec, MAX_CONTEXT_MENU_ITEMS_PER_PLUGIN, MenuTarget, MenuType,
+};
 
 use super::*;
 
@@ -80,16 +82,43 @@ fn add_functions<'js>(
             item.plugin_id = st.plugin_id.clone();
             let filter = filter.0.flatten();
             item.has_filter = filter.is_some();
+            item.validate()
+                .map_err(|e| throw_js(&ctx, RuntimeError::InvalidArgument(e)))?;
+            let item_id = item.item_id.clone();
+            if st.is_staging() {
+                let is_full = {
+                    let mut pending = st.pending.lock();
+                    let items = &mut pending.context_menu_items;
+                    let existing = items.iter_mut().find(|existing| existing.item_id == item.item_id);
+                    if let Some(existing) = existing {
+                        *existing = item;
+                        false
+                    } else if items.len() < MAX_CONTEXT_MENU_ITEMS_PER_PLUGIN {
+                        items.push(item);
+                        false
+                    } else {
+                        true
+                    }
+                };
+                if is_full {
+                    return Err(throw_js(
+                        &ctx,
+                        RuntimeError::InvalidArgument(format!(
+                            "a plugin can have {MAX_CONTEXT_MENU_ITEMS_PER_PLUGIN} menu items"
+                        )),
+                    ));
+                }
+            } else {
+                st.bridge
+                    .add_context_menu_item(item)
+                    .map_err(|e| throw_js(&ctx, e.into()))?;
+            }
             let filters: Object = ctx.globals().get(FILTERS)?;
             match filter {
-                Some(filter) => filters.set(&item.item_id, filter)?,
-                None => filters.remove(&item.item_id)?,
+                Some(filter) => filters.set(&item_id, filter)?,
+                None => filters.remove(&item_id)?,
             }
-            if st.is_staging() {
-                st.pending.lock().context_menu_items.push(item);
-                return Ok(());
-            }
-            st.bridge.add_context_menu_item(item).map_err(|e| throw_js(&ctx, e.into()))
+            Ok(())
         },
     )?;
     gui.set("addContextMenuItem", add)?;

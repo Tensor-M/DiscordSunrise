@@ -30,3 +30,38 @@ test("messages.onSend changes, stops, or leaves the user's messages", async () =
   expect(host.outgoing.listening).toBe(0);
   host.cleanup();
 });
+
+test("messages.onSend disposer is idempotent and bound to its originating host", async () => {
+  const host1 = createMockHost("outgoing-host-1");
+  let offCallsHost1 = 0;
+  const origOff1 = host1.raw.messages.offSend;
+  host1.raw.messages.offSend = (id) => {
+    offCallsHost1 += 1;
+    origOff1(id);
+  };
+
+  const client = createSunriseClient();
+  const off1 = client.messages.onSend((message) => ({ ...message, content: `${message.content} [1]` }));
+  expect(host1.outgoing.listening).toBe(1);
+
+  // Tear down host1 and replace it with host2 (whose first listener also gets numeric ID 1).
+  host1.cleanup();
+  const host2 = createMockHost("outgoing-host-2");
+  try {
+    const off2 = client.messages.onSend((message) => ({ ...message, content: `${message.content} [2]` }));
+    expect(host2.outgoing.listening).toBe(1);
+
+    // Calling off1 targets host1 only, is safe to call repeatedly, and never removes host2's listener.
+    off1();
+    off1();
+    expect(offCallsHost1).toBe(1);
+    expect(host1.outgoing.listening).toBe(0);
+    expect(host2.outgoing.listening).toBe(1);
+    expect(await host2.outgoing.send("hello")).toBe("hello [2]");
+
+    off2();
+    expect(host2.outgoing.listening).toBe(0);
+  } finally {
+    host2.cleanup();
+  }
+});
