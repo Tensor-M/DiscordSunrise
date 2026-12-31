@@ -7,6 +7,7 @@ import {
   type PresenceRecord,
   type Snowflake,
   type SunriseClient,
+  type UserRecord,
   type VNode,
 } from "@sunrise/sdk";
 
@@ -133,13 +134,28 @@ export function devicesOf(presence: PresenceRecord): ShownDevice[] {
   });
 }
 
-function shownDevices(ctx: SunriseClient, userId: Snowflake): ShownDevice[] {
+interface BatchData {
+  presenceByUser: Map<Snowflake, PresenceRecord>;
+  userById: Map<Snowflake, UserRecord>;
+}
+
+function shownDevices(ctx: SunriseClient, userId: Snowflake, batch?: BatchData | null): ShownDevice[] {
+  if (batch) {
+    const presence = batch.presenceByUser.get(userId);
+    return presence && !batch.userById.get(userId)?.bot ? devicesOf(presence) : [];
+  }
   const presence = ctx.store.getPresence(userId);
   return presence && !ctx.store.getUser(userId)?.bot ? devicesOf(presence) : [];
 }
 
-function draw(ctx: SunriseClient, icons: Map<string, string>, userId: Snowflake, { space, height }: Place): VNode | null {
-  const devices = shownDevices(ctx, userId);
+function draw(
+  ctx: SunriseClient,
+  icons: Map<string, string>,
+  userId: Snowflake,
+  { space, height }: Place,
+  batch?: BatchData | null,
+): VNode | null {
+  const devices = shownDevices(ctx, userId, batch);
   if (devices.length === 0) return null;
   return ui.row(
     { classes: ["platform-indicators"], style: { gap: 2, alignItems: "center", height, margin: { top: 0, right: 0, bottom: 0, left: space } } },
@@ -150,15 +166,18 @@ function draw(ctx: SunriseClient, icons: Map<string, string>, userId: Snowflake,
 }
 
 type Draw = (id: Snowflake) => VNode | null;
+type Prepare = (ids: Snowflake[]) => (() => void) | void;
 
 function follow(
   userOf: (id: Snowflake) => Snowflake | null,
+  prepareUsers: (userIds: Snowflake[]) => (() => void) | void,
   drawFor: (userId: Snowflake) => VNode | null,
-  start: (draw: Draw) => Decorator,
+  start: (draw: Draw, prepare: Prepare) => Decorator,
 ) {
   const drawn = new Map<Snowflake, Snowflake | null>();
   const slotsByUser = new Map<Snowflake, Set<Snowflake>>();
   const unresolved = new Set<Snowflake>();
+  let userBySlot: Map<Snowflake, Snowflake | null> | null = null;
   const remove = (id: Snowflake) => {
     const prev = drawn.get(id);
     if (prev === undefined) return;
@@ -173,8 +192,24 @@ function follow(
       }
     }
   };
+  const prepare: Prepare = (ids) => {
+    const nextUserBySlot = new Map<Snowflake, Snowflake | null>();
+    const uniqueUsers = new Set<Snowflake>();
+    for (const id of ids) {
+      const userId = userOf(id);
+      nextUserBySlot.set(id, userId);
+      if (userId !== null) uniqueUsers.add(userId);
+    }
+    const cleanupUsers = prepareUsers([...uniqueUsers]);
+    userBySlot = nextUserBySlot;
+    return () => {
+      userBySlot = null;
+      nextUserBySlot.clear();
+      cleanupUsers?.();
+    };
+  };
   const decorator = start((id) => {
-    const userId = userOf(id);
+    const userId = userBySlot?.has(id) ? userBySlot.get(id)! : userOf(id);
     remove(id);
     drawn.set(id, userId);
     if (userId === null) {
@@ -189,7 +224,7 @@ function follow(
     }
     if (drawn.size > MAX_DRAWN) remove(drawn.keys().next().value!);
     return userId === null ? null : drawFor(userId);
-  });
+  }, prepare);
   return {
     usersChanged(users: Set<Snowflake>) {
       const ids: Snowflake[] = [];
@@ -227,7 +262,7 @@ function follow(
 export default definePlugin({
   id: "platform-indicators",
   name: "PlatformIndicators",
-  version: "2.2.1",
+  version: "2.2.2",
   description: "Shows whether people are on their computer, phone, browser, console or VR headset.",
   authors: ["Sunrise"],
   permissions: ["STORE_READ", "UI_SLOTS"],
@@ -235,12 +270,32 @@ export default definePlugin({
 
   start(ctx) {
     const icons = new Map(DEVICES.map(({ icon, svg }) => [icon, ctx.gui.registerSvgIcon(icon, svg)]));
-    const besideName = (place: Place) =>
-      follow(
+    const besideName = (place: Place) => {
+      let activeBatch: BatchData | null = null;
+      return follow(
         (id) => place.userOf(ctx, id),
-        (userId) => draw(ctx, icons, userId, place),
-        (drawOn) => ctx.gui.decorate(place.prefix, drawOn, { beside: place.beside }),
+        (uniqueUserIds) => {
+          const presenceByUser = new Map<Snowflake, PresenceRecord>();
+          const userById = new Map<Snowflake, UserRecord>();
+          if (uniqueUserIds.length > 0) {
+            for (const presence of ctx.store.listPresences(uniqueUserIds)) {
+              presenceByUser.set(String(presence.user_id), presence);
+            }
+            if (presenceByUser.size > 0) {
+              for (const user of ctx.store.getUsers([...presenceByUser.keys()])) userById.set(String(user.id), user);
+            }
+          }
+          activeBatch = { presenceByUser, userById };
+          return () => {
+            presenceByUser.clear();
+            userById.clear();
+            activeBatch = null;
+          };
+        },
+        (userId) => draw(ctx, icons, userId, place, activeBatch),
+        (drawOn, prepare) => ctx.gui.decorate(place.prefix, drawOn, { beside: place.beside, prepare }),
       );
+    };
     const places = new Map<Place, ReturnType<typeof follow>>();
     const show = (place: Place, isShown: boolean) => {
       if (isShown && !places.has(place)) places.set(place, besideName(place));
