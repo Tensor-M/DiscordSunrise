@@ -1,8 +1,9 @@
 use image::codecs::gif::GifDecoder;
 use image::{AnimationDecoder, ImageFormat};
-use std::fs::File;
+use std::fs::{File, Metadata};
 use std::io::{Cursor, Read};
 use std::path::{Component, Path, Prefix};
+use std::time::SystemTime;
 use sunrise_abi::WallpaperSpec;
 use windows::Win32::Graphics::Direct3D::D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
 use windows::Win32::Graphics::Direct3D11::{
@@ -98,6 +99,24 @@ struct UnderlayConstants {
     blur_px: f32,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WallpaperSourceFingerprint {
+    pub path: String,
+    pub len: u64,
+    pub modified: SystemTime,
+}
+
+impl WallpaperSourceFingerprint {
+    pub fn from_metadata(trimmed_path: &str, meta: &Metadata) -> Option<Self> {
+        let modified = meta.modified().ok()?;
+        Some(Self {
+            path: trimmed_path.to_owned(),
+            len: meta.len(),
+            modified,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct UnderlayWallpaper {
     pub source_label: String,
@@ -133,6 +152,13 @@ impl UnderlayWallpaper {
     }
 
     pub fn load_from_path(path: &Path, spec: &WallpaperSpec) -> Result<Self, GpuiError> {
+        Self::load_from_path_with_fingerprint(path, spec).map(|(wallpaper, _)| wallpaper)
+    }
+
+    pub(crate) fn load_from_path_with_fingerprint(
+        path: &Path,
+        spec: &WallpaperSpec,
+    ) -> Result<(Self, Option<WallpaperSourceFingerprint>), GpuiError> {
         let Some(path_str) = path.to_str() else {
             return Err(GpuiError::WallpaperDecode(
                 "wallpaper path is not valid UTF-8".to_owned(),
@@ -184,7 +210,21 @@ impl UnderlayWallpaper {
             ));
         }
 
-        Self::load_from_bytes(&bytes, spec)
+        let fingerprint = WallpaperSourceFingerprint::from_metadata(path_str.trim(), &open_meta);
+        let wallpaper = Self::load_from_bytes(&bytes, spec)?;
+        Ok((wallpaper, fingerprint))
+    }
+
+    pub fn apply_spec_params(&mut self, spec: &WallpaperSpec) -> bool {
+        let next_opacity = spec.opacity.clamp(0.0, 1.0);
+        let next_blur_px = spec.blur_px.max(0.0);
+        if self.opacity == next_opacity && self.blur_px == next_blur_px {
+            return false;
+        }
+        self.opacity = next_opacity;
+        self.blur_px = next_blur_px;
+        self.dirty = true;
+        true
     }
 
     pub fn load_from_bytes(bytes: &[u8], spec: &WallpaperSpec) -> Result<Self, GpuiError> {
@@ -586,5 +626,110 @@ impl D3D11UnderlayRenderer {
         wallpaper.dirty = false;
         let hr = unsafe { self.swapchain.Present(0, DXGI_PRESENT(0)) };
         hr.ok().map_err(GpuiError::from)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn encode_test_gif() -> Vec<u8> {
+        let mut gif_bytes = Vec::new();
+        {
+            let mut encoder = image::codecs::gif::GifEncoder::new(&mut gif_bytes);
+            let f1 = image::Frame::from_parts(
+                image::RgbaImage::from_pixel(2, 2, image::Rgba([255, 0, 0, 255])),
+                0,
+                0,
+                image::Delay::from_numer_denom_ms(50, 1),
+            );
+            let f2 = image::Frame::from_parts(
+                image::RgbaImage::from_pixel(2, 2, image::Rgba([0, 255, 0, 255])),
+                0,
+                0,
+                image::Delay::from_numer_denom_ms(50, 1),
+            );
+            encoder.encode_frames([f1, f2]).expect("encode test gif");
+        }
+        gif_bytes
+    }
+
+    #[test]
+    fn apply_spec_params_updates_in_place_without_resetting_animation_frame() {
+        let gif_bytes = encode_test_gif();
+        let initial = WallpaperSpec {
+            url_or_path: "anim.gif".to_owned(),
+            opacity: 0.5,
+            blur_px: 4.0,
+            animated: true,
+        };
+        let mut wp = UnderlayWallpaper::load_from_bytes(&gif_bytes, &initial).expect("decode gif");
+        assert!(wp.tick(60));
+        assert_eq!(wp.current_frame, 1);
+        wp.dirty = false;
+
+        // Identical params are a no-op and do not mark dirty.
+        assert!(!wp.apply_spec_params(&initial));
+        assert!(!wp.dirty);
+        assert_eq!(wp.current_frame, 1);
+
+        // Updated params clamp/sanitize, mark dirty, and preserve current_frame.
+        let updated = WallpaperSpec {
+            url_or_path: "anim.gif".to_owned(),
+            opacity: 1.5,
+            blur_px: -3.0,
+            animated: true,
+        };
+        assert!(wp.apply_spec_params(&updated));
+        assert!(wp.dirty);
+        assert_eq!(wp.opacity, 1.0);
+        assert_eq!(wp.blur_px, 0.0);
+        assert_eq!(wp.current_frame, 1);
+    }
+
+    #[test]
+    fn source_fingerprint_tracks_path_length_and_mtime() {
+        let unique = format!(
+            "sunrise_wp_fp_test_{}_{}.bin",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let path = std::env::temp_dir().join(unique);
+        std::fs::write(&path, b"abcd").expect("write temp file");
+        let path_str = path.to_str().expect("utf-8 temp path");
+
+        let meta1 = std::fs::metadata(&path).expect("metadata 1");
+        let fp1 = WallpaperSourceFingerprint::from_metadata(path_str, &meta1)
+            .expect("fingerprint 1");
+        assert_eq!(fp1.path, path_str);
+        assert_eq!(fp1.len, 4);
+
+        let fp_other_path = WallpaperSourceFingerprint::from_metadata("other.png", &meta1)
+            .expect("fingerprint other path");
+        assert_ne!(fp1, fp_other_path);
+
+        // Update mtime while keeping the same byte length.
+        let file = File::options().write(true).open(&path).expect("open for mtime");
+        file.set_modified(fp1.modified + Duration::from_secs(5))
+            .expect("set_modified");
+        drop(file);
+        let meta2 = std::fs::metadata(&path).expect("metadata 2");
+        let fp2 = WallpaperSourceFingerprint::from_metadata(path_str, &meta2)
+            .expect("fingerprint 2");
+        assert_ne!(fp1, fp2);
+
+        // Update byte length.
+        std::fs::write(&path, b"abcdefgh").expect("rewrite temp file");
+        let meta3 = std::fs::metadata(&path).expect("metadata 3");
+        let fp3 = WallpaperSourceFingerprint::from_metadata(path_str, &meta3)
+            .expect("fingerprint 3");
+        assert_eq!(fp3.len, 8);
+        assert_ne!(fp2, fp3);
+
+        let _ = std::fs::remove_file(&path);
     }
 }
