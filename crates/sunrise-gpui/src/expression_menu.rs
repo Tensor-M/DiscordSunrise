@@ -10,7 +10,10 @@ use sunrise_abi::{
 };
 
 use crate::context_menu::add_items_for;
-use crate::ffi_guard::{bounded_raw_slice, checked_read_at, validate_typed_slice_bounds};
+use crate::ffi_guard::{
+    bounded_raw_slice, checked_aligned_user_ptr, checked_aligned_user_ptr_mut, checked_read_at,
+    checked_user_add, validate_typed_slice_bounds,
+};
 use crate::interaction::emit_owned_ui_event;
 use crate::settings_nav::read_phoenix_shared_string_24;
 use crate::settings_shell::{
@@ -27,6 +30,7 @@ const ACTION: u64 = 2;
 pub(crate) const SEPARATOR: u64 = 4;
 const ITEM_ID: &str = "sunrise-clone";
 const MAX_ITEMS: usize = 256;
+const MAX_CAPACITY: usize = 4096;
 
 const PICKER_ITEM_WORDS: usize = 0x4B0 / 8;
 const PICKER_ICON: usize = 0x496;
@@ -265,7 +269,8 @@ unsafe fn read_text<'a>(at: usize) -> Option<&'a str> {
 /// The picker offers to copy the id only of custom emojis and of stickers.
 unsafe fn read_picked_kind(expression: usize) -> Option<ExpressionKind> {
     unsafe {
-        read_text(expression + PICKER_ID)?.parse::<u64>().ok()?;
+        let id_at = checked_user_add(expression, PICKER_ID)?;
+        read_text(id_at)?.parse::<u64>().ok()?;
         let is_sticker = checked_read_at::<u8>(expression, PICKER_IS_STICKER)? != 0;
         Some(if is_sticker { ExpressionKind::Sticker } else { ExpressionKind::Emoji })
     }
@@ -278,8 +283,8 @@ unsafe fn read_chosen<'a>(
     let (id, markup, link) = unsafe {
         (
             read_text(id_at)?.parse().ok()?,
-            read_text(id_at + CHOSEN_MARKUP_AFTER_ID),
-            read_text(id_at + CHOSEN_LINK_AFTER_ID),
+            checked_user_add(id_at, CHOSEN_MARKUP_AFTER_ID).and_then(|at| read_text(at)),
+            checked_user_add(id_at, CHOSEN_LINK_AFTER_ID).and_then(|at| read_text(at)),
         )
     };
     let name = markup.and_then(name_in_markup);
@@ -322,9 +327,9 @@ pub unsafe extern "C" fn sunrise_message_menu_items_detour(
         "sunrise_message_menu_items_detour",
         {
             let bindings = BINDINGS.get().filter(|_| OWNER.lock().is_some());
-            bindings.and_then(|bindings| unsafe {
-                read_clicked(props as usize + bindings.expression_off)
-            })
+            bindings
+                .and_then(|bindings| checked_user_add(props as usize, bindings.expression_off))
+                .and_then(|at| unsafe { read_clicked(at) })
         },
         fallback => None
     );
@@ -354,7 +359,7 @@ pub unsafe extern "C" fn sunrise_message_menu_items_detour(
                 {
                     let host = materializer.host().as_ref();
                     unsafe {
-                        push(host, &mut *items, || build_item(host, bindings, &owner, clicked));
+                        push_raw(host, items, || build_item(host, bindings, &owner, clicked));
                     }
                 }
             },
@@ -364,7 +369,10 @@ pub unsafe extern "C" fn sunrise_message_menu_items_detour(
     if let Some([channel, message]) = message {
         sunrise_abi::ffi_guard!(
             "sunrise_message_menu_item",
-            if let Some(materializer) = global_materializer() {
+            if let (Some(materializer), Some(items)) = (
+                global_materializer(),
+                checked_aligned_user_ptr_mut::<MessageItems>(items as usize),
+            ) {
                 let target = MenuTarget {
                     message_id: Some(message),
                     channel_id: Some(channel),
@@ -400,7 +408,7 @@ pub unsafe extern "C" fn sunrise_picker_menu_detour(
             {
                 let host = materializer.host().as_ref();
                 unsafe {
-                    push(host, &mut *items, || Some(build_picker_item(*item_new, &owner, kind)));
+                    push_raw(host, items, || Some(build_picker_item(*item_new, &owner, kind)));
                 }
             }
         },
@@ -423,7 +431,9 @@ pub unsafe extern "C" fn sunrise_picker_emoji_chosen_detour(
 ) -> usize {
     sunrise_abi::ffi_guard!(
         "sunrise_picker_emoji_chosen_detour",
-        unsafe { on_chosen(ExpressionKind::Emoji, texts as usize + CHOSEN_EMOJI_ID, id) },
+        if let Some(id_at) = checked_user_add(texts as usize, CHOSEN_EMOJI_ID) {
+            unsafe { on_chosen(ExpressionKind::Emoji, id_at, id) };
+        },
         fallback => ()
     );
     unsafe { go_on_choosing(&ORIG_EMOJI_CHOSEN, texts, id, app, a) }
@@ -437,7 +447,9 @@ pub unsafe extern "C" fn sunrise_picker_sticker_chosen_detour(
 ) -> usize {
     sunrise_abi::ffi_guard!(
         "sunrise_picker_sticker_chosen_detour",
-        unsafe { on_chosen(ExpressionKind::Sticker, texts as usize + CHOSEN_STICKER_ID, id) },
+        if let Some(id_at) = checked_user_add(texts as usize, CHOSEN_STICKER_ID) {
+            unsafe { on_chosen(ExpressionKind::Sticker, id_at, id) };
+        },
         fallback => ()
     );
     unsafe { go_on_choosing(&ORIG_STICKER_CHOSEN, texts, id, app, a) }
@@ -485,10 +497,25 @@ fn build_picker_item(
 
 pub(crate) fn is_usable<const WORDS: usize>(list: &ItemList<WORDS>) -> bool {
     let (at, capacity) = (list.items as usize, list.capacity);
+    let align = std::mem::align_of::<[u64; WORDS]>();
     list.len <= MAX_ITEMS
         && list.len <= capacity
-        && (capacity == 0
-            || validate_typed_slice_bounds::<[u64; WORDS]>(at, capacity, usize::MAX))
+        && if capacity == 0 {
+            at != 0 && at.is_multiple_of(align)
+        } else {
+            validate_typed_slice_bounds::<[u64; WORDS]>(at, capacity, MAX_CAPACITY)
+        }
+}
+
+unsafe fn push_raw<const WORDS: usize>(
+    host: &dyn PhoenixHostOps,
+    items: *mut ItemList<WORDS>,
+    build: impl FnOnce() -> Option<[u64; WORDS]>,
+) {
+    let Some(items) = checked_aligned_user_ptr_mut::<ItemList<WORDS>>(items as usize) else {
+        return;
+    };
+    unsafe { push(host, &mut *items, build) };
 }
 
 pub(crate) unsafe fn push<const WORDS: usize>(
@@ -510,15 +537,31 @@ pub(crate) unsafe fn push<const WORDS: usize>(
 }
 
 unsafe fn grow<const WORDS: usize>(host: &dyn PhoenixHostOps, list: &mut ItemList<WORDS>) -> bool {
-    let size = WORDS * 8;
-    let capacity = (list.capacity * 2).max(4);
-    let items = host.tracking_alloc(capacity * size, 8).cast::<[u64; WORDS]>();
+    let size = std::mem::size_of::<[u64; WORDS]>();
+    let Some(capacity) = list.capacity.checked_mul(2).map(|cap| cap.max(4)) else {
+        return false;
+    };
+    let Some(new_bytes) = capacity.checked_mul(size) else {
+        return false;
+    };
+    if new_bytes > isize::MAX as usize {
+        return false;
+    }
+    let old_bytes = if list.capacity > 0 {
+        let Some(bytes) = list.capacity.checked_mul(size) else {
+            return false;
+        };
+        bytes
+    } else {
+        0
+    };
+    let items = host.tracking_alloc(new_bytes, 8).cast::<[u64; WORDS]>();
     if items.is_null() {
         return false;
     }
     if list.capacity > 0 {
         unsafe { std::ptr::copy_nonoverlapping(list.items, items, list.len) };
-        host.tracking_dealloc(list.items.cast(), list.capacity * size, 8);
+        host.tracking_dealloc(list.items.cast(), old_bytes, 8);
     }
     (list.items, list.capacity) = (items, capacity);
     true
@@ -596,7 +639,9 @@ unsafe extern "C" fn sunrise_clone_clicked(
 ) {
     sunrise_abi::ffi_guard!(
         "sunrise_clone_clicked",
-        send_clicked(unsafe { *clicked.cast::<Clicked>() }, None),
+        if let Some(clicked) = checked_aligned_user_ptr::<Clicked>(clicked as usize) {
+            send_clicked(unsafe { *clicked }, None);
+        },
         fallback => ()
     )
 }
@@ -927,5 +972,150 @@ pub(crate) mod tests {
         unsafe { push(&host, &mut list, || Some([ACTION; ITEM_WORDS])) };
         assert_eq!((list.capacity, list.len), (4, 1));
         assert_eq!(unsafe { *list.items }, [ACTION; ITEM_WORDS]);
+    }
+
+    #[test]
+    fn zero_capacity_list_rejects_null_and_misaligned_and_caps_capacity() {
+        let host = SimulatedPhoenixHostOps::new(64);
+        for bad in [0usize, 1, 4, MIN_VALID_USER_PTR + 1] {
+            let mut list =
+                ItemList::<ITEM_WORDS> { capacity: 0, items: bad as *mut [u64; ITEM_WORDS], len: 0 };
+            assert!(!is_usable(&list), "zero-capacity ptr {bad:#x} must be rejected");
+            let mut built = false;
+            unsafe {
+                push(&host, &mut list, || {
+                    built = true;
+                    Some([ACTION; ITEM_WORDS])
+                });
+            }
+            assert!(!built);
+            assert_eq!((list.capacity, list.items as usize, list.len), (0, bad, 0));
+        }
+
+        // Capacity above MAX_CAPACITY is rejected even with a valid aligned pointer.
+        let backing = [[0u64; ITEM_WORDS]; 1];
+        let oversized = ItemList::<ITEM_WORDS> {
+            capacity: MAX_CAPACITY + 1,
+            items: backing.as_ptr() as *mut [u64; ITEM_WORDS],
+            len: 0,
+        };
+        assert!(!is_usable(&oversized));
+    }
+
+    #[test]
+    fn grow_rejects_overflowing_capacity_and_byte_size_without_allocating() {
+        let host = SimulatedPhoenixHostOps::new(64);
+        let size = std::mem::size_of::<[u64; ITEM_WORDS]>();
+        let overflowing_caps = [
+            usize::MAX,
+            usize::MAX / 2 + 1,
+            (isize::MAX as usize / size) + 1,
+            isize::MAX as usize / size,
+        ];
+        for cap in overflowing_caps {
+            let mut list = ItemList::<ITEM_WORDS> {
+                capacity: cap,
+                items: std::ptr::dangling_mut(),
+                len: 0,
+            };
+            assert!(!unsafe { grow(&host, &mut list) }, "cap {cap} should fail grow");
+            assert_eq!(list.capacity, cap);
+            assert_eq!(list.items, std::ptr::dangling_mut());
+        }
+    }
+
+    #[test]
+    fn raw_items_and_clicked_pointers_reject_null_misaligned_and_out_of_range() {
+        let _guard = TEST_LOCK.lock();
+        *OWNER.lock() = Some(owner());
+        static SENT: Mutex<Vec<UiEvent>> = Mutex::new(Vec::new());
+        register_owned_ui_event_sink(|event| {
+            if event.plugin_id == PLUGIN {
+                SENT.lock().push(event.event);
+            }
+        });
+
+        let host = SimulatedPhoenixHostOps::new(64);
+        let mut valid_list =
+            MessageItems { capacity: 0, items: std::ptr::dangling_mut(), len: 0 };
+        let valid_addr = &raw mut valid_list as usize;
+        let last_aligned = MAX_VALID_USER_PTR & !7;
+        for bad in [
+            0usize,
+            MIN_VALID_USER_PTR - 8,
+            valid_addr + 1,
+            last_aligned,
+            MAX_VALID_USER_PTR + 1,
+        ] {
+            let mut built = false;
+            unsafe {
+                push_raw(&host, bad as *mut MessageItems, || {
+                    built = true;
+                    Some([ACTION; ITEM_WORDS])
+                });
+            }
+            assert!(!built, "bad items ptr {bad:#x} must not build");
+        }
+        unsafe { push_raw(&host, &raw mut valid_list, || Some([ACTION; ITEM_WORDS])) };
+        assert_eq!(valid_list.len, 1);
+
+        let clicked = Clicked {
+            kind: ExpressionKind::Emoji,
+            id: 77,
+            is_animated: false,
+            format: Format::Png,
+        };
+        let clicked_addr = &raw const clicked as usize;
+        let nothing = std::ptr::null_mut();
+        for bad in [
+            0usize,
+            MIN_VALID_USER_PTR - 8,
+            clicked_addr + 1,
+            last_aligned,
+            MAX_VALID_USER_PTR + 1,
+        ] {
+            unsafe { sunrise_clone_clicked(bad as *mut c_void, nothing, nothing, nothing) };
+        }
+        assert!(SENT.lock().is_empty());
+
+        unsafe { sunrise_clone_clicked(clicked_addr as *mut c_void, nothing, nothing, nothing) };
+        assert_eq!(SENT.lock().len(), 1);
+        SENT.lock().clear();
+        *OWNER.lock() = None;
+    }
+
+    #[test]
+    fn overflowing_offset_additions_return_none_without_wrapping() {
+        assert_eq!(unsafe { read_picked_kind(usize::MAX - PICKER_ID + 1) }, None);
+        assert_eq!(unsafe { read_picked_kind(MAX_VALID_USER_PTR - PICKER_ID + 1) }, None);
+        assert_eq!(unsafe { read_picked_kind(0) }, None);
+
+        assert_eq!(unsafe { read_chosen(ExpressionKind::Emoji, usize::MAX) }, None);
+        assert_eq!(
+            unsafe { read_chosen(ExpressionKind::Sticker, MAX_VALID_USER_PTR - 8) },
+            None
+        );
+
+        let id = [0u8; 24];
+        unsafe {
+            assert_eq!(
+                sunrise_picker_emoji_chosen_detour(
+                    (usize::MAX - CHOSEN_EMOJI_ID + 1) as *const c_void,
+                    id.as_ptr(),
+                    0,
+                    0,
+                ),
+                0
+            );
+            assert_eq!(
+                sunrise_picker_sticker_chosen_detour(
+                    (usize::MAX - CHOSEN_STICKER_ID + 1) as *const c_void,
+                    id.as_ptr(),
+                    0,
+                    0,
+                ),
+                0
+            );
+        }
     }
 }

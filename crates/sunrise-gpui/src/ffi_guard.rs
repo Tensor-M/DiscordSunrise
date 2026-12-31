@@ -73,6 +73,14 @@ pub fn checked_aligned_user_ptr<T>(addr: usize) -> Option<*const T> {
     Some(addr as *const T)
 }
 
+/// Validates that `addr` falls within user-mode address bounds, is properly
+/// aligned for `T`, and that `[addr, addr + size_of::<T>() - 1]` stays within
+/// user-mode bounds without overflow, returning a mutable pointer.
+#[inline]
+pub fn checked_aligned_user_ptr_mut<T>(addr: usize) -> Option<*mut T> {
+    checked_aligned_user_ptr::<T>(addr).map(|_| addr as *mut T)
+}
+
 /// Validates `addr` for user-mode bounds and `AtomicUsize` alignment before
 /// returning a shared reference to the `AtomicUsize` at `addr`.
 ///
@@ -698,5 +706,26 @@ mod tests {
         assert!(unsafe { checked_atomic_usize(MIN_VALID_USER_PTR - 8) }.is_none());
         assert!(unsafe { checked_atomic_usize(last_aligned + 8) }.is_none());
         assert!(unsafe { checked_atomic_usize(addr + 1) }.is_none());
+    }
+
+    #[test]
+    fn checked_aligned_user_ptr_mut_enforces_bounds_and_alignment() {
+        let mut value = 11u64;
+        let addr = &raw mut value as usize;
+        let ptr = checked_aligned_user_ptr_mut::<u64>(addr).expect("aligned value should succeed");
+        assert_eq!(ptr, &raw mut value);
+        unsafe { *ptr = 29 };
+        assert_eq!(value, 29);
+
+        let last_aligned = MAX_VALID_USER_PTR & !7;
+        assert!(checked_aligned_user_ptr_mut::<u64>(last_aligned).is_some());
+        assert!(checked_aligned_user_ptr_mut::<[u64; 2]>(last_aligned).is_none());
+
+        assert!(checked_aligned_user_ptr_mut::<u64>(0).is_none());
+        assert!(checked_aligned_user_ptr_mut::<u64>(MIN_VALID_USER_PTR - 8).is_none());
+        assert!(checked_aligned_user_ptr_mut::<u64>(MAX_VALID_USER_PTR + 1).is_none());
+        assert!(checked_aligned_user_ptr_mut::<u64>(last_aligned + 8).is_none());
+        assert!(checked_aligned_user_ptr_mut::<u64>(addr + 1).is_none());
+        assert!(checked_aligned_user_ptr_mut::<u64>(usize::MAX).is_none());
     }
 }

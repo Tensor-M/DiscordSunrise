@@ -12,7 +12,7 @@ use crate::expression_menu::{
     ITEM_WORDS, MessageItems, PROPS_AT, SEPARATOR, bindings, is_expression_menu_installed,
     is_message_known, is_usable, new_closure, new_item, push,
 };
-use crate::ffi_guard::checked_read_at;
+use crate::ffi_guard::{checked_aligned_user_ptr, checked_aligned_user_ptr_mut, checked_read_at};
 use crate::interaction::emit_owned_ui_event;
 use crate::settings_nav::read_phoenix_shared_string_24;
 use crate::splicer::{PhoenixHostOps, global_materializer};
@@ -237,6 +237,18 @@ pub(crate) unsafe fn add_items_for(
     *rebuilt = Some(Rebuilt { at: Instant::now(), asked: target, target: completed, items: shown });
 }
 
+unsafe fn add_items_raw(
+    host: &dyn PhoenixHostOps,
+    items: *mut MessageItems,
+    target: MenuTarget,
+    shown: Vec<Shown>,
+) {
+    let Some(items) = checked_aligned_user_ptr_mut::<MessageItems>(items as usize) else {
+        return;
+    };
+    unsafe { add_items(host, &mut *items, target, shown) };
+}
+
 unsafe fn add_items(
     host: &dyn PhoenixHostOps,
     items: &mut MessageItems,
@@ -335,7 +347,7 @@ pub unsafe extern "C" fn sunrise_menu_build_detour(
             let opened = builder.and_then(opened_with);
             if let (Some((target, shown)), Some(materializer)) = (opened, global_materializer()) {
                 let host = materializer.host().as_ref();
-                unsafe { add_items(host, &mut *items, target, shown) };
+                unsafe { add_items_raw(host, items, target, shown) };
             }
         },
         fallback => ()
@@ -351,8 +363,8 @@ unsafe extern "C" fn sunrise_menu_item_clicked(
 ) {
     sunrise_abi::ffi_guard!(
         "sunrise_menu_item_clicked",
-        {
-            let ItemClicked { key, target } = unsafe { *clicked.cast::<ItemClicked>() };
+        if let Some(clicked) = checked_aligned_user_ptr::<ItemClicked>(clicked as usize) {
+            let ItemClicked { key, target } = unsafe { *clicked };
             let owner = ITEMS
                 .lock()
                 .iter()
@@ -521,5 +533,62 @@ mod tests {
         assert_eq!(looks(false, false), [0, 0]);
         assert_eq!(looks(true, false), [0, 2]);
         assert_eq!(looks(false, true), [1, 0]);
+    }
+
+    #[test]
+    fn bad_menu_and_clicked_pointers_are_ignored_safely() {
+        use crate::ffi_guard::{MAX_VALID_USER_PTR, MIN_VALID_USER_PTR};
+
+        let _guard = TEST_LOCK.lock();
+        use_test_bindings();
+        const PLUGIN: &str = "context-menu-bad-ptr";
+        static SENT: Mutex<Vec<UiEvent>> = Mutex::new(Vec::new());
+        register_owned_ui_event_sink(|event| {
+            if event.plugin_id == PLUGIN {
+                SENT.lock().push(event.event);
+            }
+        });
+        add_context_menu_item(item(PLUGIN, "entry")).unwrap();
+        let key = ITEMS
+            .lock()
+            .iter()
+            .find(|it| it.item.plugin_id == PLUGIN)
+            .expect("registered item should exist")
+            .key;
+
+        let host = SimulatedPhoenixHostOps::new(64);
+        let mut valid_menu = discords_menu(&host);
+        let valid_menu_addr = &raw mut valid_menu as usize;
+        let last_aligned = MAX_VALID_USER_PTR & !7;
+        let shown = vec![Shown { key, item: item(PLUGIN, "entry") }];
+        for bad in [
+            0usize,
+            MIN_VALID_USER_PTR - 8,
+            valid_menu_addr + 1,
+            last_aligned,
+            MAX_VALID_USER_PTR + 1,
+        ] {
+            unsafe { add_items_raw(&host, bad as *mut MessageItems, user(10), shown.clone()) };
+        }
+        unsafe { add_items_raw(&host, &raw mut valid_menu, user(10), shown) };
+        assert_eq!(labels(&valid_menu), ["Discord's", "context-menu-bad-ptr entry", "-", "Discord's"]);
+
+        let clicked = ItemClicked { key, target: user(10) };
+        let clicked_addr = &raw const clicked as usize;
+        let nothing = std::ptr::null_mut();
+        for bad in [
+            0usize,
+            MIN_VALID_USER_PTR - 8,
+            clicked_addr + 1,
+            last_aligned,
+            MAX_VALID_USER_PTR + 1,
+        ] {
+            unsafe { sunrise_menu_item_clicked(bad as *mut c_void, nothing, nothing, nothing) };
+        }
+        assert!(SENT.lock().is_empty());
+
+        unsafe { sunrise_menu_item_clicked(clicked_addr as *mut c_void, nothing, nothing, nothing) };
+        assert_eq!(std::mem::take(&mut *SENT.lock()), [UiEvent::MenuClick(user(10))]);
+        remove_context_menu_items(PLUGIN, None);
     }
 }
