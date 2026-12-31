@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 use sunrise_abi::css::{
@@ -290,8 +292,15 @@ pub struct SelectorIndex {
     wildcard: Range,
 }
 
+static SELECTOR_INDEX_BUILD_CALL_COUNT: AtomicU64 = AtomicU64::new(0);
+
+pub fn selector_index_build_call_count() -> u64 {
+    SELECTOR_INDEX_BUILD_CALL_COUNT.load(Ordering::Relaxed)
+}
+
 impl SelectorIndex {
     pub fn build(sheet: &CompiledStylesheet) -> Self {
+        SELECTOR_INDEX_BUILD_CALL_COUNT.fetch_add(1, Ordering::Relaxed);
         let mut sorted_rules = sheet.rules.clone();
         sorted_rules.sort_by_key(|r| (r.layer, r.selector.specificity, r.order_index));
 
