@@ -23,7 +23,7 @@ use rquickjs::{
 };
 use rustc_hash::FxHashMap;
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Weak};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
@@ -32,13 +32,13 @@ use sunrise_abi::ui::{
     ModalSpec, PluginSettingsSectionSpec,
 };
 use sunrise_abi::{
-    CommandDef, CommandInvocation, CommandResult, DeleteKey, EndpointRuleSpec,
+    BridgeError, CommandDef, CommandInvocation, CommandResult, DeleteKey, EndpointRuleSpec,
     GatewayInterceptOutcome, HostBridge, HttpMethod, IntrinsicSize, KeybindDef, LayerOrder,
-    NoticeLevel, NoticeRequest, PluginManifest, PluginPermission, PluginSettingDef,
-    PluginSvgQuotaTracker, PluginTitleBarButtonQuotaTracker, ReplyMove, RestRequest,
-    ScrollPolicy, SlotCommitBatch,
-    Snowflake, StyleProps, TemplateDef, UiEvent, UiNode, UiOp,
-    normalize_and_validate_plugin_svg_path, validate_plugin_svg_bytes,
+    MAX_ENDPOINT_RULES_PER_PLUGIN, NoticeLevel, NoticeRequest, PluginManifest, PluginPermission,
+    PluginSettingDef, PluginSvgQuotaTracker, PluginTitleBarButtonQuotaTracker, ReplyMove,
+    RestRequest, ScrollPolicy, SlotCommitBatch, Snowflake, StyleProps, TemplateDef, UiEvent,
+    UiNode, UiOp, normalize_and_validate_plugin_svg_path, validate_endpoint_rule_spec,
+    validate_plugin_svg_bytes,
 };
 
 use crate::commands::CommandRegistry;
@@ -226,6 +226,7 @@ struct PluginHostState {
     plugin_ref_slot: Weak<Mutex<Option<JsPluginRef>>>,
     svg_quotas: Arc<Mutex<PluginSvgQuotaTracker>>,
     title_bar_quotas: Arc<Mutex<PluginTitleBarButtonQuotaTracker>>,
+    active_endpoint_rules: Mutex<BTreeSet<String>>,
     expression_menu_handler: Mutex<Option<sunrise_abi::HandlerId>>,
 }
 
@@ -267,6 +268,7 @@ impl PluginHostState {
             plugin_ref_slot,
             svg_quotas,
             title_bar_quotas,
+            active_endpoint_rules: Mutex::new(BTreeSet::new()),
             expression_menu_handler: Mutex::new(None),
         }
     }
@@ -483,12 +485,16 @@ impl PluginHostState {
         }
         if mutations.clear_endpoint_rules {
             let _ = self.bridge.clear_plugin_endpoint_rules(&self.plugin_id);
+            self.active_endpoint_rules.lock().clear();
         }
         for rule_id in mutations.removed_endpoint_rules {
             let _ = self.bridge.remove_endpoint_rule(&self.plugin_id, &rule_id);
+            self.active_endpoint_rules.lock().remove(&rule_id);
         }
         for rule in mutations.endpoint_rules {
+            let rule_id = rule.rule_id.clone();
             self.bridge.upsert_endpoint_rule(rule)?;
+            self.active_endpoint_rules.lock().insert(rule_id);
         }
         Ok(())
     }
@@ -508,6 +514,7 @@ impl PluginHostState {
         let _ = self.bridge.clear_plugin_modals(&self.plugin_id);
         *self.expression_menu_handler.lock() = None;
         let _ = self.bridge.delete_on_click(&self.plugin_id, None);
+        self.active_endpoint_rules.lock().clear();
         let _ = self.bridge.clear_plugin_endpoint_rules(&self.plugin_id);
         self.bridge.forget_messages(&self.plugin_id, None);
         self.commands.unregister_plugin(&self.plugin_id);
@@ -3585,13 +3592,52 @@ fn build_net_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result<
             let mut spec: EndpointRuleSpec = serde_json::from_str(&rule_json)
                 .map_err(|e| throw_js(&ctx, e.into()))?;
             spec.plugin_id = st.plugin_id.clone();
+            validate_endpoint_rule_spec(&spec)
+                .map_err(|e| throw_js(&ctx, BridgeError::InvalidArgument(e).into()))?;
             if st.is_staging() {
-                st.pending.lock().endpoint_rules.push(spec);
+                let mut pending = st.pending.lock();
+                if let Some(existing) = pending
+                    .endpoint_rules
+                    .iter_mut()
+                    .find(|r| r.rule_id == spec.rule_id)
+                {
+                    *existing = spec;
+                    return Ok(());
+                }
+                if pending.endpoint_rules.len() >= MAX_ENDPOINT_RULES_PER_PLUGIN {
+                    return Err(throw_js(
+                        &ctx,
+                        BridgeError::QuotaExceeded(format!(
+                            "plugin {} exceeded endpoint rule quota of {MAX_ENDPOINT_RULES_PER_PLUGIN}",
+                            st.plugin_id
+                        ))
+                        .into(),
+                    ));
+                }
+                pending.endpoint_rules.push(spec);
                 Ok(())
             } else {
+                {
+                    let active = st.active_endpoint_rules.lock();
+                    if !active.contains(&spec.rule_id)
+                        && active.len() >= MAX_ENDPOINT_RULES_PER_PLUGIN
+                    {
+                        return Err(throw_js(
+                            &ctx,
+                            BridgeError::QuotaExceeded(format!(
+                                "plugin {} exceeded endpoint rule quota of {MAX_ENDPOINT_RULES_PER_PLUGIN}",
+                                st.plugin_id
+                            ))
+                            .into(),
+                        ));
+                    }
+                }
+                let rule_id = spec.rule_id.clone();
                 st.bridge
                     .upsert_endpoint_rule(spec)
-                    .map_err(|e| throw_js(&ctx, e.into()))
+                    .map_err(|e| throw_js(&ctx, e.into()))?;
+                st.active_endpoint_rules.lock().insert(rule_id);
+                Ok(())
             }
         })
         .map_err(make_err)?,
@@ -3606,12 +3652,21 @@ fn build_net_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result<
                 .require(PluginPermission::REST_INTERCEPT, "net.removeEndpointRule")
                 .map_err(|e| throw_js(&ctx, e))?;
             if st.is_staging() {
-                st.pending.lock().removed_endpoint_rules.push(rule_id);
+                let mut pending = st.pending.lock();
+                pending.endpoint_rules.retain(|r| r.rule_id != rule_id);
+                if !pending.clear_endpoint_rules
+                    && !pending.removed_endpoint_rules.contains(&rule_id)
+                    && pending.removed_endpoint_rules.len() < MAX_ENDPOINT_RULES_PER_PLUGIN
+                {
+                    pending.removed_endpoint_rules.push(rule_id);
+                }
                 Ok(())
             } else {
                 st.bridge
                     .remove_endpoint_rule(&st.plugin_id, &rule_id)
-                    .map_err(|e| throw_js(&ctx, e.into()))
+                    .map_err(|e| throw_js(&ctx, e.into()))?;
+                st.active_endpoint_rules.lock().remove(&rule_id);
+                Ok(())
             }
         })
         .map_err(make_err)?,
@@ -3626,12 +3681,17 @@ fn build_net_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result<
                 .require(PluginPermission::REST_INTERCEPT, "net.clearEndpointRules")
                 .map_err(|e| throw_js(&ctx, e))?;
             if st.is_staging() {
-                st.pending.lock().clear_endpoint_rules = true;
+                let mut pending = st.pending.lock();
+                pending.clear_endpoint_rules = true;
+                pending.endpoint_rules.clear();
+                pending.removed_endpoint_rules.clear();
                 Ok(())
             } else {
                 st.bridge
                     .clear_plugin_endpoint_rules(&st.plugin_id)
-                    .map_err(|e| throw_js(&ctx, e.into()))
+                    .map_err(|e| throw_js(&ctx, e.into()))?;
+                st.active_endpoint_rules.lock().clear();
+                Ok(())
             }
         })
         .map_err(make_err)?,

@@ -134,11 +134,12 @@ pub use proto::{
     CommandChoice, CommandChoiceValue, CommandDef, CommandInvocation, CommandOption,
     CommandOptionType, CommandResult, DispatchPhase,
     EndpointRuleAction, EndpointRuleSpec, GatewayEvent, GatewayEventRef, GatewayInterceptOutcome,
-    HttpMethod, is_login_event,
+    HttpMethod, MAX_ENDPOINT_METHOD_LEN, MAX_ENDPOINT_PATH_PATTERN_LEN, MAX_ENDPOINT_RULE_ID_LEN,
+    MAX_ENDPOINT_RULES_PER_PLUGIN, is_login_event,
     is_sensitive_rest_path,
     DeleteKey, KeybindDef, ReplyMove, ReplyTo, RestRequest, RestResponse, SyntheticReplayRequest,
     is_forbidden_plugin_header, is_sensitive_header,
-    matches_endpoint_path_pattern, normalize_endpoint_path,
+    matches_endpoint_path_pattern, normalize_endpoint_path, validate_endpoint_rule_spec,
 };
 pub use sandbox::{
     BLOCKED_HKCU_SUBKEYS, FORBIDDEN_SANDBOX_FILES, REQUIRED_SANDBOX_FLAGS, SANDBOX_ENV_VAR,

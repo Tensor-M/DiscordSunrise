@@ -1198,8 +1198,13 @@ impl SlotCommitSink for SunriseHostBridge {
     }
 
     fn upsert_endpoint_rule(&self, rule: EndpointRuleSpec) -> Result<(), BridgeError> {
-        upsert_endpoint_rule(rule);
-        Ok(())
+        upsert_endpoint_rule(rule).map_err(|err| {
+            if err.contains("quota") {
+                BridgeError::QuotaExceeded(err)
+            } else {
+                BridgeError::InvalidArgument(err)
+            }
+        })
     }
 
     fn remove_endpoint_rule(&self, plugin_id: &str, rule_id: &str) -> Result<(), BridgeError> {
