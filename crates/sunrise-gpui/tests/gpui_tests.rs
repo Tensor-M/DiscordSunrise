@@ -8565,11 +8565,20 @@ fn wallpaper_decode_bounds_reject_oversized_dimensions_frames_and_memory() {
         .expect_err("oversized-height PNG must be rejected");
     assert!(matches!(err, GpuiError::WallpaperDecode(_)));
 
-    // Static PNG within per-axis bounds but exceeding MAX_WALLPAPER_DECODED_BYTES (16384*16384*4 = 1 GiB > 128 MiB).
+    // Static PNG within per-axis bounds but too large to decode (16384*16384*4 = 1 GiB > 512 MiB).
     let huge_area_png = png_with_patched_ihdr_dims(MAX_WALLPAPER_WIDTH, MAX_WALLPAPER_HEIGHT);
     let err = UnderlayWallpaper::load_from_bytes(&huge_area_png, &spec)
-        .expect_err("PNG exceeding decoded byte budget must be rejected before decode");
-    assert!(err.to_string().contains("wallpaper decoded size"), "{err}");
+        .expect_err("PNG exceeding the decode limit must be rejected before decode");
+    assert!(err.to_string().contains("Memory limit exceeded"), "{err}");
+
+    let mut photo = Vec::new();
+    image::GrayImage::from_pixel(8192, 5464, image::Luma([90]))
+        .write_to(&mut Cursor::new(&mut photo), image::ImageFormat::Png)
+        .expect("encode photo png");
+    let shrunk = UnderlayWallpaper::load_from_bytes(&photo, &spec)
+        .expect("photo over the memory budget is scaled down");
+    assert_eq!((shrunk.frames[0].width, shrunk.frames[0].height), (4096, 2732));
+    assert_eq!(&shrunk.frames[0].rgba_premultiplied[..4], &[90, 90, 90, 255]);
 
     // Zero-dimension PNG.
     let zero_png = png_with_patched_ihdr_dims(0, 1);
@@ -8604,6 +8613,12 @@ fn wallpaper_decode_bounds_reject_oversized_dimensions_frames_and_memory() {
     assert_eq!(still.frames.len(), 1);
     assert!(!still.is_animated());
     assert_eq!((still.frames[0].width, still.frames[0].height), (2048, 2048));
+
+    let huge_canvas_gif = gif_with_frames_and_canvas(2, 7680, 4320);
+    let still = UnderlayWallpaper::load_from_bytes(&huge_canvas_gif, &spec)
+        .expect("8K GIF becomes a still image");
+    assert_eq!(still.frames.len(), 1);
+    assert_eq!((still.frames[0].width, still.frames[0].height), (7680, 4320));
 
     // 5. Normal static PNG and normal animated GIF continue to decode and premultiply properly.
     let mut normal_png = Vec::new();
