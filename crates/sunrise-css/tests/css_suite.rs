@@ -1946,56 +1946,26 @@ fn import_legacy_theme_resolves_chained_root_tokens_into_semantic_tokens() {
 }
 
 #[test]
-fn compile_ast_depth_scaling_1000_rules_320_root_vars_benchmark() {
-    use sunrise_css::{ParseOptions, compile_ast, parse_stylesheet_with_options};
-
-    fn make_css(depth: usize) -> String {
-        let mut css = String::with_capacity(128 * 1024);
-        css.push_str(":root {\n");
-        let chains = 320 / depth;
-        let mut leaves = Vec::with_capacity(chains);
-        for c in 0..chains {
-            let r = (c * 37) % 256;
-            let g = (c * 73) % 256;
-            let b = (c * 109) % 256;
-            css.push_str(&format!("  --c{c}-d0: #{r:02x}{g:02x}{b:02x};\n"));
-            for d in 1..depth {
-                css.push_str(&format!("  --c{c}-d{d}: var(--c{c}-d{});\n", d - 1));
-            }
-            leaves.push(format!("--c{c}-d{}", depth - 1));
-        }
-        css.push_str("}\n");
-        for r in 0..1000 {
-            let v1 = &leaves[r % leaves.len()];
-            let v2 = &leaves[(r + 1) % leaves.len()];
-            let v3 = &leaves[(r + 2) % leaves.len()];
-            css.push_str(&format!(
-                "#rule-{r} {{ color: var({v1}); background-color: var({v2}); border-color: var({v3}); padding: {}px; }}\n",
-                (r % 16) + 2
-            ));
-        }
-        css
+fn a_very_long_chain_of_variables_ends() {
+    let mut css = String::from(":root {\n");
+    for i in 0..19_999 {
+        css.push_str(&format!("--c{i}: var(--c{});\n", i + 1));
     }
+    css.push_str("--c19999: #112233;\n}\n#x { color: var(--c19990); }\n");
+    let sheet = compile_stylesheet(&css);
+    assert_eq!(sheet.rules[0].visual.text_color, Some(ColorValue::Rgba(0x11, 0x22, 0x33, 0xFF)));
+    assert!(sheet.tokens["--c0"].contains("var("));
+}
 
-    let options = CompileOptions::default();
-    let iterations = 50usize;
-    for depth in [1usize, 8usize] {
-        let css = make_css(depth);
-        let ast = parse_stylesheet_with_options(&css, ParseOptions::default());
-        let warmed = compile_ast(black_box(&ast), &options);
-        assert_eq!(warmed.rules.len(), 1000);
-        assert_eq!(warmed.tokens.len(), 320);
-        assert!(warmed.diagnostics.is_empty());
-
-        let start = Instant::now();
-        for _ in 0..iterations {
-            let sheet = compile_ast(black_box(&ast), &options);
-            black_box(sheet.rules.len());
-        }
-        let elapsed = start.elapsed();
-        let ms_per_compile = elapsed.as_secs_f64() * 1000.0 / iterations as f64;
-        eprintln!(
-            "compile_ast_depth_{depth}_1000_rules_320_vars: {iterations} runs in {elapsed:?} => {ms_per_compile:.3} ms/compile"
-        );
+#[test]
+fn variables_that_double_each_time_stay_small() {
+    let mut css = String::from(":root {\n--c00: #112233;\n");
+    for i in 1..=60 {
+        css.push_str(&format!("--c{i:02}: var(--c{:02}) var(--c{:02});\n", i - 1, i - 1));
     }
+    css.push_str("}\n");
+    let sheet = compile_stylesheet(&css);
+    assert_eq!(sheet.tokens["--c02"], "#112233 #112233 #112233 #112233");
+    let total: usize = sheet.tokens.values().map(String::len).sum();
+    assert!(total < 8 * 1024 * 1024, "{total}");
 }

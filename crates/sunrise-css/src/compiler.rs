@@ -96,6 +96,9 @@ fn record_var_resolution_hop() {
 #[inline]
 fn record_var_resolution_hop() {}
 
+const MAX_VAR_CHAIN: usize = 64;
+const MIN_EXPANDED_LEN: usize = 1024 * 1024;
+
 enum ResolvedRootEntry<'a> {
     Resolved(Cow<'a, str>),
     Cycle { cycle_var: String, raw: &'a str },
@@ -113,10 +116,11 @@ impl<'a> ResolvedRootVars<'a> {
         let mut entries: FxHashMap<&'a str, ResolvedRootEntry<'a>> =
             FxHashMap::with_capacity_and_hasher(vars.len(), Default::default());
         let mut visiting: FxHashSet<&'a str> = FxHashSet::default();
+        let mut room = vars.values().map(String::len).sum::<usize>() * 16 + MIN_EXPANDED_LEN;
         let mut tokens = BTreeMap::new();
 
         for (key, raw_val) in vars {
-            resolve_root_entry(key.as_str(), vars, &mut entries, &mut visiting);
+            resolve_root_entry(key.as_str(), vars, &mut entries, &mut visiting, &mut room);
             let token_key = key.strip_prefix("--sunrise-").unwrap_or(key).to_owned();
             match entries.get(key.as_str()) {
                 Some(ResolvedRootEntry::Resolved(val)) => {
@@ -168,6 +172,7 @@ fn resolve_root_entry<'a>(
     vars: &'a BTreeMap<String, String>,
     entries: &mut FxHashMap<&'a str, ResolvedRootEntry<'a>>,
     visiting: &mut FxHashSet<&'a str>,
+    room: &mut usize,
 ) {
     if entries.contains_key(key) {
         return;
@@ -179,7 +184,7 @@ fn resolve_root_entry<'a>(
     let raw_str = raw_val.as_str();
 
     visiting.insert(stored_key);
-    let result = resolve_root_expr(raw_str, vars, entries, visiting, 0);
+    let result = resolve_root_expr(raw_str, vars, entries, visiting, room, 0);
     visiting.remove(stored_key);
 
     let entry = match result {
@@ -198,9 +203,10 @@ fn resolve_root_expr<'a>(
     vars: &'a BTreeMap<String, String>,
     entries: &mut FxHashMap<&'a str, ResolvedRootEntry<'a>>,
     visiting: &mut FxHashSet<&'a str>,
+    room: &mut usize,
     fallback_depth: usize,
 ) -> Result<Cow<'a, str>, CssError> {
-    if fallback_depth > 16 {
+    if fallback_depth > 16 || visiting.len() > MAX_VAR_CHAIN {
         return Ok(Cow::Borrowed(input));
     }
     let Some(first_idx) = find_ascii_ci(input, "var(") else {
@@ -228,9 +234,13 @@ fn resolve_root_expr<'a>(
         }
         if let Some((stored_key, _)) = vars.get_key_value(key) {
             let stored_key = stored_key.as_str();
-            resolve_root_entry(stored_key, vars, entries, visiting);
+            resolve_root_entry(stored_key, vars, entries, visiting, room);
             match entries.get(stored_key) {
                 Some(ResolvedRootEntry::Resolved(val)) => {
+                    let Some(left) = room.checked_sub(val.len()) else {
+                        return Ok(Cow::Borrowed(input));
+                    };
+                    *room = left;
                     out.push_str(val.as_ref());
                 }
                 Some(ResolvedRootEntry::Cycle { cycle_var, .. }) => {
@@ -240,7 +250,7 @@ fn resolve_root_expr<'a>(
             }
         } else if let Some(fb) = fallback {
             let resolved =
-                resolve_root_expr(fb.trim(), vars, entries, visiting, fallback_depth + 1)?;
+                resolve_root_expr(fb.trim(), vars, entries, visiting, room, fallback_depth + 1)?;
             out.push_str(resolved.as_ref());
         } else {
             out.push_str("var(");
