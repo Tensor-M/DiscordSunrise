@@ -96,8 +96,8 @@ export function createDecorate(host: DecorateHost): DecorateClient {
       const item: Decorator = {
         refresh() {},
         stop() {
-          running.delete(item);
-          host.raw()?.hideMenuTranslate?.(handlerId);
+          if (!running.delete(item)) return;
+          raw.hideMenuTranslate?.(handlerId);
           listener.dropAll();
         },
       };
@@ -107,18 +107,32 @@ export function createDecorate(host: DecorateHost): DecorateClient {
     addMessageMenuItem({ label, icon, onClick }) {
       if (!host.menu.canAddContextMenuItem("message")) return null;
       const shown = new Set<Snowflake>();
-      const stop = host.menu.addContextMenuItem({
+      let isStopped = false;
+      const stopMenu = host.menu.addContextMenuItem({
         id: `message-${allocateHandlerId()}`,
         label,
         icon,
-        show: ({ messageId }) => shown.has(messageId!),
-        onClick: ({ messageId }) => onClick(messageId!),
+        show: ({ messageId }) => !isStopped && messageId !== null && shown.has(messageId),
+        onClick: ({ messageId }) => {
+          if (!isStopped && messageId !== null) onClick(messageId);
+        },
       });
       return {
-        show: (ids) => [ids].flat().forEach((id) => shown.add(String(id))),
-        hide: (ids) =>
-          ids === undefined ? shown.clear() : [ids].flat().forEach((id) => shown.delete(String(id))),
-        stop,
+        show: (ids) => {
+          if (isStopped) return;
+          [ids].flat().forEach((id) => shown.add(String(id)));
+        },
+        hide: (ids) => {
+          if (isStopped) return;
+          if (ids === undefined) shown.clear();
+          else [ids].flat().forEach((id) => shown.delete(String(id)));
+        },
+        stop() {
+          if (isStopped) return;
+          isStopped = true;
+          shown.clear();
+          stopMenu();
+        },
       };
     },
     decorate(prefix, draw, options) {

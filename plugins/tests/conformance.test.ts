@@ -26,6 +26,9 @@ function snapshotResources(host: ReturnType<typeof createMockHost>) {
     restRespHandlers: host.state.restRespHandlers.length,
     accountListeners: host.account.listeners.size,
     contextMenuItems: host.contextMenu.state.items.length,
+    expressionMenuItem: host.expressions.state.menuItem === null ? 0 : 1,
+    deleteKey: host.state.deleteKey === null ? 0 : 1,
+    menuTranslateShown: host.decorate.isMenuTranslateShown ? 1 : 0,
     templates: host.state.templates.length,
     keptMessages: host.loaded.kept.size,
   };
@@ -54,6 +57,9 @@ function assertCleanTeardown(host: ReturnType<typeof createMockHost>) {
     restRespHandlers: 0,
     accountListeners: 0,
     contextMenuItems: 0,
+    expressionMenuItem: 0,
+    deleteKey: 0,
+    menuTranslateShown: 0,
     templates: 0,
     keptMessages: 0,
   });

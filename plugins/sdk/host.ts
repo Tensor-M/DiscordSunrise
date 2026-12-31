@@ -128,6 +128,8 @@ function keybindsOn(host: RawSunriseHost) {
   return keybinds;
 }
 
+const deleteOnClickByHost = new WeakMap<RawSunriseHost, symbol>();
+
 type EventCallback = (event: UiEvent) => void;
 
 const runWith = (callback: EventCallback) => (eventJson: string) =>
@@ -623,6 +625,11 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
     host.slots.onEvent(handlerId, run);
     handlers.bound(handlerId);
   };
+  const releaseHandlers = (host: RawSunriseHost, ids: Iterable<HandlerId | null>) => {
+    const scratch = drawnOn(host).handlers.drawings();
+    scratch.set("", ids);
+    scratch.drop("");
+  };
   const bindTreeHandlers = (host: RawSunriseHost, tree: VNode | null, startId = 1) => {
     const flat = flattenTree(tree, startId);
     for (const [handlerId, callback] of flat.handlers.entries()) bindHandler(host, handlerId, callback);
@@ -747,6 +754,7 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
     pluginId: pluginIdOf,
     bind: (run) => bindClick(resolveHost(), run),
     drawn: () => drawnOn(resolveHost()).menuItems,
+    release: (ids) => releaseHandlers(resolveHost(), ids),
   });
   const gui: GuiClient = {
     ...createTitleBar(() => resolveHost().gui, {
@@ -911,6 +919,11 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
       const maxBodyId = bodyFlat.nodes.reduce((max, n) => (n.id > max ? n.id : max), 0);
       const footerFlat = opts.footer ? bindTreeHandlers(host, opts.footer, maxBodyId + 1) : null;
       const onCloseId = opts.onClose !== undefined ? bindClick(host, opts.onClose) : null;
+      const boundIds: (HandlerId | null)[] = [
+        ...bodyFlat.handlers.keys(),
+        ...(footerFlat?.handlers.keys() ?? []),
+        onCloseId,
+      ];
       const spec: ModalSpec = {
         modal_id: opts.id,
         plugin_id: pluginIdOf(),
@@ -923,12 +936,13 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
         footer_nodes: footerFlat ? footerFlat.nodes : [],
         on_close: onCloseId,
       };
-      host.gui?.openModal?.(JSON.stringify(spec));
-      drawnOn(host).modals.set(opts.id, [
-        ...bodyFlat.handlers.keys(),
-        ...(footerFlat?.handlers.keys() ?? []),
-        onCloseId,
-      ]);
+      try {
+        host.gui?.openModal?.(JSON.stringify(spec));
+      } catch (error) {
+        releaseHandlers(host, boundIds);
+        throw error;
+      }
+      drawnOn(host).modals.set(opts.id, boundIds);
       return () => closeModal(host, opts.id);
     },
     closeModal: (modalId) => closeModal(resolveHost(), modalId),
@@ -1044,8 +1058,15 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
 
   const chat: ChatClient = {
     deleteOnClick(key) {
-      resolveHost().chat.deleteOnClick(key);
-      return () => resolveHost().chat.deleteOnClick(null);
+      const host = resolveHost();
+      host.chat.deleteOnClick(key);
+      const token = Symbol("deleteOnClick");
+      deleteOnClickByHost.set(host, token);
+      return () => {
+        if (deleteOnClickByHost.get(host) !== token) return;
+        deleteOnClickByHost.delete(host);
+        host.chat.deleteOnClick(null);
+      };
     },
     moveReply(to, options) {
       const reply: ReplyMove = { to, ping: options?.ping ?? true };
