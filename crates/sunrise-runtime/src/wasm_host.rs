@@ -1349,9 +1349,9 @@ impl WasmHost {
                     if state.active_calls == 0 {
                         continue;
                     }
+                    ticker_clone.epoch_ticks.fetch_add(1, Ordering::Relaxed);
                     drop(state);
                     engine_clone.increment_epoch();
-                    ticker_clone.epoch_ticks.fetch_add(1, Ordering::Relaxed);
                     state = ticker_clone.state.lock();
                 }
             })

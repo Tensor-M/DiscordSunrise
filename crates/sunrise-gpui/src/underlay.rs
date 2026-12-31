@@ -33,7 +33,6 @@ fn wallpaper_decode_limits() -> Limits {
     let mut limits = Limits::default();
     limits.max_image_width = Some(MAX_WALLPAPER_WIDTH);
     limits.max_image_height = Some(MAX_WALLPAPER_HEIGHT);
-    limits.max_alloc = Some(MAX_WALLPAPER_DECODED_BYTES as u64);
     limits
 }
 
@@ -271,18 +270,19 @@ impl UnderlayWallpaper {
         let frames = if format == ImageFormat::Gif {
             decode_gif_frames(bytes)?
         } else {
-            let mut dim_reader = ImageReader::with_format(Cursor::new(bytes), format);
-            dim_reader.limits(wallpaper_decode_limits());
-            let (header_w, header_h) = dim_reader
-                .into_dimensions()
-                .map_err(|e| GpuiError::WallpaperDecode(e.to_string()))?;
-            validate_frame_dimensions(header_w, header_h)?;
-
             let mut decode_reader = ImageReader::with_format(Cursor::new(bytes), format);
             decode_reader.limits(wallpaper_decode_limits());
-            let dyn_img = decode_reader
+            let mut dyn_img = decode_reader
                 .decode()
                 .map_err(|e| GpuiError::WallpaperDecode(e.to_string()))?;
+            let (mut fit_w, mut fit_h) = (dyn_img.width(), dyn_img.height());
+            while fit_w as usize * fit_h as usize * 4 > MAX_WALLPAPER_DECODED_BYTES {
+                fit_w /= 2;
+                fit_h /= 2;
+            }
+            if fit_w < dyn_img.width() {
+                dyn_img = dyn_img.thumbnail_exact(fit_w, fit_h);
+            }
             let rgba = dyn_img.into_rgba8();
             let (width, height) = rgba.dimensions();
             validate_frame_dimensions(width, height)?;

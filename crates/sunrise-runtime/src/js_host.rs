@@ -256,6 +256,7 @@ struct PluginHostState {
     rpc: Arc<IpcRpcClient>,
     external_fetch: Option<Arc<dyn ExternalFetchHandler>>,
     staging: AtomicBool,
+    is_replaced: AtomicBool,
     pending: Mutex<PendingHostMutations>,
     gateway_listeners: Mutex<Vec<(u32, String)>>,
     rest_req_listeners: Mutex<Vec<u32>>,
@@ -301,6 +302,7 @@ impl PluginHostState {
             rpc,
             external_fetch,
             staging: AtomicBool::new(staging),
+            is_replaced: AtomicBool::new(false),
             pending: Mutex::new(PendingHostMutations::default()),
             gateway_listeners: Mutex::new(Vec::new()),
             rest_req_listeners: Mutex::new(Vec::new()),
@@ -983,6 +985,7 @@ impl JsHost {
         let loaded = self.build_staging_plugin(&manifest, &broker, source, filename)?;
         let old = self.plugins.lock().remove(&manifest.id);
         if let Some(old) = old {
+            old.host_state.is_replaced.store(true, Ordering::Release);
             old.retire();
         }
         let handle = loaded.as_ref_handle();
@@ -1027,6 +1030,7 @@ impl JsHost {
         let old = self.plugins.lock().remove(plugin_id);
         let prev_reloads = old.as_ref().map_or(0, |old| old.reload_count);
         if let Some(old) = old {
+            old.host_state.is_replaced.store(true, Ordering::Release);
             old.retire();
         }
         staging.reload_count = prev_reloads + 1;
@@ -2569,6 +2573,9 @@ fn build_meta_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result
                 let requested = opt_null_string(scope)?;
                 let eff_scope = enforce_caller_scope(&st.plugin_id, requested.as_deref())
                     .map_err(|e| throw_js(&ctx, e))?;
+                if st.is_replaced.load(Ordering::Acquire) {
+                    return Ok(());
+                }
                 st.bridge
                     .clear_meta_scope(eff_scope)
                     .map_err(|e| throw_js(&ctx, e.into()))?;

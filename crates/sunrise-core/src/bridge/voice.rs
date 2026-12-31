@@ -2,7 +2,8 @@ use sunrise_abi::{
     BridgeError, HandlerId, ShadowStoreReader, VoiceBoosts, VoiceSource, VoiceVolume, VolumeLimit,
 };
 use sunrise_gpui::voice_volume::{
-    boosts, is_voice_volume_ready, raise_limit, restore_limit, set_voice_volume, volume,
+    RaiseLimitError, boosts, is_voice_volume_ready, raise_limit, restore_limit, set_voice_volume,
+    volume,
 };
 
 use super::SunriseHostBridge;
@@ -36,8 +37,17 @@ impl VoiceVolume for SunriseHostBridge {
         handler_id: HandlerId,
         limit: VolumeLimit,
     ) -> Result<u32, BridgeError> {
-        raise_limit(plugin_id, handler_id, limit, self.current_user_id())
-            .ok_or_else(|| problem("the highest volume has to be between 200 and 400"))
+        raise_limit(plugin_id, handler_id, limit, self.current_user_id()).map_err(|err| match err {
+            RaiseLimitError::Unavailable => BridgeError::Unavailable(
+                "volumes cannot be changed in this version of Discord".to_owned(),
+            ),
+            RaiseLimitError::InvalidRange => BridgeError::InvalidArgument(
+                "the highest volume has to be between 200 and 400".to_owned(),
+            ),
+            RaiseLimitError::AlreadyOwned(existing) => BridgeError::PermissionDenied(format!(
+                "voice volume limit is already owned by plugin '{existing}'"
+            )),
+        })
     }
 
     fn volume_boosts(&self) -> VoiceBoosts {

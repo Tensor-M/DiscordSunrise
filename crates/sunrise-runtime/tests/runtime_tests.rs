@@ -7478,12 +7478,11 @@ fn gui_mutation_quotas_allow_in_place_updates_and_release_on_remove_clear_and_un
     assert_eq!(bridge.gui_rules.lock().len(), max_rules);
 }
 
-#[test]
-fn gui_rule_quota_error_can_run_plugin_code() {
+fn check_quota_error_can_run_plugin_code(add: &str, max: usize) {
     let script = format!(
         r##"globalThis.__sunrise_register({{
             start(ctx) {{
-                const add = (i) => ctx.gui.hide("r" + i, "#el-" + i);
+                const add = (i) => {add};
                 let busy = false;
                 Object.defineProperty(Error.prototype, "message", {{
                     configurable: true,
@@ -7494,11 +7493,10 @@ fn gui_rule_quota_error_can_run_plugin_code() {
                     }},
                 }});
                 try {{
-                    for (let i = 0; i <= {}; i++) add(i);
+                    for (let i = 1; i <= {max} + 1; i++) add(i);
                 }} catch {{}}
             }}
-        }});"##,
-        sunrise_abi::MAX_GUI_MUTATION_RULES_PER_PLUGIN
+        }});"##
     );
     let (done, finished) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -7508,6 +7506,22 @@ fn gui_rule_quota_error_can_run_plugin_code() {
         let _ = done.send(());
     });
     finished.recv_timeout(Duration::from_secs(20)).expect("the plugin load hung");
+}
+
+#[test]
+fn gui_quota_errors_can_run_plugin_code() {
+    check_quota_error_can_run_plugin_code(
+        r##"ctx.gui.hide("r" + i, "#el-" + i)"##,
+        sunrise_abi::MAX_GUI_MUTATION_RULES_PER_PLUGIN,
+    );
+    check_quota_error_can_run_plugin_code(
+        r#"ctx.gui.addDecorator("p" + i + "-", i)"#,
+        sunrise_abi::MAX_DECORATORS_PER_PLUGIN,
+    );
+    check_quota_error_can_run_plugin_code(
+        r#"ctx.gui.addContextMenuItem(JSON.stringify({ item_id: "i" + i, menus: ["message"], label: "x", handler_id: i }))"#,
+        sunrise_abi::MAX_CONTEXT_MENU_ITEMS_PER_PLUGIN,
+    );
 }
 
 #[test]
@@ -7938,6 +7952,7 @@ fn meta_set_in_start_survives_a_reload_and_goes_on_unload() {
 globalThis.__sunrise_register({
     start(ctx) {
         ctx.meta.set("", "100", "badge", JSON.stringify("new"));
+        return () => ctx.meta.clear();
     }
 });
 "#;

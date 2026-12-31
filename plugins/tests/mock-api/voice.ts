@@ -19,6 +19,7 @@ export function createMockVoice() {
     boosts: () => JSON.stringify(limit?.saved),
     raiseLimit(limitJson, _handlerId, handler) {
       if (mock.isUnsupported) throw new Error("volumes cannot be changed");
+      if (mock.owner) throw new Error(`voice volume limit is already owned by plugin '${mock.owner}'`);
       const { max, saved } = JSON.parse(limitJson);
       limit = { max, saved: { people: {}, streams: {}, ...saved } };
       onChange = handler;
@@ -32,6 +33,7 @@ export function createMockVoice() {
     raw,
     volumes,
     isUnsupported: false,
+    owner: "",
     get limit() {
       return limit;
     },

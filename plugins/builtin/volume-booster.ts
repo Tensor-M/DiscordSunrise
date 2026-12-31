@@ -30,15 +30,20 @@ function raiseLimit(ctx: SunriseClient): void {
       saved: ctx.storage.get<VoiceBoosts>(BOOSTS_KEY),
       onChange: (boosts) => ctx.storage.set(BOOSTS_KEY, boosts),
     });
-  } catch {
-    ctx.notices.error("VolumeBooster cannot go above 200% in this version of Discord");
+  } catch (error) {
+    const isTaken = String(error).includes("already owned by plugin");
+    ctx.notices.error(
+      isTaken
+        ? "Another plugin already raises the volume limit. Turn it off, then turn VolumeBooster off and on"
+        : "VolumeBooster cannot go above 200% in this version of Discord",
+    );
   }
 }
 
 export default definePlugin({
   id: "volume-booster",
   name: "VolumeBooster",
-  version: "1.0.1",
+  version: "1.0.2",
   description: "Make quiet people and streams louder than Discord's 200%.",
   authors: ["Sunrise"],
   permissions: ["VOICE_VOLUME", "STORAGE_KV"],

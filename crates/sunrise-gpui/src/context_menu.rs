@@ -5,7 +5,8 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use sunrise_abi::{
     ContextMenuItemSpec, LocatorTable, MAX_CONTEXT_MENU_ITEMS_PER_PLUGIN,
-    MAX_CONTEXT_MENU_STRING_LEN, MenuTarget, MenuType, OFF_MENU_ITEM_COLOR, OFF_MENU_ITEM_DISABLED, Snowflake, UiEvent,
+    MAX_CONTEXT_MENU_STRING_LEN, MenuTarget, MenuType, OFF_MENU_ITEM_COLOR,
+    OFF_MENU_ITEM_DISABLED, Snowflake, UiEvent,
 };
 
 use crate::expression_menu::{

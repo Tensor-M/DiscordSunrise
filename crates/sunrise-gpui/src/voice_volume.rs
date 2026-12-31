@@ -590,23 +590,38 @@ fn boosted_sources(boosts: &VoiceBoosts) -> Vec<VoiceSource> {
     people.chain(streams).collect()
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RaiseLimitError {
+    Unavailable,
+    InvalidRange,
+    AlreadyOwned(String),
+}
+
 pub fn raise_limit(
     plugin_id: &str,
     handler_id: HandlerId,
     limit: VolumeLimit,
     signed_in: Option<Snowflake>,
-) -> Option<u32> {
+) -> Result<u32, RaiseLimitError> {
+    if !is_voice_volume_ready() {
+        return Err(RaiseLimitError::Unavailable);
+    }
     let VolumeLimit { max, mut saved } = limit;
-    if !(DISCORD_MAX_VOLUME..=HIGHEST_MAX_VOLUME).contains(&max) || !is_voice_volume_ready() {
-        return None;
+    if !(DISCORD_MAX_VOLUME..=HIGHEST_MAX_VOLUME).contains(&max) {
+        return Err(RaiseLimitError::InvalidRange);
     }
     for boosts in [&mut saved.people, &mut saved.streams] {
         boosts.retain(|_, percent| is_boost(*percent, HIGHEST_MAX_VOLUME));
     }
-    let id = NEXT_LIMIT.fetch_add(1, Ordering::Relaxed);
-    let mut changed = boosted_sources(&saved);
-    {
+    let (id, changed) = {
         let mut state = STATE.write();
+        if let Some(existing) = state.limit.as_ref()
+            && existing.plugin_id != plugin_id
+        {
+            return Err(RaiseLimitError::AlreadyOwned(existing.plugin_id.clone()));
+        }
+        let id = NEXT_LIMIT.fetch_add(1, Ordering::Relaxed);
+        let mut changed = boosted_sources(&saved);
         changed.extend(boosted_sources(&state.boosts));
         *state = State {
             limit: Some(Limit {
@@ -617,11 +632,12 @@ pub fn raise_limit(
             }),
             boosts: saved,
         };
-    }
+        (id, changed)
+    };
     HAS_BOOSTED.store(true, Ordering::Release);
     move_slider_max(max);
     refresh(changed, signed_in);
-    Some(id)
+    Ok(id)
 }
 
 pub fn restore_limit(id: u32, signed_in: Option<Snowflake>) {
@@ -904,10 +920,26 @@ mod tests {
         }
     }
 
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
     static ENGINE: Mutex<Engine> = Mutex::new(Engine::NEW);
     static LOUDEST: Mutex<f32> = Mutex::new(0.0);
     static SAVED: Mutex<f32> = Mutex::new(100.0);
     static MAX: Mutex<f32> = Mutex::new(200.0);
+
+    fn reset_globals() {
+        *BINDINGS.lock() = None;
+        *SLIDER_MAX.lock() = None;
+        *STATE.write() = State::new();
+        CALLS.lock().0.clear();
+        HAS_BOOSTED.store(false, Ordering::Release);
+        *ENGINE.lock() = Engine::NEW;
+        *LOUDEST.lock() = 0.0;
+        *SAVED.lock() = 100.0;
+        *MAX.lock() = 200.0;
+        for hook in volume_hooks() {
+            hook.set_orig(std::ptr::null_mut());
+        }
+    }
 
     fn hear(change: impl FnOnce(&mut Engine)) {
         let mut engine = ENGINE.lock();
@@ -1016,12 +1048,24 @@ mod tests {
 
     #[test]
     fn a_boost_from_the_slider_to_the_media_process_and_back() {
-        assert_eq!(raise_limit("p", 1, limit(300.0), None), None);
+        let _guard = TEST_LOCK.lock();
+        reset_globals();
+        assert_eq!(
+            raise_limit("p", 1, limit(300.0), None),
+            Err(RaiseLimitError::Unavailable)
+        );
         install_fakes();
-        assert_eq!(raise_limit("p", 1, limit(300.0), None), None, "the sliders are missing");
+        assert_eq!(
+            raise_limit("p", 1, limit(300.0), None),
+            Err(RaiseLimitError::Unavailable),
+            "the sliders are missing"
+        );
         set_slider_max(|max| *MAX.lock() = max);
         for max in [f32::NAN, 199.0, 401.0] {
-            assert_eq!(raise_limit("p", 1, limit(max), None), None);
+            assert_eq!(
+                raise_limit("p", 1, limit(max), None),
+                Err(RaiseLimitError::InvalidRange)
+            );
         }
         assert_eq!(*MAX.lock(), 200.0);
 
@@ -1066,6 +1110,90 @@ mod tests {
         let off = without_a_loud_moment("turned off", || send_saved(*SAVED.lock()));
         assert!(is_close(off, 1.999), "200%");
         assert!(CALLS.lock().0.is_empty());
+    }
+
+    #[test]
+    fn another_plugin_cannot_hijack_the_voice_volume_limit() {
+        let _guard = TEST_LOCK.lock();
+        reset_globals();
+        install_fakes();
+        set_slider_max(|max| *MAX.lock() = max);
+
+        let mut boosts_a = VoiceBoosts::default();
+        boosts_a.people.insert(ID, 325.0);
+        let limit_a = VolumeLimit {
+            max: 350.0,
+            saved: boosts_a.clone(),
+        };
+        let id_a = raise_limit("plugin-a", 10, limit_a, None).expect("plugin-a claims ownership");
+        assert_eq!(*MAX.lock(), 350.0);
+
+        let mut boosts_b = VoiceBoosts::default();
+        boosts_b.people.insert(ID + 1, 250.0);
+        let limit_b = VolumeLimit {
+            max: 250.0,
+            saved: boosts_b.clone(),
+        };
+        assert_eq!(
+            raise_limit("plugin-b", 20, limit_b.clone(), None),
+            Err(RaiseLimitError::AlreadyOwned("plugin-a".to_owned()))
+        );
+        {
+            let state = STATE.read();
+            let active = state.limit.as_ref().expect("plugin-a still owns limit");
+            assert_eq!(active.id, id_a);
+            assert_eq!(active.plugin_id, "plugin-a");
+            assert_eq!(active.handler_id, 10);
+            assert_eq!(active.max, 350.0);
+            assert_eq!(state.boosts, boosts_a);
+        }
+        assert_eq!(*MAX.lock(), 350.0);
+
+        let mut updated_boosts_a = boosts_a;
+        updated_boosts_a.streams.insert(ID, 375.0);
+        let id_a2 = raise_limit(
+            "plugin-a",
+            11,
+            VolumeLimit {
+                max: 400.0,
+                saved: updated_boosts_a.clone(),
+            },
+            None,
+        )
+        .expect("owning plugin can re-raise its own limit");
+        assert_ne!(id_a2, id_a);
+        assert_eq!(*MAX.lock(), 400.0);
+
+        restore_limit(id_a, None);
+        {
+            let state = STATE.read();
+            let active = state.limit.as_ref().expect("old id restore is a no-op");
+            assert_eq!(active.id, id_a2);
+            assert_eq!(active.plugin_id, "plugin-a");
+            assert_eq!(active.handler_id, 11);
+            assert_eq!(active.max, 400.0);
+            assert_eq!(state.boosts, updated_boosts_a);
+        }
+
+        restore_limit(id_a2, None);
+        assert!(STATE.read().limit.is_none());
+        assert_eq!(*MAX.lock(), DISCORD_MAX_VOLUME);
+
+        let id_b = raise_limit("plugin-b", 20, limit_b, None)
+            .expect("plugin-b succeeds after plugin-a restores");
+        {
+            let state = STATE.read();
+            let active = state.limit.as_ref().expect("plugin-b now owns limit");
+            assert_eq!(active.id, id_b);
+            assert_eq!(active.plugin_id, "plugin-b");
+            assert_eq!(active.handler_id, 20);
+            assert_eq!(active.max, 250.0);
+            assert_eq!(state.boosts, boosts_b);
+        }
+        assert_eq!(*MAX.lock(), 250.0);
+
+        restore_limit(id_b, None);
+        assert!(STATE.read().limit.is_none());
     }
 
     #[test]
