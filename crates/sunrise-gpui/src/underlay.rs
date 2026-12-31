@@ -24,9 +24,9 @@ use crate::dcomp::create_premultiplied_swapchain_desc;
 use crate::error::GpuiError;
 
 pub const MAX_WALLPAPER_BYTES: usize = 32 * 1024 * 1024;
-pub const MAX_WALLPAPER_WIDTH: u32 = 8192;
-pub const MAX_WALLPAPER_HEIGHT: u32 = 8192;
-pub const MAX_WALLPAPER_GIF_FRAMES: usize = 240;
+pub const MAX_WALLPAPER_WIDTH: u32 = 16384;
+pub const MAX_WALLPAPER_HEIGHT: u32 = 16384;
+pub const MAX_WALLPAPER_GIF_FRAMES: usize = 2000;
 pub const MAX_WALLPAPER_DECODED_BYTES: usize = 128 * 1024 * 1024;
 
 fn wallpaper_decode_limits() -> Limits {
@@ -391,9 +391,8 @@ fn decode_gif_frames(bytes: &[u8]) -> Result<Vec<DecodedWallpaperFrame>, GpuiErr
 
     for frame_res in decoder.into_frames() {
         if decoded.len() >= MAX_WALLPAPER_GIF_FRAMES {
-            return Err(GpuiError::WallpaperDecode(format!(
-                "animated wallpaper exceeds maximum frame count ({MAX_WALLPAPER_GIF_FRAMES})"
-            )));
+            keep_first_frame(&mut decoded);
+            break;
         }
         let frame = frame_res.map_err(|e| GpuiError::WallpaperDecode(e.to_string()))?;
         let (num, den) = frame.delay().numer_denom_ms();
@@ -407,15 +406,10 @@ fn decode_gif_frames(bytes: &[u8]) -> Result<Vec<DecodedWallpaperFrame>, GpuiErr
         let frame_bytes = validate_frame_dimensions(width, height)?;
         let mut raw = buffer.into_raw();
         let accounted_bytes = frame_bytes.max(raw.len());
-        total_decoded_bytes = total_decoded_bytes
-            .checked_add(accounted_bytes)
-            .ok_or_else(|| {
-                GpuiError::WallpaperDecode("wallpaper decoded byte count overflow".to_owned())
-            })?;
+        total_decoded_bytes = total_decoded_bytes.saturating_add(accounted_bytes);
         if total_decoded_bytes > MAX_WALLPAPER_DECODED_BYTES {
-            return Err(GpuiError::WallpaperDecode(format!(
-                "animated wallpaper exceeds maximum decoded memory budget ({MAX_WALLPAPER_DECODED_BYTES} bytes)"
-            )));
+            keep_first_frame(&mut decoded);
+            break;
         }
         premultiply_rgba_in_place(&mut raw);
         decoded.push(DecodedWallpaperFrame {
@@ -426,6 +420,15 @@ fn decode_gif_frames(bytes: &[u8]) -> Result<Vec<DecodedWallpaperFrame>, GpuiErr
         });
     }
     Ok(decoded)
+}
+
+fn keep_first_frame(frames: &mut Vec<DecodedWallpaperFrame>) {
+    tracing::warn!("animated wallpaper is too large, showing its first frame only");
+    frames.truncate(1);
+    frames.shrink_to_fit();
+    if let Some(first) = frames.first_mut() {
+        first.delay_ms = 0;
+    }
 }
 
 pub fn premultiply_rgba_in_place(rgba: &mut [u8]) {
