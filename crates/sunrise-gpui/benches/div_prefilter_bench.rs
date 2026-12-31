@@ -33,12 +33,14 @@ fn main() {
 
     let decorations = Decorations::default();
     for i in 0..8 {
-        decorations.add(DecoratorSpec {
-            plugin_id: "bench-plugin".to_owned(),
-            handler_id: i + 1,
-            prefix: format!("message-username-{i}-"),
-            place: DecorationPlace::End,
-        });
+        decorations
+            .add(DecoratorSpec {
+                plugin_id: "bench-plugin".to_owned(),
+                handler_id: i + 1,
+                prefix: format!("message-username-{i}-"),
+                place: DecorationPlace::End,
+            })
+            .unwrap();
     }
     decorations.flush();
 

@@ -57,3 +57,75 @@ fn a_bad_menu_filter_only_costs_its_own_item() {
     }
     assert_eq!(open(8).0, ["last", "plain"]);
 }
+
+#[test]
+fn bridge_enforces_decorator_and_context_menu_validation_and_quotas() {
+    use sunrise_abi::{
+        BridgeError, ContextMenuItemSpec, DecorationPlace, DecoratorSpec,
+        MAX_CONTEXT_MENU_STRING_LEN, MAX_DECORATOR_STRING_LEN, MAX_DECORATORS_PER_PLUGIN,
+        RowDecorator, SlotCommitSink,
+    };
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let session = SunriseCoreSession::new(SunriseSessionConfig::headless(dir.path())).expect("session");
+    let bridge = session.bridge();
+    let plugin = "bridge-limit-test";
+
+    let huge_dec = "a".repeat(MAX_DECORATOR_STRING_LEN + 1);
+    assert!(matches!(
+        bridge.add_decorator(DecoratorSpec {
+            plugin_id: plugin.to_owned(),
+            handler_id: 1,
+            prefix: huge_dec,
+            place: DecorationPlace::End,
+        }),
+        Err(BridgeError::InvalidArgument(_))
+    ));
+
+    for id in 1..=MAX_DECORATORS_PER_PLUGIN as u32 {
+        bridge
+            .add_decorator(DecoratorSpec {
+                plugin_id: plugin.to_owned(),
+                handler_id: id,
+                prefix: format!("p-{id}-"),
+                place: DecorationPlace::End,
+            })
+            .unwrap();
+    }
+    assert!(matches!(
+        bridge.add_decorator(DecoratorSpec {
+            plugin_id: plugin.to_owned(),
+            handler_id: (MAX_DECORATORS_PER_PLUGIN + 1) as u32,
+            prefix: "overflow-".to_owned(),
+            place: DecorationPlace::End,
+        }),
+        Err(BridgeError::InvalidArgument(_))
+    ));
+    // Updating an existing decorator at quota succeeds.
+    bridge
+        .add_decorator(DecoratorSpec {
+            plugin_id: plugin.to_owned(),
+            handler_id: 1,
+            prefix: "p-1-updated-".to_owned(),
+            place: DecorationPlace::End,
+        })
+        .unwrap();
+    let _ = bridge.clear_plugin_gui_mutations(plugin);
+
+    let huge_menu = "b".repeat(MAX_CONTEXT_MENU_STRING_LEN + 1);
+    assert!(matches!(
+        bridge.add_context_menu_item(ContextMenuItemSpec {
+            item_id: "item-1".to_owned(),
+            plugin_id: plugin.to_owned(),
+            menus: vec![MenuType::User],
+            label: huge_menu,
+            icon: None,
+            danger: false,
+            disabled: false,
+            has_filter: false,
+            handler_id: 1,
+        }),
+        Err(BridgeError::InvalidArgument(_))
+    ));
+    let _ = bridge.clear_plugin_context_menu_items(plugin);
+}

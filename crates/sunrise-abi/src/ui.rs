@@ -1258,6 +1258,11 @@ mod id_text {
     }
 }
 
+pub const MAX_CONTEXT_MENU_ITEMS_PER_PLUGIN: usize = 16;
+pub const MAX_CONTEXT_MENU_STRING_LEN: usize = 128;
+pub const MAX_CONTEXT_MENU_MENUS: usize = 16;
+pub const MAX_CONTEXT_MENU_SPEC_JSON_BYTES: usize = 4096;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContextMenuItemSpec {
     pub item_id: String,
@@ -1273,6 +1278,48 @@ pub struct ContextMenuItemSpec {
     #[serde(default)]
     pub has_filter: bool,
     pub handler_id: HandlerId,
+}
+
+impl ContextMenuItemSpec {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.plugin_id.len() > MAX_CONTEXT_MENU_STRING_LEN {
+            return Err(format!(
+                "context menu plugin_id exceeds maximum length of {MAX_CONTEXT_MENU_STRING_LEN} bytes"
+            ));
+        }
+        if self.item_id.trim().is_empty() {
+            return Err("a menu item needs an item_id".to_owned());
+        }
+        if self.item_id.len() > MAX_CONTEXT_MENU_STRING_LEN {
+            return Err(format!(
+                "context menu item_id exceeds maximum length of {MAX_CONTEXT_MENU_STRING_LEN} bytes"
+            ));
+        }
+        if self.label.trim().is_empty() {
+            return Err("a menu item needs a label".to_owned());
+        }
+        if self.label.len() > MAX_CONTEXT_MENU_STRING_LEN {
+            return Err(format!(
+                "context menu label exceeds maximum length of {MAX_CONTEXT_MENU_STRING_LEN} bytes"
+            ));
+        }
+        if let Some(icon) = &self.icon
+            && icon.len() > MAX_CONTEXT_MENU_STRING_LEN
+        {
+            return Err(format!(
+                "context menu icon exceeds maximum length of {MAX_CONTEXT_MENU_STRING_LEN} bytes"
+            ));
+        }
+        if self.menus.is_empty() {
+            return Err("a menu item needs a label and a menu".to_owned());
+        }
+        if self.menus.len() > MAX_CONTEXT_MENU_MENUS {
+            return Err(format!(
+                "context menu menus exceeds maximum of {MAX_CONTEXT_MENU_MENUS} entries"
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -1736,5 +1783,49 @@ mod tests {
         ops.push(GuiMutationQuotaOp::ClearAll);
         let after_clear = make_gui_hide_rule("p", "staged-after-clear", "target");
         assert!(tracker.check_staged_upsert("p", ops.iter().copied(), &after_clear).is_ok());
+    }
+
+    #[test]
+    fn context_menu_item_spec_validate_enforces_required_fields_and_bounds() {
+        let base = ContextMenuItemSpec {
+            item_id: "item-1".to_owned(),
+            plugin_id: "plugin-a".to_owned(),
+            menus: vec![MenuType::Message],
+            label: "Inspect".to_owned(),
+            icon: Some("icon.svg".to_owned()),
+            danger: false,
+            disabled: false,
+            has_filter: false,
+            handler_id: 1,
+        };
+        assert!(base.validate().is_ok());
+
+        let max_str = "x".repeat(MAX_CONTEXT_MENU_STRING_LEN);
+        let at_limit = ContextMenuItemSpec {
+            item_id: max_str.clone(),
+            plugin_id: max_str.clone(),
+            menus: vec![MenuType::Message; MAX_CONTEXT_MENU_MENUS],
+            label: max_str.clone(),
+            icon: Some(max_str),
+            ..base.clone()
+        };
+        assert!(at_limit.validate().is_ok());
+
+        let too_long = "x".repeat(MAX_CONTEXT_MENU_STRING_LEN + 1);
+        for invalid in [
+            ContextMenuItemSpec { item_id: " ".to_owned(), ..base.clone() },
+            ContextMenuItemSpec { item_id: too_long.clone(), ..base.clone() },
+            ContextMenuItemSpec { plugin_id: too_long.clone(), ..base.clone() },
+            ContextMenuItemSpec { label: "  ".to_owned(), ..base.clone() },
+            ContextMenuItemSpec { label: too_long.clone(), ..base.clone() },
+            ContextMenuItemSpec { icon: Some(too_long), ..base.clone() },
+            ContextMenuItemSpec { menus: Vec::new(), ..base.clone() },
+            ContextMenuItemSpec {
+                menus: vec![MenuType::Message; MAX_CONTEXT_MENU_MENUS + 1],
+                ..base.clone()
+            },
+        ] {
+            assert!(invalid.validate().is_err(), "expected invalid spec: {invalid:?}");
+        }
     }
 }
